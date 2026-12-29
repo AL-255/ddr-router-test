@@ -110,6 +110,25 @@ class BGAInfo:
     num_rows: int = 0
     num_cols: int = 0
 
+    @property
+    def is_tight_pad(self) -> bool:
+        """True when pad-to-pad gap < 0.30 mm (e.g. 0.52 mm Micron SMD on 0.80 mm pitch)."""
+        return (self.pitch_mm - self.pad_diameter_mm) < 0.30
+
+    def effective_neckdown_width(self, config: object) -> float:
+        """Neckdown trace width inside this BGA (3.5-mil min on tight SMD pads)."""
+        neck_w = float(config.impedance.neckdown.width_mm)  # type: ignore[attr-defined]
+        if self.is_tight_pad:
+            return min(neck_w, float(config.manufacturing.min_trace_width_mm))  # type: ignore[attr-defined]
+        return neck_w
+
+    def effective_neckdown_clearance(self, config: object) -> float:
+        """Neckdown clearance inside this BGA (3.5-mil min on tight SMD pads)."""
+        neck_c = float(config.impedance.neckdown.clearance_mm)  # type: ignore[attr-defined]
+        if self.is_tight_pad:
+            return min(neck_c, float(config.manufacturing.min_clearance_mm))  # type: ignore[attr-defined]
+        return neck_c
+
 
 @dataclass
 class Zone:

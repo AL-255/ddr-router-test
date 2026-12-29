@@ -224,19 +224,24 @@ def _simplify_layer_points(
         p_end = Point2D(round(b.x, 5), round(b.y, 5))
         if (
             neck_enabled
-            and width_mm > neck_w + 1e-6
             and kernel.segment_in_neckdown_collar(a, b)
         ):
-            nom_seg = TraceSegment(
-                net_id=net_id,
-                layer=layer,
-                start=p_start,
-                end=p_end,
-                width_mm=width_mm,
+            eff_neck_w = (
+                min(neck_w, kernel.config.manufacturing.min_trace_width_mm)
+                if kernel.segment_in_tight_neckdown_collar(a, b)
+                else neck_w
             )
-            if not kernel.check_segment(nom_seg, ignore_net_ids=ignore_net_ids).ok:
-                seg_w = neck_w
-                is_neck = True
+            if width_mm > eff_neck_w + 1e-6:
+                nom_seg = TraceSegment(
+                    net_id=net_id,
+                    layer=layer,
+                    start=p_start,
+                    end=p_end,
+                    width_mm=width_mm,
+                )
+                if not kernel.check_segment(nom_seg, ignore_net_ids=ignore_net_ids).ok:
+                    seg_w = eff_neck_w
+                    is_neck = True
         segments.append(
             TraceSegment(
                 net_id=net_id,
@@ -266,11 +271,13 @@ def route_octilinear(
     corridor_polygon: Optional[Polygon] = None,
     corridor_margin_mm: float = 3.0,
     corridor_guide_penalty: float = 0.35,
+    hard_bounds: Optional[Tuple[float, float, float, float]] = None,
     bend_penalty_mm: float = 0.12,
     via_penalty_mm: float = 4.5,
     start_dir: int = _ANY_DIR,
     goal_dir: int = _ANY_DIR,
     ignore_net_ids: Iterable[int] = (),
+    hard_block_net_ids: Iterable[int] = (),
     allow_sharing: bool = False,
     present_factor: float = 1.0,
     history_grid: Optional[Dict[str, Tuple[float, float, float, np.ndarray]]] = None,
@@ -307,8 +314,11 @@ def route_octilinear(
     via_cfg = config.via_rules.signal_via
     ignored = set(ignore_net_ids)
     ignored.add(net_id)
+    hard_block_nets = set(hard_block_net_ids)
 
-    # Determine search bounding box
+    # Determine search bounding box; ensure enough margin around BGAs for dense multi-bit
+    # fly-by buses (27 ACC/CK traces at 3W/5W need ~14mm corridor height) and never clip
+    # a BGA body that lies between start_pt and goal_pt.
     if corridor_polygon is not None and not corridor_polygon.is_empty:
         cmin_x, cmin_y, cmax_x, cmax_y = corridor_polygon.bounds
         min_x = min(cmin_x, start_pt.x, goal_pt.x) - corridor_margin_mm
@@ -316,10 +326,20 @@ def route_octilinear(
         max_x = max(cmax_x, start_pt.x, goal_pt.x) + corridor_margin_mm
         max_y = max(cmax_y, start_pt.y, goal_pt.y) + corridor_margin_mm
     else:
-        min_x = min(start_pt.x, goal_pt.x) - max(corridor_margin_mm, 5.0)
-        min_y = min(start_pt.y, goal_pt.y) - max(corridor_margin_mm, 5.0)
-        max_x = max(start_pt.x, goal_pt.x) + max(corridor_margin_mm, 5.0)
-        max_y = max(start_pt.y, goal_pt.y) + max(corridor_margin_mm, 5.0)
+        eff_margin = max(corridor_margin_mm, 14.0)
+        min_x = min(start_pt.x, goal_pt.x) - eff_margin
+        min_y = min(start_pt.y, goal_pt.y) - eff_margin
+        max_x = max(start_pt.x, goal_pt.x) + eff_margin
+        max_y = max(start_pt.y, goal_pt.y) + eff_margin
+
+    # Never clip a BGA whose footprint spans across the search box
+    for bga in kernel.board.bgas.values():
+        bx0, by0, bx1, by1 = bga.bbox
+        if bx1 >= min_x and bx0 <= max_x and by1 >= min_y and by0 <= max_y:
+            min_x = min(min_x, bx0 - 4.0)
+            min_y = min(min_y, by0 - 4.0)
+            max_x = max(max_x, bx1 + 4.0)
+            max_y = max(max_y, by1 + 4.0)
 
     if kernel.board.outline is not None:
         bmin_x, bmin_y, bmax_x, bmax_y = kernel.board.outline.bounds
@@ -328,6 +348,13 @@ def route_octilinear(
         min_y = max(min_y, bmin_y + margin)
         max_x = min(max_x, bmax_x - margin)
         max_y = min(max_y, bmax_y - margin)
+
+    if hard_bounds is not None:
+        hx0, hy0, hx1, hy1 = hard_bounds
+        min_x = max(min_x, min(hx0, start_pt.x - 1.5, goal_pt.x - 1.5))
+        min_y = max(min_y, min(hy0, start_pt.y - 1.5, goal_pt.y - 1.5))
+        max_x = min(max_x, max(hx1, start_pt.x + 1.5, goal_pt.x + 1.5))
+        max_y = min(max_y, max(hy1, start_pt.y + 1.5, goal_pt.y + 1.5))
 
     # Anchor grid origin so start_pt lands on an exact integer grid vertex
     step = float(grid_step_mm)
@@ -406,7 +433,11 @@ def route_octilinear(
     # 2. Rasterize static pads (hard obstacles on their copper layers + via blocks)
     pad_clr_outer = kernel.drc_pad_via_clearance_mm + 0.015
     pad_clr_neck = config.impedance.neckdown.clearance_mm + 0.015
+    pad_clr_tight = min(config.impedance.neckdown.clearance_mm, config.manufacturing.min_clearance_mm) + 0.008
     via_r = via_cfg.pad_mm * 0.5
+    box_x0, box_y0 = float(grid_x[0]), float(grid_y[0])
+    box_x1, box_y1 = float(grid_x[-1]), float(grid_y[-1])
+    max_obs_pad = kernel.max_search_radius_mm(start_layer) + 1.0
 
     own_pads = kernel.board.get_pads_by_net(net_id)
     neck_w_eff = (
@@ -414,13 +445,26 @@ def route_octilinear(
         if (allow_neckdown and config.impedance.neckdown.enabled)
         else trace_w
     )
+    tight_w_eff = (
+        min(neck_w_eff, config.manufacturing.min_trace_width_mm)
+        if (allow_neckdown and config.impedance.neckdown.enabled)
+        else trace_w
+    )
     for lyr_idx, lyr_name in enumerate(layers):
         for pad in kernel.static_pads_by_layer.get(lyr_name, ()):
             if pad.net_id in ignored:
                 continue
+            if (
+                pad.pos.x < box_x0 - max_obs_pad
+                or pad.pos.x > box_x1 + max_obs_pad
+                or pad.pos.y < box_y0 - max_obs_pad
+                or pad.pos.y > box_y1 + max_obs_pad
+            ):
+                continue
             pr = max(pad.size_mm) * 0.5
             pad_in_neck = kernel.is_in_neckdown_collar(pad.pos)
-            clr = pad_clr_neck if pad_in_neck else pad_clr_outer
+            pad_in_tight = pad_in_neck and kernel.is_in_tight_neckdown_collar(pad.pos)
+            clr = pad_clr_tight if pad_in_tight else (pad_clr_neck if pad_in_neck else pad_clr_outer)
             if (
                 not pad_in_neck
                 and spec.signal_class.is_ddr_high_speed
@@ -446,7 +490,7 @@ def route_octilinear(
                             layer=lyr_name,
                         )
                         clr = max(clr, kw_req + 0.015)
-            pad_trace_w = neck_w_eff if pad_in_neck else trace_w
+            pad_trace_w = tight_w_eff if pad_in_tight else (neck_w_eff if pad_in_neck else trace_w)
             r_trace = pr + pad_trace_w * 0.5 + clr
             res = _rasterize_circle(grid_x, grid_y, pad.pos.x, pad.pos.y, r_trace, x0, y0, step, nx, ny)
             if res is not None:
@@ -462,14 +506,28 @@ def route_octilinear(
         for seg in kernel.static_segments_by_layer.get(lyr_name, ()):
             if seg.net_id in ignored:
                 continue
+            if (
+                max(seg.start.x, seg.end.x) < box_x0 - max_obs_pad
+                or min(seg.start.x, seg.end.x) > box_x1 + max_obs_pad
+                or max(seg.start.y, seg.end.y) < box_y0 - max_obs_pad
+                or min(seg.start.y, seg.end.y) > box_y1 + max_obs_pad
+            ):
+                continue
             req_outer = kernel.required_clearance_mm(
                 net_id, clr_ref_w, seg.net_id, seg.width_mm, in_neckdown=False, layer=lyr_name
             )
+            seg_in_tight = kernel.is_in_tight_neckdown_collar(seg.midpoint)
             req_neck = kernel.required_clearance_mm(
-                net_id, clr_ref_w, seg.net_id, seg.width_mm, in_neckdown=True, layer=lyr_name
+                net_id,
+                clr_ref_w,
+                seg.net_id,
+                seg.width_mm,
+                pos=seg.midpoint,
+                in_neckdown=True,
+                layer=lyr_name,
             )
             r_outer = trace_w * 0.5 + seg.width_mm * 0.5 + req_outer + 0.015
-            r_neck = neck_w_eff * 0.5 + seg.width_mm * 0.5 + req_neck + 0.015
+            r_neck = (tight_w_eff if seg_in_tight else neck_w_eff) * 0.5 + seg.width_mm * 0.5 + req_neck + (0.008 if seg_in_tight else 0.015)
             res_outer = _rasterize_segment(
                 grid_x, grid_y, seg.start, seg.end, r_outer, x0, y0, step, nx, ny
             )
@@ -493,12 +551,56 @@ def route_octilinear(
                 sy_sl, sx_sl, mask = vres
                 via_blocked[sy_sl, sx_sl] |= mask
 
+        # Protected BGA exit port runways (prevent earlier nets from entombing unrouted exits)
+        for rseg in kernel.runway_segments_by_layer.get(lyr_name, ()):
+            if rseg.net_id in ignored:
+                continue
+            if (
+                max(rseg.start.x, rseg.end.x) < box_x0 - max_obs_pad
+                or min(rseg.start.x, rseg.end.x) > box_x1 + max_obs_pad
+                or max(rseg.start.y, rseg.end.y) < box_y0 - max_obs_pad
+                or min(rseg.start.y, rseg.end.y) > box_y1 + max_obs_pad
+            ):
+                continue
+            # Only block OTHER nets that haven't yet been routed (if already routed, real copper handles it)
+            if rseg.net_id in kernel._net_segments:
+                continue
+            seg_in_tight = kernel.is_in_tight_neckdown_collar(rseg.midpoint)
+            req_r = kernel.required_clearance_mm(
+                net_id,
+                clr_ref_w,
+                rseg.net_id,
+                rseg.width_mm,
+                pos=rseg.midpoint,
+                in_neckdown=True,
+                layer=lyr_name,
+            )
+            r_run = (tight_w_eff if seg_in_tight else neck_w_eff) * 0.5 + rseg.width_mm * 0.5 + req_r + 0.008
+            res_run = _rasterize_segment(
+                grid_x, grid_y, rseg.start, rseg.end, r_run, x0, y0, step, nx, ny
+            )
+            if res_run is not None:
+                ry_sl, rx_sl, rmask = res_run
+                # Use a strong soft penalty (never hard_blocked) so earlier nets strongly
+                # prefer stepping outside unrouted neighbor ports without ever blocking DQS/CK!
+                soft_cost[lyr_idx, ry_sl, rx_sl] += np.where(rmask, 8.0, 0.0)
+
     # Static non-routed vias
     for v in kernel.static_vias:
         if v.net_id in ignored:
             continue
-        clr = pad_clr_neck if kernel.is_in_neckdown_collar(v.pos) else pad_clr_outer
-        r_tv = v.pad_mm * 0.5 + trace_w * 0.5 + clr
+        if (
+            v.pos.x < box_x0 - max_obs_pad
+            or v.pos.x > box_x1 + max_obs_pad
+            or v.pos.y < box_y0 - max_obs_pad
+            or v.pos.y > box_y1 + max_obs_pad
+        ):
+            continue
+        v_in_neck = kernel.is_in_neckdown_collar(v.pos)
+        v_in_tight = v_in_neck and kernel.is_in_tight_neckdown_collar(v.pos)
+        clr = pad_clr_tight if v_in_tight else (pad_clr_neck if v_in_neck else pad_clr_outer)
+        v_tw = tight_w_eff if v_in_tight else (neck_w_eff if v_in_neck else trace_w)
+        r_tv = v.pad_mm * 0.5 + v_tw * 0.5 + clr
         r_vv = v.pad_mm * 0.5 + via_r + clr
         res = _rasterize_circle(grid_x, grid_y, v.pos.x, v.pos.y, r_tv, x0, y0, step, nx, ny)
         if res is not None:
@@ -510,8 +612,8 @@ def route_octilinear(
             via_blocked[sy_sl, sx_sl] |= mask
 
     # 3. Rasterize dynamic routed DDR segments and vias (strict or negotiated sharing)
-    short_pen = 35.0 * present_factor
-    spacing_pen = 8.0 * present_factor
+    short_pen = min(14.0, 5.0 * present_factor)
+    spacing_pen = min(6.0, 2.0 * present_factor)
     min_drc = config.manufacturing.min_clearance_mm
 
     for other_nid, segs in kernel._net_segments.items():
@@ -519,6 +621,13 @@ def route_octilinear(
             continue
         for seg in segs:
             if seg.layer not in layers:
+                continue
+            if (
+                max(seg.start.x, seg.end.x) < box_x0 - max_obs_pad
+                or min(seg.start.x, seg.end.x) > box_x1 + max_obs_pad
+                or max(seg.start.y, seg.end.y) < box_y0 - max_obs_pad
+                or min(seg.start.y, seg.end.y) > box_y1 + max_obs_pad
+            ):
                 continue
             lyr_idx = layers.index(seg.layer)
             req_outer = kernel.required_clearance_mm(
@@ -537,7 +646,7 @@ def route_octilinear(
             if res_outer is not None:
                 sy_sl, sx_sl, mask_outer = res_outer
                 local_collar = in_collar[sy_sl, sx_sl]
-                if not allow_sharing:
+                if not allow_sharing or other_nid in hard_block_nets:
                     if np.any(local_collar):
                         # Use tighter neckdown clearance inside BGA collars
                         res_neck = _rasterize_segment(
@@ -569,7 +678,7 @@ def route_octilinear(
             )
             if vres is not None:
                 sy_sl, sx_sl, mask = vres
-                if not allow_sharing:
+                if not allow_sharing or other_nid in hard_block_nets:
                     via_blocked[sy_sl, sx_sl] |= mask
 
     for other_nid, vias in kernel._net_vias.items():
@@ -582,7 +691,7 @@ def route_octilinear(
             res = _rasterize_circle(grid_x, grid_y, v.pos.x, v.pos.y, r_tv, x0, y0, step, nx, ny)
             if res is not None:
                 sy_sl, sx_sl, mask = res
-                if not allow_sharing:
+                if not allow_sharing or other_nid in hard_block_nets:
                     hard_blocked[:, sy_sl, sx_sl] |= mask
                 else:
                     soft_cost[:, sy_sl, sx_sl] += np.where(mask, short_pen, 0.0)
@@ -590,6 +699,13 @@ def route_octilinear(
             if vres is not None:
                 sy_sl, sx_sl, mask = vres
                 via_blocked[sy_sl, sx_sl] |= mask
+
+    # Cap per-cell soft_cost in negotiated-sharing mode so stacked traces on Iter 0
+    # never create an artificial +100mm wall that exhausts max_expansions; PathFinder's
+    # history_grid still escalates congested cells across iterations for full convergence.
+    if allow_sharing:
+        soft_cap = min(22.0, 8.0 + 4.0 * present_factor)
+        np.minimum(soft_cost, soft_cap, out=soft_cost)
 
     # 4. Add PathFinder historical congestion penalties if provided
     if history_grid:
@@ -620,102 +736,194 @@ def route_octilinear(
     hard_blocked[s_lyr, sy, sx] = False
     hard_blocked[t_lyr, gy_t, gx_t] = False
 
-    # 6. Augmented state-space octilinear A*: state = (gx, gy, lyr, dir_idx, vias_used)
-    def _octilinear_h(gx: int, gy: int, lyr: int) -> float:
-        dx = abs(gx - gx_t)
-        dy = abs(gy - gy_t)
-        d = (min(dx, dy) * _SQRT2 + abs(dx - dy)) * step
-        if lyr != t_lyr:
-            d += via_penalty_mm
-        return d * heuristic_weight
+    # 6. Fast flat-indexed octilinear Graph-Search Weighted A* (with closed set so
+    # weighted heuristic NEVER suffers exponential re-expansion blowup against walls/soft_cost!)
+    h_weight = max(float(heuristic_weight), 1.25 if not allow_sharing else 2.0)
+    eff_max_exp = (
+        min(max_expansions, 50000)
+        if (not allow_sharing and corridor_polygon is not None)
+        else max_expansions
+    )
+    plane_sz = nx * ny
+    hb_flat = hard_blocked.ravel().tobytes()
+    sc_flat = soft_cost.ravel().tolist()
+    vb_flat = via_blocked.ravel().tobytes()
+    pd_flat = plane_domain.ravel().tolist()
+    ic_flat = in_collar.ravel().tobytes()
+    step_dists = tuple(s_len * step for s_len in _STEP_LEN)
+    dxs = tuple(d[0] for d in OCTILINEAR_DIRS)
+    dys = tuple(d[1] for d in OCTILINEAR_DIRS)
+    next_dirs_table: Tuple[Tuple[int, ...], ...] = tuple(
+        ((d - 1) & 7, d, (d + 1) & 7) for d in range(8)
+    ) + ((0, 1, 2, 3, 4, 5, 6, 7),)
+    diag_flags = tuple(d[0] != 0 and d[1] != 0 for d in OCTILINEAR_DIRS)
+    s_per_dir = plane_sz
+    s_per_lyr = 9 * plane_sz
+    s_per_via = num_layers * s_per_lyr
+    hw_step = h_weight * step
+    hw_via = h_weight * via_penalty_mm
+    sqrt2_m1 = _SQRT2 - 1.0
 
-    State = Tuple[int, int, int, int, int]
-    start_state: State = (sx, sy, s_lyr, start_dir, initial_vias)
-    g_score: Dict[State, float] = {start_state: 0.0}
-    parent: Dict[State, Optional[State]] = {start_state: None}
-    pq: List[Tuple[float, float, State]] = [(_octilinear_h(sx, sy, s_lyr), 0.0, start_state)]
+    def _pack(gx: int, gy: int, lyr: int, d: int, kv: int) -> int:
+        return kv * s_per_via + lyr * s_per_lyr + d * s_per_dir + gy * nx + gx
 
-    goal_state: Optional[State] = None
+    start_key = _pack(sx, sy, s_lyr, start_dir, initial_vias)
+    dx0 = abs(sx - gx_t)
+    dy0 = abs(sy - gy_t)
+    h0 = ((dx0 if dx0 < dy0 else dy0) * sqrt2_m1 + (dx0 if dx0 > dy0 else dy0)) * hw_step
+    if s_lyr != t_lyr:
+        h0 += hw_via
+
+    g_score: Dict[int, float] = {start_key: 0.0}
+    parent: Dict[int, int] = {start_key: -1}
+    closed: Set[int] = set()
+    pq: List[Tuple[float, float, int]] = [(h0, 0.0, start_key)]
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+    inf = math.inf
+
+    goal_key = -1
     expansions = 0
 
-    while pq and expansions < max_expansions:
-        _, cur_g, state = heapq.heappop(pq)
-        if cur_g > g_score.get(state, math.inf) + 1e-9:
+    while pq and expansions < eff_max_exp:
+        _, cur_g, state = heappop(pq)
+        if state in closed:
             continue
+        closed.add(state)
         expansions += 1
 
-        gx, gy, lyr, prev_dir, k_vias = state
+        k_vias, rem = divmod(state, s_per_via)
+        lyr, rem = divmod(rem, s_per_lyr)
+        prev_dir, xy_idx = divmod(rem, s_per_dir)
+        gy, gx = divmod(xy_idx, nx)
+
         if gx == gx_t and gy == gy_t and lyr == t_lyr:
             if goal_dir == _ANY_DIR or prev_dir == _ANY_DIR or prev_dir == goal_dir:
-                goal_state = state
+                goal_key = state
                 break
 
         if lyr != t_lyr and k_vias >= max_vias:
             continue
 
-        # Allowed next octilinear directions: strictly |delta_dir| <= 1 (>= 135 deg interior angle)
-        if prev_dir == _ANY_DIR:
-            next_dirs: Sequence[int] = (0, 1, 2, 3, 4, 5, 6, 7)
-        else:
-            next_dirs = ((prev_dir - 1) & 7, prev_dir, (prev_dir + 1) & 7)
+        lyr_off = lyr * plane_sz
+        cur_dom = pd_flat[lyr_off + xy_idx]
+        cur_ic = ic_flat[xy_idx]
+        state_base = k_vias * s_per_via + lyr * s_per_lyr
+        via_h_add = hw_via if lyr != t_lyr else 0.0
 
-        cur_dom = int(plane_domain[lyr, gy, gx])
-        cur_in_collar = bool(in_collar[gy, gx])
-
-        for ndir in next_dirs:
-            dx, dy = OCTILINEAR_DIRS[ndir]
+        for ndir in next_dirs_table[prev_dir]:
+            dx = dxs[ndir]
+            dy = dys[ndir]
             nx_ = gx + dx
             ny_ = gy + dy
-            if not (0 <= nx_ < nx and 0 <= ny_ < ny):
+            if nx_ < 0 or nx_ >= nx or ny_ < 0 or ny_ >= ny:
                 continue
-            if hard_blocked[lyr, ny_, nx_]:
+            n_xy = ny_ * nx + nx_
+            n_cell = lyr_off + n_xy
+            if hb_flat[n_cell]:
                 continue
             # Prevent diagonal squeeze between two orthogonally hard-blocked cells
-            if dx != 0 and dy != 0:
-                if hard_blocked[lyr, gy, nx_] and hard_blocked[lyr, ny_, gx]:
+            if diag_flags[ndir]:
+                if hb_flat[lyr_off + gy * nx + nx_] and hb_flat[lyr_off + ny_ * nx + gx]:
                     continue
             # Hard L3/L2 reference plane-split barrier on same-layer transitions
-            if forbid_splits and not (cur_in_collar and in_collar[ny_, nx_]):
-                nxt_dom = int(plane_domain[lyr, ny_, nx_])
+            if forbid_splits and not (cur_ic and ic_flat[n_xy]):
+                nxt_dom = pd_flat[n_cell]
                 if nxt_dom < 0 or (cur_dom >= 0 and nxt_dom != cur_dom):
                     continue
 
-            step_dist = _STEP_LEN[ndir] * step
-            turn_pen = bend_penalty_mm if (prev_dir != _ANY_DIR and ndir != prev_dir) else 0.0
-            cell_pen = float(soft_cost[lyr, ny_, nx_]) * step_dist
-            ng = cur_g + step_dist + turn_pen + cell_pen
-            nxt: State = (nx_, ny_, lyr, ndir, k_vias)
-            if ng + 1e-9 < g_score.get(nxt, math.inf):
-                g_score[nxt] = ng
-                parent[nxt] = state
-                heapq.heappush(pq, (ng + _octilinear_h(nx_, ny_, lyr), ng, nxt))
+            s_dist = step_dists[ndir]
+            ng = cur_g + s_dist + sc_flat[n_cell] * s_dist
+            if prev_dir != _ANY_DIR and ndir != prev_dir:
+                ng += bend_penalty_mm
+            nxt_key = state_base + ndir * s_per_dir + n_xy
+            if nxt_key not in closed and ng + 1e-9 < g_score.get(nxt_key, inf):
+                g_score[nxt_key] = ng
+                parent[nxt_key] = state
+                hdx = nx_ - gx_t
+                if hdx < 0:
+                    hdx = -hdx
+                hdy = ny_ - gy_t
+                if hdy < 0:
+                    hdy = -hdy
+                h_val = ((hdx if hdx < hdy else hdy) * sqrt2_m1 + (hdx if hdx > hdy else hdy)) * hw_step + via_h_add
+                heappush(pq, (ng + h_val, ng, nxt_key))
 
         # Layer transition via (strictly bounded by k_vias + 1 <= max_vias)
-        if k_vias + 1 <= max_vias and num_layers > 1 and not via_blocked[gy, gx]:
+        if k_vias + 1 <= max_vias and num_layers > 1 and not vb_flat[xy_idx]:
+            nk = k_vias + 1
             for nxt_lyr in range(num_layers):
                 if nxt_lyr == lyr:
                     continue
-                if nxt_lyr != t_lyr and (k_vias + 1) >= max_vias:
+                if nxt_lyr != t_lyr and nk >= max_vias:
                     continue
-                if hard_blocked[nxt_lyr, gy, gx]:
+                ncell = nxt_lyr * plane_sz + xy_idx
+                if hb_flat[ncell]:
                     continue
-                ng = cur_g + via_penalty_mm + float(soft_cost[nxt_lyr, gy, gx]) * 0.5
-                nxt = (gx, gy, nxt_lyr, _ANY_DIR, k_vias + 1)
-                if ng + 1e-9 < g_score.get(nxt, math.inf):
-                    g_score[nxt] = ng
-                    parent[nxt] = state
-                    heapq.heappush(pq, (ng + _octilinear_h(gx, gy, nxt_lyr), ng, nxt))
+                ng = cur_g + via_penalty_mm + sc_flat[ncell] * 0.5
+                nxt_key = nk * s_per_via + nxt_lyr * s_per_lyr + _ANY_DIR * s_per_dir + xy_idx
+                if nxt_key not in closed and ng + 1e-9 < g_score.get(nxt_key, inf):
+                    g_score[nxt_key] = ng
+                    parent[nxt_key] = state
+                    hdx = gx - gx_t
+                    if hdx < 0:
+                        hdx = -hdx
+                    hdy = gy - gy_t
+                    if hdy < 0:
+                        hdy = -hdy
+                    h_val = ((hdx if hdx < hdy else hdy) * sqrt2_m1 + (hdx if hdx > hdy else hdy)) * hw_step
+                    if nxt_lyr != t_lyr:
+                        h_val += hw_via
+                    heappush(pq, (ng + h_val, ng, nxt_key))
 
-    if goal_state is None:
+    if goal_key < 0:
+        # In negotiated-sharing mode, if dense stacked congestion still hit max_expansions,
+        # retry once with a compressed soft_cost and strong greedy heuristic so PathFinder
+        # always gets the net onto the board and resolves congestion on the next rip-up pass.
+        if allow_sharing and heuristic_weight < 4.5:
+            return route_octilinear(
+                kernel,
+                net_id,
+                start_pt,
+                start_layer,
+                goal_pt,
+                goal_layer,
+                copper_width_mm=copper_width_mm,
+                clearance_ref_width_mm=clearance_ref_width_mm,
+                max_vias=max_vias,
+                initial_vias=initial_vias,
+                grid_step_mm=grid_step_mm,
+                corridor_polygon=corridor_polygon,
+                corridor_margin_mm=corridor_margin_mm,
+                corridor_guide_penalty=0.0,
+                bend_penalty_mm=bend_penalty_mm,
+                via_penalty_mm=via_penalty_mm,
+                start_dir=start_dir,
+                goal_dir=goal_dir,
+                ignore_net_ids=ignore_net_ids,
+                hard_block_net_ids=hard_block_net_ids,
+                allow_sharing=True,
+                present_factor=0.25,
+                history_grid=None,
+                heuristic_weight=5.0,
+                max_expansions=max_expansions,
+                allow_neckdown=allow_neckdown,
+            )
         return OctilinearRouteResult(success=False)
 
-    # Reconstruct state sequence
+    # Reconstruct unpacked state sequence (gx, gy, lyr, dir_idx, k_vias)
+    State = Tuple[int, int, int, int, int]
     rev: List[State] = []
-    cur: Optional[State] = goal_state
-    while cur is not None:
-        rev.append(cur)
-        cur = parent[cur]
+    cur_k = goal_key
+    while cur_k >= 0:
+        kv, r1 = divmod(cur_k, s_per_via)
+        ly, r2 = divmod(r1, s_per_lyr)
+        dr, xy_ = divmod(r2, s_per_dir)
+        gy_, gx_ = divmod(xy_, nx)
+        rev.append((gx_, gy_, ly, dr, kv))
+        cur_k = parent[cur_k]
     rev.reverse()
+    goal_state = rev[-1]
 
     # Group into per-layer polylines and extract vias
     waypoints: List[Tuple[Point2D, str]] = []

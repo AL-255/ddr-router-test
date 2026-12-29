@@ -5,11 +5,13 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from shapely.geometry import LineString, Point
 
 from ..config.schema import RouterConfig
 from ..model.board import BGAInfo, Pad
-from ..model.geometry import Point2D
+from ..model.geometry import Point2D, TraceSegment, Via
 
 
 @dataclass(frozen=True)
@@ -45,12 +47,16 @@ class BGAGridAnalysis:
 def analyze_bga_grid(
     bga: BGAInfo,
     config: Optional[RouterConfig] = None,
+    *,
+    existing_vias: Sequence[Via] = (),
+    existing_fcu_segments: Sequence[TraceSegment] = (),
 ) -> BGAGridAnalysis:
     """Compute ring depth, empty center-alley slots, and valid dogbone via candidates.
 
     Explicitly recognizes interior open corridors such as columns 4–6 of the
     96-ball Micron DDR3L FBGA (where adjacent balls can escape directly into the
-    2.40 mm center alley on L1 without consuming a via).
+    2.40 mm center alley on L1 without consuming a via) and excludes dogbone
+    positions colliding with pre-existing power/GND/calibration vias or F.Cu stubs.
     """
     cfg = config if config is not None else RouterConfig()
     rows, cols = bga.num_rows, bga.num_cols
@@ -121,8 +127,29 @@ def analyze_bga_grid(
     pitch = bga.pitch_mm
     half_p = 0.5 * pitch
     via_r = cfg.via_rules.signal_via.pad_mm / 2.0
-    min_clr = cfg.impedance.neckdown.clearance_mm
-    min_x, min_y = bga.bbox[0], bga.bbox[1]
+    via_drill_r = cfg.via_rules.signal_via.drill_mm / 2.0
+    min_clr = bga.effective_neckdown_clearance(cfg)
+    neck_w = bga.effective_neckdown_width(cfg)
+    min_x, min_y, max_x, max_y = bga.bbox
+
+    # Pre-filter pre-existing non-DDR vias and F.Cu segments near this BGA
+    pad_box = pitch * 1.5
+    local_vias = [
+        ev
+        for ev in existing_vias
+        if (min_x - pad_box <= ev.pos.x <= max_x + pad_box)
+        and (min_y - pad_box <= ev.pos.y <= max_y + pad_box)
+    ]
+    local_fcu_segs: List[Tuple[TraceSegment, LineString]] = [
+        (es, LineString([es.start.as_tuple(), es.end.as_tuple()]))
+        for es in existing_fcu_segments
+        if (
+            max(es.start.x, es.end.x) >= min_x - pad_box
+            and min(es.start.x, es.end.x) <= max_x + pad_box
+            and max(es.start.y, es.end.y) >= min_y - pad_box
+            and min(es.start.y, es.end.y) <= max_y + pad_box
+        )
+    ]
 
     candidates: Dict[Tuple[int, int], List[DogboneCandidate]] = {}
     for (r, c), pad in bga.ball_grid.items():
@@ -147,6 +174,31 @@ def analyze_bga_grid(
                 if clr < worst_clr:
                     worst_clr = clr
             valid = worst_clr >= min_clr - 1e-4
+
+            if valid and local_vias:
+                for ev in local_vias:
+                    if ev.net_id == pad.net_id:
+                        continue
+                    dist = vpos.distance_to(ev.pos)
+                    cu_clr = dist - (via_r + ev.pad_mm / 2.0)
+                    hole_clr = dist - (via_drill_r + ev.drill_mm / 2.0)
+                    if cu_clr < min_clr - 1e-4 or hole_clr < 0.25 - 1e-4:
+                        valid = False
+                        break
+
+            if valid and local_fcu_segs:
+                vpt = Point(vpos.x, vpos.y)
+                stub_line = LineString([pad.pos.as_tuple(), vpos.as_tuple()])
+                for es, es_line in local_fcu_segs:
+                    if es.net_id == pad.net_id:
+                        continue
+                    if vpt.distance(es_line) < (via_r + es.width_mm / 2.0 + min_clr - 1e-4):
+                        valid = False
+                        break
+                    if stub_line.distance(es_line) < (neck_w / 2.0 + es.width_mm / 2.0 + min_clr - 1e-4):
+                        valid = False
+                        break
+
             pad_cands.append(
                 DogboneCandidate(
                     pad=pad,

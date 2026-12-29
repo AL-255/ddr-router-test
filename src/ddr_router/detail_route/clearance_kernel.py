@@ -87,12 +87,18 @@ class ClearanceKernel:
         else:
             self._safe_outline = None
 
-        # Cached BGA neckdown collars
+        # Cached BGA neckdown collars (and tight-pad collars where gap < 0.30 mm, e.g. 0.52 mm Micron SMD)
         self._bga_collars: List[BaseGeometry] = [
             bga.neckdown_collar for bga in board.bgas.values()
         ]
         self._bga_collar_union: Optional[BaseGeometry] = (
             unary_union(self._bga_collars) if self._bga_collars else None
+        )
+        self._tight_bga_collars: List[BaseGeometry] = [
+            bga.neckdown_collar for bga in board.bgas.values() if bga.is_tight_pad
+        ]
+        self._tight_bga_collar_union: Optional[BaseGeometry] = (
+            unary_union(self._tight_bga_collars) if self._tight_bga_collars else None
         )
 
         # Reference plane domains (In1.Cu for F.Cu, In2.Cu for B.Cu)
@@ -106,6 +112,10 @@ class ClearanceKernel:
             lyr: [] for lyr in self.signal_layers
         }
         self.static_vias: List[Via] = []
+        # Virtual BGA exit runway segments (prevent earlier nets from entombing unrouted exits)
+        self.runway_segments_by_layer: Dict[str, List[TraceSegment]] = {
+            lyr: [] for lyr in self.signal_layers
+        }
         self._populate_static_index()
 
         # Dynamic routed copper by net_id
@@ -151,6 +161,66 @@ class ClearanceKernel:
         for via in vias:
             self.static_vias.append(via)
             self.static_index.add_via(via, layers=self.signal_layers)
+
+    def add_escape_runways(self, escape_plan: object, runway_mm: float = 0.80) -> None:
+        """Register virtual outward keepout runways in front of every escaped BGA exit port.
+
+        Prevents earlier-routed nets from turning sideways right across an adjacent unrouted
+        BGA exit port and entombing it inside the neckdown collar. Runways are ONLY used as
+        A* keepouts for OTHER nets (never emitted as PCB copper and ignored by check_segment).
+        """
+        escaped_pins = getattr(escape_plan, "escaped_pins", None)
+        if not escaped_pins:
+            return
+        for ep in escaped_pins.values():
+            if ep.layer not in self.signal_layers:
+                continue
+            bga = self.board.bgas.get(ep.footprint_ref)
+            if bga is None:
+                continue
+            bx0, by0, bx1, by1 = bga.bbox
+            ex, ey = ep.exit_pos.x, ep.exit_pos.y
+            # Determine outward unit normal from the BGA face this pin exited
+            dx_l = bx0 - ex
+            dx_r = ex - bx1
+            dy_t = by0 - ey
+            dy_b = ey - by1
+            best = max(dx_l, dx_r, dy_t, dy_b)
+            if best <= 0.0:
+                continue
+            if best == dx_l:
+                ox, oy = -1.0, 0.0
+            elif best == dx_r:
+                ox, oy = 1.0, 0.0
+            elif best == dy_t:
+                ox, oy = 0.0, -1.0
+            else:
+                ox, oy = 0.0, 1.0
+            # Keep runway strictly inside BGA neckdown collar so adjacent 0.40mm ports stay parallel
+            cmin_x, cmin_y, cmax_x, cmax_y = bga.neckdown_collar.bounds
+            max_len = runway_mm
+            if ox < 0:
+                max_len = min(max_len, max(0.0, ex - cmin_x - 0.15))
+            elif ox > 0:
+                max_len = min(max_len, max(0.0, cmax_x - ex - 0.15))
+            elif oy < 0:
+                max_len = min(max_len, max(0.0, ey - cmin_y - 0.15))
+            else:
+                max_len = min(max_len, max(0.0, cmax_y - ey - 0.15))
+            if max_len < 0.25:
+                continue
+            r_end = Point2D(round(ex + ox * max_len, 4), round(ey + oy * max_len, 4))
+            neck_w = bga.effective_neckdown_width(self.config)
+            self.runway_segments_by_layer[ep.layer].append(
+                TraceSegment(
+                    net_id=ep.net_id,
+                    layer=ep.layer,
+                    start=ep.exit_pos,
+                    end=r_end,
+                    width_mm=neck_w,
+                    is_neckdown=True,
+                )
+            )
 
     def _populate_static_index(self) -> None:
         for fp in self.board.footprints.values():
@@ -263,11 +333,34 @@ class ClearanceKernel:
             return False
         return bool(self._bga_collar_union.covers(Point(pt.x, pt.y)))
 
+    def is_in_tight_neckdown_collar(self, pt: Point2D) -> bool:
+        if self._tight_bga_collar_union is None:
+            return False
+        return bool(self._tight_bga_collar_union.covers(Point(pt.x, pt.y)))
+
     def segment_in_neckdown_collar(self, p0: Point2D, p1: Point2D) -> bool:
         if not self._bga_collars:
             return False
         line = LineString([p0.as_tuple(), p1.as_tuple()])
         return any(c.covers(line) for c in self._bga_collars)
+
+    def segment_in_tight_neckdown_collar(self, p0: Point2D, p1: Point2D) -> bool:
+        if not self._tight_bga_collars:
+            return False
+        line = LineString([p0.as_tuple(), p1.as_tuple()])
+        return any(c.covers(line) for c in self._tight_bga_collars)
+
+    def effective_neckdown_clearance_mm(self, pt: Optional[Point2D] = None) -> float:
+        base = self.config.impedance.neckdown.clearance_mm
+        if pt is not None and self.is_in_tight_neckdown_collar(pt):
+            return min(base, self.config.manufacturing.min_clearance_mm)
+        return base
+
+    def effective_neckdown_width_mm(self, pt: Optional[Point2D] = None) -> float:
+        base = self.config.impedance.neckdown.width_mm
+        if pt is not None and self.is_in_tight_neckdown_collar(pt):
+            return min(base, self.config.manufacturing.min_trace_width_mm)
+        return base
 
     def is_inside_board(self, pt: Point2D, extra_margin_mm: float = 0.0) -> bool:
         if self._safe_outline is None:
@@ -332,13 +425,13 @@ class ClearanceKernel:
         # Pad/via obstacles use manufacturing/DRC clearance (or neckdown inside BGA collar)
         if kind_b in {"pad", "via"}:
             if neck and self.config.impedance.neckdown.enabled:
-                return self.config.impedance.neckdown.clearance_mm
+                return self.effective_neckdown_clearance_mm(pos)
             return self.drc_pad_via_clearance_mm
 
         spec_a = self.board.ddr_groups.get(net_a)
         spec_b = self.board.ddr_groups.get(net_b)
         is_partner = spec_a.diff_partner_net_id == net_b
-        return self.config.required_e2e_clearance_mm(
+        req = self.config.required_e2e_clearance_mm(
             spec_a.signal_class.value,
             spec_a.group_id,
             width_a,
@@ -349,6 +442,9 @@ class ClearanceKernel:
             in_neckdown=neck,
             layer=layer,
         )
+        if neck and not is_partner and pos is not None and self.is_in_tight_neckdown_collar(pos):
+            return min(req, self.config.manufacturing.min_clearance_mm)
+        return req
 
     def max_search_radius_mm(self, layer: str = "F.Cu") -> float:
         se_w = self.config.se_width(layer)
@@ -423,6 +519,7 @@ class ClearanceKernel:
                     seg.width_mm,
                     it.net_id,
                     it.width_mm,
+                    pos=mid,
                     in_neckdown=in_neck,
                     layer=seg.layer,
                     kind_b=it.kind,
@@ -522,7 +619,7 @@ class ClearanceKernel:
 
         in_neck = self.is_in_neckdown_collar(via.pos)
         req_clr = (
-            self.config.impedance.neckdown.clearance_mm
+            self.effective_neckdown_clearance_mm(via.pos)
             if (in_neck and self.config.impedance.neckdown.enabled)
             else self.drc_pad_via_clearance_mm
         )

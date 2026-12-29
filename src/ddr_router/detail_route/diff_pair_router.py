@@ -603,6 +603,7 @@ def _route_fallback_paired_legs(
                 grid_step_mm=grid_step_mm,
                 corridor_polygon=corridor_polygon,
                 corridor_margin_mm=corridor_margin_mm + 2.0,
+                hard_block_net_ids={pair.neg_net_id},
                 allow_sharing=allow_sharing,
                 present_factor=present_factor,
                 history_grid=history_grid,
@@ -637,6 +638,7 @@ def _route_fallback_paired_legs(
                 grid_step_mm=grid_step_mm,
                 corridor_polygon=corridor_polygon,
                 corridor_margin_mm=corridor_margin_mm + 2.0,
+                hard_block_net_ids={pair.pos_net_id},
                 allow_sharing=allow_sharing,
                 present_factor=present_factor,
                 history_grid=history_grid,
@@ -1109,28 +1111,53 @@ def route_diff_pair_tree(
             elif ep.net_id == pair.neg_net_id:
                 esc_neg_segs.extend(ep.segments)
 
-    queue = deque([eff_root])
-    while queue:
-        u_id = queue.popleft()
+    # Collect all tree edges in BFS order; for linear 3+ hop fly-by chains (e.g. U1->U2->U3->VTT),
+    # route the terminal DRAM->VTT leg BEFORE the inter-DRAM bridge (U2->U3) so both U1->U2 and
+    # U3->VTT stay 0-via planar on F.Cu while U2->U3 bridges cleanly underneath via B.Cu (<=2 vias)!
+    bfs_edges: List[Tuple[str, TopologyEdge, bool, int]] = []
+    q_scan = deque([eff_root])
+    while q_scan:
+        u_id = q_scan.popleft()
         u_node = pos_tree.nodes[u_id]
-        u_pos, u_neg, u_lyr = node_pair_pts[u_id]
-        out_edges = eff_children.get(u_id, [])
-        is_branch_split = u_node.kind == "steiner_branch" and len(out_edges) >= 2
-        alt_layer = (
-            kernel.signal_layers[1]
-            if len(kernel.signal_layers) >= 2
-            else kernel.signal_layers[0]
-        )
+        out_e = eff_children.get(u_id, [])
+        is_bs = u_node.kind == "steiner_branch" and len(out_e) >= 2
+        for e_i, ed in enumerate(out_e):
+            bfs_edges.append((u_id, ed, is_bs, e_i))
+            q_scan.append(ed.child_id)
 
-        for e_idx, edge in enumerate(out_edges):
+    # Detect linear fly-by/daisy chain ending at VTT: [root->D1, D1->D2, ..., Dk->VTT]
+    # Try both leg orders: (a) U1->U2, U3->VTT, U2->U3 (keeps both ends 0-via planar)
+    # and (b) standard U1->U2, U2->U3, U3->VTT if (a) hits a landing pinch at U3.
+    edge_orders: List[List[Tuple[str, TopologyEdge, bool, int]]] = [bfs_edges]
+    if (
+        len(bfs_edges) >= 3
+        and not any(item[2] for item in bfs_edges)
+        and pos_tree.nodes[bfs_edges[-1][1].child_id].kind == "vtt_pin"
+    ):
+        reordered = [bfs_edges[0], bfs_edges[-1]] + bfs_edges[1:-1]
+        edge_orders = [reordered, bfs_edges]
+
+    alt_layer = (
+        kernel.signal_layers[1]
+        if len(kernel.signal_layers) >= 2
+        else kernel.signal_layers[0]
+    )
+
+    for order_edges in edge_orders:
+        all_pos_segs = []
+        all_neg_segs = []
+        all_pos_vias = []
+        all_neg_vias = []
+        all_centerline = []
+        vias_used = escape_vias_pos
+        order_ok = True
+
+        for u_id, edge, is_branch_split, e_idx in order_edges:
+            u_pos, u_neg, u_lyr = node_pair_pts[u_id]
             v_id = edge.child_id
             v_pos, v_neg, v_lyr = node_pair_pts[v_id]
 
             if u_neg is not None and v_neg is not None:
-                # For a 3-way differential branch (T-topology / Star), two 2-wire pairs
-                # cannot split planarly on one layer without crossing (Jordan curve theorem).
-                # Route branch 0 on u_lyr and drop branch >=1 via a symmetric via pair at the
-                # split node to alt_layer (returning to v_lyr at the DRAM pad => <= 2 vias/leg).
                 use_split_via = (
                     is_branch_split
                     and e_idx >= 1
@@ -1140,14 +1167,12 @@ def route_diff_pair_tree(
                 branch_start_lyr = alt_layer if use_split_via else u_lyr
                 branch_init_vias = vias_used + (1 if use_split_via else 0)
 
-                # If v_id has a downstream VTT resistor child, keep the VTT-facing side of v_id open.
-                # For a split branch targeting a DRAM without VTT, also avoid landing from behind
-                # the DRAM away from u_id when u_id and v_id are nearly collinear horizontally.
                 avoid_vec: Optional[Tuple[float, float]] = None
                 for child_e in eff_children.get(v_id, ()):
                     cnd = pos_tree.nodes[child_e.child_id]
-                    if cnd.kind == "vtt_pin":
-                        avoid_vec = _unit_vec(cnd.pos.x - v_pos.x, cnd.pos.y - v_pos.y)
+                    if cnd.kind in ("vtt_pin", "dram_pin"):
+                        c_pos = node_pair_pts[cnd.node_id][0] if cnd.node_id in node_pair_pts else cnd.pos
+                        avoid_vec = _unit_vec(c_pos.x - v_pos.x, c_pos.y - v_pos.y)
                         break
                 if avoid_vec is None and is_branch_split and pos_tree.nodes[v_id].kind == "dram_pin":
                     root_pos = pos_tree.nodes[pos_tree.root_id].pos
@@ -1181,9 +1206,20 @@ def route_diff_pair_tree(
                         avoid_land_dir_vec=av,
                     )
 
-                if is_branch_split and e_idx == 0 and u_lyr == v_lyr and vias_used < max_vias:
-                    # Keep branch 0 (M -> U2) 0-via coupled on u_lyr so the 2-via budget stays
-                    # reserved for branch 1 (M -> U3) split via pair at any grid resolution!
+                prefer_zero_via = (
+                    not is_branch_split
+                    and len(order_edges) >= 3
+                    and u_lyr == v_lyr
+                    and vias_used < max_vias
+                    and (
+                        pos_tree.nodes[u_id].kind == "source_pin"
+                        or pos_tree.nodes[v_id].kind == "vtt_pin"
+                    )
+                )
+                if (
+                    (is_branch_split and e_idx == 0 and u_lyr == v_lyr and vias_used < max_vias)
+                    or prefer_zero_via
+                ):
                     leg = _try_leg(u_lyr, vias_used, vias_used, corridor_polygon, avoid_vec)
                     if not leg.success and corridor_polygon is not None:
                         leg = _try_leg(u_lyr, vias_used, vias_used, None, avoid_vec)
@@ -1194,7 +1230,6 @@ def route_diff_pair_tree(
                     if not leg.success and corridor_polygon is not None:
                         leg = _try_leg(branch_start_lyr, branch_init_vias, max_vias, None, avoid_vec)
                     if not leg.success:
-                        # Retry without split via if planar routing succeeds cleanly
                         use_split_via = False
                         leg = _try_leg(u_lyr, vias_used, max_vias, corridor_polygon, avoid_vec)
                         if not leg.success and corridor_polygon is not None:
@@ -1203,13 +1238,11 @@ def route_diff_pair_tree(
                     leg = _try_leg(u_lyr, vias_used, max_vias, corridor_polygon, avoid_vec)
                     if not leg.success and corridor_polygon is not None:
                         leg = _try_leg(u_lyr, vias_used, max_vias, None, avoid_vec)
+                    if not leg.success and avoid_vec is not None:
+                        leg = _try_leg(u_lyr, vias_used, max_vias, None, None)
                 if not leg.success:
-                    return DiffPairRouteResult(
-                        pair_name=pair.name,
-                        pos_net_id=pair.pos_net_id,
-                        neg_net_id=pair.neg_net_id,
-                        success=False,
-                    )
+                    order_ok = False
+                    break
                 if use_split_via:
                     vp = config.via_rules.signal_via.pad_mm
                     vd = config.via_rules.signal_via.drill_mm
@@ -1247,17 +1280,20 @@ def route_diff_pair_tree(
                     allow_neckdown=False,
                 )
                 if not leg_se.success:
-                    return DiffPairRouteResult(
-                        pair_name=pair.name,
-                        pos_net_id=pair.pos_net_id,
-                        neg_net_id=pair.neg_net_id,
-                        success=False,
-                    )
+                    order_ok = False
+                    break
                 all_pos_segs.extend(leg_se.segments)
                 all_pos_vias.extend(leg_se.vias)
                 vias_used += len(leg_se.vias)
-
-            queue.append(v_id)
+        if order_ok:
+            break
+    else:
+        return DiffPairRouteResult(
+            pair_name=pair.name,
+            pos_net_id=pair.pos_net_id,
+            neg_net_id=pair.neg_net_id,
+            success=False,
+        )
 
     p_len = sum(s.length_mm for s in all_pos_segs)
     n_len = sum(s.length_mm for s in all_neg_segs)

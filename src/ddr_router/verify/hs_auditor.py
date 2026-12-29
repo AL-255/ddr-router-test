@@ -164,6 +164,10 @@ def _point_in_any_bga_collar(pt: Point, board: BoardModel) -> bool:
     return any(bga.neckdown_collar.covers(pt) for bga in board.bgas.values())
 
 
+def _point_in_tight_bga_collar(pt: Point, board: BoardModel) -> bool:
+    return any(bga.neckdown_collar.covers(pt) for bga in board.bgas.values() if bga.is_tight_pad)
+
+
 def _check_spacing_and_neckdown(
     board: BoardModel,
     config: RouterConfig,
@@ -260,6 +264,10 @@ def _check_spacing_and_neckdown(
                     in_neckdown=in_neck,
                     layer=layer,
                 )
+                if in_neck and not is_partner and (
+                    _point_in_tight_bga_collar(p_a, board) or _point_in_tight_bga_collar(p_b, board)
+                ):
+                    req = min(req, config.manufacturing.min_clearance_mm)
 
                 # For diff partners, check tolerance around gap (min gap check here)
                 eff_req = req - 0.015 if is_partner else req
