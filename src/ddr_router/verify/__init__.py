@@ -1,5 +1,10 @@
-"""Independent high-speed DDR auditing, KiCad DRC runner, and PNG renderer."""
+"""Independent high-speed DDR auditing, KiCad DRC runner, benchmarking, and PNG renderer."""
 
+from .benchmark import (
+    BenchmarkEntry,
+    BenchmarkSuiteResult,
+    run_benchmark_suite,
+)
 from .hs_auditor import (
     HighSpeedAuditReport,
     NetTimingMetrics,
@@ -22,6 +27,8 @@ from .kicad_drc import (
 from .renderer import export_pcb_svg, render_board_views, svg_to_png
 
 __all__ = [
+    "BenchmarkEntry",
+    "BenchmarkSuiteResult",
     "DRCReport",
     "DRCUnconnected",
     "DRCViolation",
@@ -38,6 +45,7 @@ __all__ = [
     "find_kicad_cli",
     "load_package_delays_csv",
     "render_board_views",
+    "run_benchmark_suite",
     "run_kicad_drc",
     "svg_to_png",
 ]

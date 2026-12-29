@@ -193,21 +193,83 @@ class PathFinderRouter:
         vias_used = 0
         default_lyr = kernel.signal_layers[0]
 
+        # Resolve virtual steiner_branch tap positions: if a short tap sits inside a
+        # higher-priority net's clearance halo (e.g., CK 5W guard), mirror it to the clear
+        # opposite side of its DRAM pad while preserving <= max_stub_mm.
+        node_pos: Dict[str, Point2D] = {nid: nd.pos for nid, nd in tree.nodes.items()}
+        se_w = self.config.se_width(default_lyr)
+        for nid, nd in tree.nodes.items():
+            if nd.kind != "steiner_branch":
+                continue
+            probe = TraceSegment(
+                net_id,
+                default_lyr,
+                Point2D(nd.pos.x - 0.05, nd.pos.y),
+                Point2D(nd.pos.x + 0.05, nd.pos.y),
+                se_w,
+            )
+            if kernel.check_segment(probe).ok:
+                continue
+            # Find attached dram_pin child to mirror across; else nudge virtual entry point
+            dram_child = None
+            for edge in children.get(nid, []):
+                cnd = tree.nodes[edge.child_id]
+                if cnd.kind == "dram_pin" and nd.pos.distance_to(cnd.pos) <= 2.5:
+                    dram_child = cnd
+                    break
+            if dram_child is not None:
+                dx = nd.pos.x - dram_child.pos.x
+                dy = nd.pos.y - dram_child.pos.y
+                cands = (
+                    Point2D(round(dram_child.pos.x - dx, 4), round(dram_child.pos.y - dy, 4)),
+                    Point2D(round(dram_child.pos.x + dy, 4), round(dram_child.pos.y - dx, 4)),
+                    Point2D(round(dram_child.pos.x - dy, 4), round(dram_child.pos.y + dx, 4)),
+                    dram_child.pos,
+                )
+            else:
+                cands = tuple(
+                    Point2D(round(nd.pos.x + ox, 4), round(nd.pos.y + oy, 4))
+                    for ox, oy in (
+                        (0.0, 0.8),
+                        (0.0, -0.8),
+                        (0.0, 1.6),
+                        (0.0, -1.6),
+                        (0.8, 0.0),
+                        (-0.8, 0.0),
+                        (0.0, 2.5),
+                        (0.0, -2.5),
+                    )
+                )
+            for cand_pt in cands:
+                cprobe = TraceSegment(
+                    net_id,
+                    default_lyr,
+                    Point2D(cand_pt.x - 0.05, cand_pt.y),
+                    Point2D(cand_pt.x + 0.05, cand_pt.y),
+                    se_w,
+                )
+                if kernel.check_segment(cprobe).ok:
+                    node_pos[nid] = cand_pt
+                    break
+
         queue = deque([tree.root_id])
         while queue:
             u_id = queue.popleft()
-            u_node = tree.nodes[u_id]
+            u_pos = node_pos[u_id]
             for edge in children.get(u_id, []):
                 v_id = edge.child_id
-                v_node = tree.nodes[v_id]
+                v_pos = node_pos[v_id]
+                if u_pos.distance_to(v_pos) <= 1e-4:
+                    queue.append(v_id)
+                    continue
 
                 # First try within the global corridor; if that fails, widen corridor
                 res = route_octilinear(
                     kernel,
                     net_id,
-                    u_node.pos,
+                    u_pos,
                     default_lyr,
-                    v_node.pos,
+                    v_pos,
                     default_lyr,
                     max_vias=max_vias,
                     initial_vias=vias_used,
@@ -222,9 +284,9 @@ class PathFinderRouter:
                     res = route_octilinear(
                         kernel,
                         net_id,
-                        u_node.pos,
+                        u_pos,
                         default_lyr,
-                        v_node.pos,
+                        v_pos,
                         default_lyr,
                         max_vias=max_vias,
                         initial_vias=vias_used,

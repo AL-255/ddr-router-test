@@ -27,6 +27,9 @@ dev = [
     "pytest>=8.0",
 ]
 
+[project.scripts]
+ddr-router = "ddr_router.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

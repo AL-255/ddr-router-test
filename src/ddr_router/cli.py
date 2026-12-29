@@ -1,0 +1,213 @@
+"""Command-line interface (`ddr-router`) for routing, auditing, rendering, and benchmarking."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import List, Optional, Sequence
+
+from .config.presets import build_preset_config
+from .config.schema import RouterConfig, load_config
+from .pipeline import PipelineOptions, run_ddr_routing_pipeline
+from .verify.benchmark import TopologyName, run_benchmark_suite
+from .verify.hs_auditor import audit_kicad_pcb
+from .verify.kicad_drc import run_kicad_drc
+from .verify.renderer import render_board_views
+
+_TOPOLOGIES = ("fly_by", "t_topology", "daisy_chain", "star", "multidrop")
+_STACKUPS = ("JLC04161H-3313", "JLC04161H-7628")
+
+
+def _resolve_config(
+    *,
+    config_path: Optional[str],
+    stackup: str,
+    topology: str,
+    max_vias: Optional[int] = None,
+    spacing_mult: Optional[float] = None,
+) -> RouterConfig:
+    if config_path:
+        cfg = load_config(config_path)
+        if topology:
+            cfg.topology.addr_cmd_ctrl_clock.mode = topology  # type: ignore[assignment]
+    else:
+        cfg = build_preset_config(stackup, "50_100", topology)  # type: ignore[arg-type]
+
+    if max_vias is not None:
+        for key in list(cfg.via_rules.max_vias_per_net.keys()):
+            cfg.via_rules.max_vias_per_net[key] = max_vias
+    if spacing_mult is not None:
+        cfg.spacing_rules.intra_group_kw = spacing_mult
+        if cfg.spacing_rules.inter_group_kw < spacing_mult:
+            cfg.spacing_rules.inter_group_kw = spacing_mult
+    return cfg
+
+
+def _cmd_route(args: argparse.Namespace) -> int:
+    cfg = _resolve_config(
+        config_path=args.config,
+        stackup=args.stackup,
+        topology=args.topology,
+        max_vias=args.max_vias,
+        spacing_mult=args.spacing_mult,
+    )
+    opts = PipelineOptions(
+        enable_pin_swap=not args.no_pin_swap,
+        enable_length_tuning=not args.no_length_tune,
+        run_drc=not args.skip_drc,
+        render_dir=Path(args.render_dir) if args.render_dir else None,
+        grid_step_mm=args.grid_step,
+        max_detail_iterations=args.max_iterations,
+    )
+    res = run_ddr_routing_pipeline(args.input, args.output, cfg, opts)
+    summary = res.to_summary_dict()
+    if args.report_json:
+        out_j = Path(args.report_json)
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    print(json.dumps(summary, indent=2))
+    return 0 if res.passed else 1
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    cfg = _resolve_config(
+        config_path=args.config,
+        stackup=args.stackup,
+        topology=args.topology,
+    )
+    audit = audit_kicad_pcb(args.input, cfg)
+    drc = None if args.skip_drc else run_kicad_drc(args.input)
+    payload = {
+        "audit": audit.to_dict(),
+        "drc": (
+            {
+                "passed": drc.passed,
+                "kicad_version": drc.kicad_version,
+                "error_count": drc.error_count,
+                "warning_count": drc.warning_count,
+                "unconnected_count": drc.unconnected_count,
+            }
+            if drc is not None
+            else None
+        ),
+        "overall_passed": audit.passed and (True if drc is None else drc.passed),
+    }
+    text = json.dumps(payload, indent=2)
+    if args.out_json:
+        out_j = Path(args.out_json)
+        out_j.parent.mkdir(parents=True, exist_ok=True)
+        out_j.write_text(text, encoding="utf-8")
+    print(text)
+    return 0 if payload["overall_passed"] else 1
+
+
+def _cmd_render(args: argparse.Namespace) -> int:
+    outputs = render_board_views(
+        args.input,
+        args.out_dir,
+        prefix=args.prefix,
+        zoom=args.zoom,
+    )
+    print(json.dumps({k: str(v) for k, v in outputs.items()}, indent=2))
+    return 0
+
+
+def _cmd_benchmark(args: argparse.Namespace) -> int:
+    topos: List[TopologyName] = [
+        t.strip()  # type: ignore[misc]
+        for t in args.topologies.split(",")
+        if t.strip()
+    ]
+    for t in topos:
+        if t not in _TOPOLOGIES:
+            raise ValueError(f"Unsupported topology '{t}'; choose from {_TOPOLOGIES}")
+    base_cfg = load_config(args.config) if args.config else None
+    suite = run_benchmark_suite(
+        args.baseline,
+        args.out_dir,
+        topologies=topos,
+        stackup_preset=args.stackup,
+        base_config=base_cfg,
+        run_drc=not args.skip_drc,
+        render_views=args.render,
+    )
+    print(suite.to_markdown())
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the ``ddr-router`` top-level CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="ddr-router",
+        description="Automated DDR3/DDR3L PCB router, auditor, and benchmark harness for KiCad.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    # route
+    p_route = sub.add_parser("route", help="Run the full 7-stage automated DDR router")
+    p_route.add_argument("--input", required=True, help="Input .kicad_pcb path")
+    p_route.add_argument("--output", required=True, help="Output routed .kicad_pcb path")
+    p_route.add_argument("--topology", choices=_TOPOLOGIES, default="fly_by")
+    p_route.add_argument("--stackup", choices=_STACKUPS, default="JLC04161H-3313")
+    p_route.add_argument("--config", default=None, help="Optional YAML constraint config")
+    p_route.add_argument("--max-vias", type=int, default=None, help="Override max vias/net")
+    p_route.add_argument("--spacing-mult", type=float, default=None, help="Override intra-group kW")
+    p_route.add_argument("--grid-step", type=float, default=0.10, help="Detail A* grid step (mm)")
+    p_route.add_argument("--max-iterations", type=int, default=20, help="PathFinder max iterations")
+    p_route.add_argument("--no-pin-swap", action="store_true", help="Disable legal DQ pin swapping")
+    p_route.add_argument("--no-length-tune", action="store_true", help="Skip length/skew tuning")
+    p_route.add_argument("--render-dir", default=None, help="Optional directory for PNG renders")
+    p_route.add_argument("--skip-drc", action="store_true", help="Skip kicad-cli pcb drc check")
+    p_route.add_argument("--report-json", default=None, help="Write JSON summary report")
+    p_route.set_defaults(func=_cmd_route)
+
+    # verify
+    p_ver = sub.add_parser("verify", help="Run independent HS DDR audit + kicad-cli DRC")
+    p_ver.add_argument("--input", required=True, help="Input .kicad_pcb path")
+    p_ver.add_argument("--config", default=None, help="Optional YAML constraint config")
+    p_ver.add_argument("--topology", choices=_TOPOLOGIES, default="fly_by")
+    p_ver.add_argument("--stackup", choices=_STACKUPS, default="JLC04161H-3313")
+    p_ver.add_argument("--out-json", default=None, help="Write full audit JSON report")
+    p_ver.add_argument("--skip-drc", action="store_true", help="Skip kicad-cli pcb drc")
+    p_ver.set_defaults(func=_cmd_verify)
+
+    # render
+    p_ren = sub.add_parser("render", help="Export composite, F.Cu, and B.Cu PNG renders")
+    p_ren.add_argument("--input", required=True, help="Input .kicad_pcb path")
+    p_ren.add_argument("--out-dir", required=True, help="Output directory for SVG/PNG renders")
+    p_ren.add_argument("--prefix", default="board", help="Filename prefix")
+    p_ren.add_argument("--zoom", type=float, default=4.0, help="PNG rasterization zoom")
+    p_ren.set_defaults(func=_cmd_render)
+
+    # benchmark
+    p_ben = sub.add_parser(
+        "benchmark",
+        help="Strip baseline DDR copper, route across topologies, and emit scorecard",
+    )
+    p_ben.add_argument("--baseline", required=True, help="Manual baseline .kicad_pcb path")
+    p_ben.add_argument("--out-dir", required=True, help="Output directory for routed PCBs & reports")
+    p_ben.add_argument(
+        "--topologies",
+        default="fly_by,t_topology,daisy_chain,star,multidrop",
+        help="Comma-separated list of topologies to benchmark",
+    )
+    p_ben.add_argument("--stackup", choices=_STACKUPS, default="JLC04161H-3313")
+    p_ben.add_argument("--config", default=None, help="Optional YAML constraint config")
+    p_ben.add_argument("--skip-drc", action="store_true", help="Skip kicad-cli pcb drc")
+    p_ben.add_argument("--render", action="store_true", help="Also render PNG views per topology")
+    p_ben.set_defaults(func=_cmd_benchmark)
+
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint for ``ddr-router``."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

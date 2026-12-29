@@ -218,6 +218,70 @@ def _pair_has_self_violation(
     return False
 
 
+def _remove_endpoint_reversals(
+    segments: Sequence[TraceSegment],
+    max_snap_mm: float = 0.50,
+) -> List[TraceSegment]:
+    """Eliminate tiny 180-deg grid-snap overshoots at start/end of a centerline route.
+
+    When an A* goal coordinate sits slightly before its nearest grid vertex along the
+    final approach direction, the grid-to-exact snap appends a short backward segment
+    (180-deg reversal) that would cause ``expand_centerline_to_pair`` to swap P/N sides.
+    Trimming the overshoot preserves exact endpoints while keeping the centerline monotonic.
+    """
+    segs = list(segments)
+    # Trim backward overshoot at the end
+    while len(segs) >= 2:
+        prev, last = segs[-2], segs[-1]
+        if prev.layer != last.layer or last.length_mm > max_snap_mm:
+            break
+        v1x, v1y = prev.end.x - prev.start.x, prev.end.y - prev.start.y
+        v2x, v2y = last.end.x - last.start.x, last.end.y - last.start.y
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if l1 < 1e-6 or l2 < 1e-6:
+            break
+        dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
+        if dot < -0.5:
+            # Replace prev+last with a single segment from prev.start -> last.end
+            segs = segs[:-2] + [
+                TraceSegment(
+                    net_id=prev.net_id,
+                    layer=prev.layer,
+                    start=prev.start,
+                    end=last.end,
+                    width_mm=prev.width_mm,
+                )
+            ]
+        else:
+            break
+
+    # Trim backward overshoot at the start
+    while len(segs) >= 2:
+        first, nxt = segs[0], segs[1]
+        if first.layer != nxt.layer or first.length_mm > max_snap_mm:
+            break
+        v1x, v1y = first.end.x - first.start.x, first.end.y - first.start.y
+        v2x, v2y = nxt.end.x - nxt.start.x, nxt.end.y - nxt.start.y
+        l1, l2 = math.hypot(v1x, v1y), math.hypot(v2x, v2y)
+        if l1 < 1e-6 or l2 < 1e-6:
+            break
+        dot = (v1x * v2x + v1y * v2y) / (l1 * l2)
+        if dot < -0.5:
+            segs = [
+                TraceSegment(
+                    net_id=nxt.net_id,
+                    layer=nxt.layer,
+                    start=first.start,
+                    end=nxt.end,
+                    width_mm=nxt.width_mm,
+                )
+            ] + segs[2:]
+        else:
+            break
+
+    return [s for s in segs if s.length_mm > 1e-5]
+
+
 def expand_centerline_to_pair(
     centerline_segments: Sequence[TraceSegment],
     centerline_vias: Sequence[Via],
@@ -527,6 +591,8 @@ def route_diff_pair(
     allow_sharing: bool = False,
     present_factor: float = 1.0,
     history_grid: Optional[Dict[str, Tuple[float, float, float, object]]] = None,
+    existing_pos_segs: Sequence[TraceSegment] = (),
+    existing_neg_segs: Sequence[TraceSegment] = (),
 ) -> DiffPairRouteResult:
     """Route a 2-terminal coupled differential pair using centerline-first super-trace A*."""
     config = kernel.config
@@ -567,29 +633,60 @@ def route_diff_pair(
         w_super=w_super,
     )
 
-    # Build top polarity-compatible (launch_dir, land_out_dir) pairs (pos_side_launch == -pos_side_land)
+    # Build polarity-compatible (launch_dir, land_out_dir) pairs (pos_side_launch == -pos_side_land)
     compat_pairs: List[Tuple[float, int, int, int]] = []
-    for sc_s, d_s, side_s in launch_cands[:4]:
-        for sc_e, d_e, side_e in land_cands[:4]:
+    for sc_s, d_s, side_s in launch_cands[:6]:
+        for sc_e, d_e, side_e in land_cands[:6]:
             if side_s == -side_e and sc_s > -20.0 and sc_e > -20.0:
                 compat_pairs.append((sc_s + sc_e, d_s, d_e, side_s))
     compat_pairs.sort(key=lambda item: item[0], reverse=True)
 
-    for _, launch_dir, land_out_dir, pos_side in compat_pairs[:4]:
+    lead_mm = max(0.25, 2.0 * half_c2c)
+    for _, launch_dir, land_out_dir, pos_side in compat_pairs[:8]:
         launch_mid, p_launch_pts, n_launch_pts = _build_pad_breakout(
             pos_start, neg_start, launch_dir, pos_side, half_c2c, is_landing=False
         )
         land_mid, p_land_pts, n_land_pts = _build_pad_breakout(
             pos_end, neg_end, land_out_dir, -pos_side, half_c2c, is_landing=True
         )
+        # Reject breakout immediately if launch/landing stubs cross already-routed tree legs
+        if existing_pos_segs or existing_neg_segs:
+            cand_p_ends = _polyline_to_segments(p_launch_pts, pair.pos_net_id, start_layer, w_diff) + _polyline_to_segments(p_land_pts, pair.pos_net_id, end_layer, w_diff)
+            cand_n_ends = _polyline_to_segments(n_launch_pts, pair.neg_net_id, start_layer, w_diff) + _polyline_to_segments(n_land_pts, pair.neg_net_id, end_layer, w_diff)
+            if _pair_has_self_violation(
+                list(existing_pos_segs) + cand_p_ends,
+                list(existing_neg_segs) + cand_n_ends,
+                config,
+            ):
+                continue
         land_approach_dir = (land_out_dir + 4) & 7
+
+        # Advance launch/landing by a short straight lead-in along launch_dir / land_out_dir
+        # so the first and last centerline segments match the breakout orientation exactly
+        # and expand_centerline_to_pair miters any initial/final 45-deg turn with zero pinch.
+        l_ux, l_uy = _octilinear_unit(launch_dir)
+        e_ux, e_uy = _octilinear_unit(land_out_dir)
+        if launch_mid.distance_to(land_mid) > 3.0 * lead_mm:
+            start_lead = Point2D(
+                round(launch_mid.x + l_ux * lead_mm, 6),
+                round(launch_mid.y + l_uy * lead_mm, 6),
+            )
+            end_lead = Point2D(
+                round(land_mid.x + e_ux * lead_mm, 6),
+                round(land_mid.y + e_uy * lead_mm, 6),
+            )
+            used_leads = True
+        else:
+            start_lead = launch_mid
+            end_lead = land_mid
+            used_leads = False
 
         res = route_octilinear(
             kernel,
             pair.pos_net_id,
-            launch_mid,
+            start_lead,
             start_layer,
-            land_mid,
+            end_lead,
             end_layer,
             copper_width_mm=w_super,
             clearance_ref_width_mm=w_diff,
@@ -609,8 +706,21 @@ def route_diff_pair(
         if not res.success or not res.segments:
             continue
 
+        raw_center = list(res.segments)
+        if used_leads:
+            raw_center = (
+                [TraceSegment(pair.pos_net_id, start_layer, launch_mid, start_lead, w_super)]
+                + raw_center
+                + [TraceSegment(pair.pos_net_id, end_layer, end_lead, land_mid, w_super)]
+            )
+        clean_center_segs = _remove_endpoint_reversals(
+            raw_center, max_snap_mm=max(0.50, 2.0 * grid_step_mm)
+        )
+        if not clean_center_segs:
+            continue
+
         p_trunk, n_trunk, p_vias, n_vias = expand_centerline_to_pair(
-            res.segments,
+            clean_center_segs,
             res.vias,
             pos_net_id=pair.pos_net_id,
             neg_net_id=pair.neg_net_id,
@@ -653,7 +763,11 @@ def route_diff_pair(
         p_segs.extend(_polyline_to_segments(p_land_pts, pair.pos_net_id, end_layer, w_diff))
         n_segs.extend(_polyline_to_segments(n_land_pts, pair.neg_net_id, end_layer, w_diff))
 
-        if _pair_has_self_violation(p_segs, n_segs, config):
+        if _pair_has_self_violation(
+            list(existing_pos_segs) + p_segs,
+            list(existing_neg_segs) + n_segs,
+            config,
+        ):
             continue
 
         p_len = sum(s.length_mm for s in p_segs)
@@ -723,17 +837,70 @@ def route_diff_pair_tree(
     for e in pos_tree.edges:
         children.setdefault(e.parent_id, []).append(e)
 
+    # Infer canonical P->N unit orientation vector and pad spacing from footprint pad pairs
+    orient_x, orient_y = 1.0, 0.0
+    ref_pair_sep = config.diff_width() + config.diff_gap()
+    for ref, ppad in pos_by_ref.items():
+        npad = neg_by_ref.get(ref)
+        if npad is not None:
+            dx = npad.pos.x - ppad.pos.x
+            dy = npad.pos.y - ppad.pos.y
+            dlen = math.hypot(dx, dy)
+            if dlen > 1e-6:
+                orient_x, orient_y = dx / dlen, dy / dlen
+                ref_pair_sep = max(ref_pair_sep, min(dlen, 1.0))
+                break
+
+    # Collapse short Fly-by / Multidrop tap nodes on differential pairs directly to their
+    # DRAM pad pair (zero-stub coupled fly-by is physically superior for CK_P/N and avoids
+    # unroutable sub-millimeter differential tee stubs next to pads).
+    tap_collapse: Dict[str, str] = {}
+    for nid, nd in pos_tree.nodes.items():
+        if nd.kind != "steiner_branch":
+            continue
+        for e in children.get(nid, []):
+            cnd = pos_tree.nodes[e.child_id]
+            if (
+                cnd.kind == "dram_pin"
+                and cnd.footprint_ref in pos_by_ref
+                and cnd.footprint_ref in neg_by_ref
+                and nd.pos.distance_to(cnd.pos) <= 2.5
+            ):
+                tap_collapse[nid] = cnd.node_id
+                break
+
+    eff_children: Dict[str, List[TopologyEdge]] = {}
+    for e in pos_tree.edges:
+        p_id = tap_collapse.get(e.parent_id, e.parent_id)
+        c_id = tap_collapse.get(e.child_id, e.child_id)
+        if p_id == c_id:
+            continue
+        eff_children.setdefault(p_id, []).append(
+            TopologyEdge(
+                parent_id=p_id,
+                child_id=c_id,
+                max_stub_mm=e.max_stub_mm,
+                balance_group_id=e.balance_group_id,
+                layer_hint=e.layer_hint,
+            )
+        )
+    eff_root = tap_collapse.get(pos_tree.root_id, pos_tree.root_id)
+
     node_pair_pts: Dict[str, Tuple[Point2D, Optional[Point2D]]] = {}
     for nid, nd in pos_tree.nodes.items():
+        if nid in tap_collapse:
+            continue
         if nd.footprint_ref and nd.footprint_ref in pos_by_ref:
             pp = pos_by_ref[nd.footprint_ref].pos
             np_pad = neg_by_ref.get(nd.footprint_ref)
             node_pair_pts[nid] = (pp, np_pad.pos if np_pad is not None else None)
         else:
-            h = 0.5 * (config.diff_width() + config.diff_gap())
+            # Space virtual T-split / Star-hub P & N using the pad-pair separation
+            # so coupled breakouts and fallback routing never self-collide on coarse grids
+            h = 0.5 * ref_pair_sep
             node_pair_pts[nid] = (
-                Point2D(nd.pos.x, nd.pos.y - h),
-                Point2D(nd.pos.x, nd.pos.y + h),
+                Point2D(round(nd.pos.x - h * orient_x, 4), round(nd.pos.y - h * orient_y, 4)),
+                Point2D(round(nd.pos.x + h * orient_x, 4), round(nd.pos.y + h * orient_y, 4)),
             )
 
     all_pos_segs: List[TraceSegment] = []
@@ -743,15 +910,37 @@ def route_diff_pair_tree(
     all_centerline: List[Tuple[Point2D, str]] = []
     vias_used = 0
 
-    queue = deque([pos_tree.root_id])
+    queue = deque([eff_root])
     while queue:
         u_id = queue.popleft()
+        u_node = pos_tree.nodes[u_id]
         u_pos, u_neg = node_pair_pts[u_id]
-        for edge in children.get(u_id, []):
+        out_edges = eff_children.get(u_id, [])
+        is_branch_split = u_node.kind == "steiner_branch" and len(out_edges) >= 2
+        alt_layer = (
+            kernel.signal_layers[1]
+            if len(kernel.signal_layers) >= 2
+            else kernel.signal_layers[0]
+        )
+
+        for e_idx, edge in enumerate(out_edges):
             v_id = edge.child_id
             v_pos, v_neg = node_pair_pts[v_id]
 
             if u_neg is not None and v_neg is not None:
+                # For a 3-way differential branch (T-topology / Star), two 2-wire pairs
+                # cannot split planarly on one layer without crossing (Jordan curve theorem).
+                # Route branch 0 on F.Cu and drop branch >=1 via a symmetric via pair at the
+                # split node to B.Cu (returning to F.Cu at the DRAM pad => exactly 2 vias/leg).
+                use_split_via = (
+                    is_branch_split
+                    and e_idx >= 1
+                    and alt_layer != "F.Cu"
+                    and vias_used + 2 <= max_vias
+                )
+                branch_start_lyr = alt_layer if use_split_via else "F.Cu"
+                branch_init_vias = vias_used + (1 if use_split_via else 0)
+
                 leg = route_diff_pair(
                     kernel,
                     pair,
@@ -759,14 +948,40 @@ def route_diff_pair_tree(
                     u_neg,
                     v_pos,
                     v_neg,
+                    start_layer=branch_start_lyr,
+                    end_layer="F.Cu",
                     max_vias=max_vias,
-                    initial_vias=vias_used,
+                    initial_vias=branch_init_vias,
                     grid_step_mm=grid_step_mm,
                     corridor_polygon=corridor_polygon,
                     allow_sharing=allow_sharing,
                     present_factor=present_factor,
                     history_grid=history_grid,
+                    existing_pos_segs=all_pos_segs,
+                    existing_neg_segs=all_neg_segs,
                 )
+                if not leg.success and use_split_via:
+                    # Retry without split via if planar routing happens to succeed
+                    use_split_via = False
+                    leg = route_diff_pair(
+                        kernel,
+                        pair,
+                        u_pos,
+                        u_neg,
+                        v_pos,
+                        v_neg,
+                        start_layer="F.Cu",
+                        end_layer="F.Cu",
+                        max_vias=max_vias,
+                        initial_vias=vias_used,
+                        grid_step_mm=grid_step_mm,
+                        corridor_polygon=corridor_polygon,
+                        allow_sharing=allow_sharing,
+                        present_factor=present_factor,
+                        history_grid=history_grid,
+                        existing_pos_segs=all_pos_segs,
+                        existing_neg_segs=all_neg_segs,
+                    )
                 if not leg.success:
                     return DiffPairRouteResult(
                         pair_name=pair.name,
@@ -774,6 +989,16 @@ def route_diff_pair_tree(
                         neg_net_id=pair.neg_net_id,
                         success=False,
                     )
+                if use_split_via:
+                    vp = config.via_rules.signal_via.pad_mm
+                    vd = config.via_rules.signal_via.drill_mm
+                    all_pos_vias.append(
+                        Via(pair.pos_net_id, u_pos, vp, vd, ("F.Cu", alt_layer), role="signal")
+                    )
+                    all_neg_vias.append(
+                        Via(pair.neg_net_id, u_neg, vp, vd, ("F.Cu", alt_layer), role="signal")
+                    )
+                    vias_used += 1
                 all_pos_segs.extend(leg.pos_segments)
                 all_neg_segs.extend(leg.neg_segments)
                 all_pos_vias.extend(leg.pos_vias)

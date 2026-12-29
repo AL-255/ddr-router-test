@@ -66,12 +66,16 @@ def synthesize_flyby(
         dlen = math.hypot(dx, dy) or 1.0
         nx, ny = dx / dlen, dy / dlen
 
-    # Bounded tap offset inside [0.40, min(1.50, max_stub * 0.75)] mm so every stub passes <= max_stub
+    # Bounded tap offset clears neighboring pads under 3W spacing while strictly <= max_stub
     pitch = bus_stagger_pitch_mm(config)
-    max_tap_off = min(1.50, max_stub * 0.75)
-    # Cycle tap offset modestly within [0.35, max_tap_off] to reduce trunk overlap while respecting stub cap
-    band_slots = max(1, int((max_tap_off - 0.35) / max(pitch * 0.5, 0.20)) + 1)
-    tap_offset = 0.35 + (bus_index % band_slots) * ((max_tap_off - 0.35) / max(1, band_slots))
+    se_w = config.se_width("F.Cu")
+    min_3w_clear = 0.30 + 0.5 * se_w + (config.spacing_rules.intra_group_kw - 1.0) * se_w
+    min_tap_off = min(max(0.95, min_3w_clear), max_stub * 0.70)
+    max_tap_off = min(1.80, max_stub * 0.90)
+    band_slots = max(1, int((max_tap_off - min_tap_off) / max(pitch * 0.5, 0.20)) + 1)
+    tap_offset = min_tap_off + (bus_index % band_slots) * (
+        (max_tap_off - min_tap_off) / max(1, band_slots)
+    )
     tap_offset = min(tap_offset, max_tap_off)
 
     prev_trunk_id = root_id
