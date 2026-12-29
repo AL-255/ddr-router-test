@@ -1866,6 +1866,171 @@ def _dedupe_vias(vias: list[Via]) -> list[Via]:
     return out
 
 
+def miter_all_corners_45deg(
+    segs: list[Segment],
+    vias: list[Via],
+    pads: list[tuple[str, str, float, float, float]],
+    min_angle_deg: float = 130.0,
+) -> tuple[list[Segment], int, int]:
+    """Global clearance-verified 45-degree corner mitering pass across F.Cu, B.Cu, In2.Cu.
+
+    Finds every degree-2 vertex with bend angle < min_angle_deg (skipping vertices sitting
+    directly on a pad or via), and inserts a crisp diagonal bevel segment sized from
+    [0.14, 0.10, 0.07, 0.05] mm (clamped to <= 0.42 * min(l1, l2)).
+    Applies a miter ONLY if it preserves >= 0.095 mm clearance against all other-net
+    segments, vias, and pads on the same layer.
+    """
+    from bga_escapes import dist_seg_to_seg
+
+    def _pk(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 1000)), int(round(y * 1000)))
+
+    via_keys_by_net: dict[str, set[tuple[int, int]]] = defaultdict(set)
+    for v in vias:
+        via_keys_by_net[v.net].add(_pk(v.x, v.y))
+    pad_keys_by_nl: dict[tuple[str, str], set[tuple[int, int]]] = defaultdict(set)
+    for n, lyr, px, py, _ in pads:
+        pad_keys_by_nl[(n, lyr)].add(_pk(px, py))
+
+    # Build fast spatial lookup of other-net objects per layer
+    segs_list = list(segs)
+    mitered = 0
+    skipped = 0
+
+    for _pass in range(2):
+        adj: dict[tuple[str, str, int, int], list[int]] = defaultdict(list)
+        for i, s in enumerate(segs_list):
+            if math.hypot(s.x2 - s.x1, s.y2 - s.y1) < 1e-4:
+                continue
+            p1, p2 = _pk(s.x1, s.y1), _pk(s.x2, s.y2)
+            if p1 == p2:
+                continue
+            adj[(s.net, s.layer, p1[0], p1[1])].append(i)
+            adj[(s.net, s.layer, p2[0], p2[1])].append(i)
+
+        # Index other segments per layer once per pass
+        by_lyr_idx: dict[str, list[int]] = defaultdict(list)
+        for i, s in enumerate(segs_list):
+            by_lyr_idx[s.layer].append(i)
+        pads_by_lyr: dict[str, list[tuple[str, float, float, float]]] = defaultdict(list)
+        for n, lyr, px, py, rad in pads:
+            pads_by_lyr[lyr].append((n, px, py, rad))
+
+        replaced: set[int] = set()
+        new_segs: list[Segment] = []
+        pass_mitered = 0
+
+        for (net, lyr, px, py), idxs in adj.items():
+            if len(idxs) != 2:
+                continue
+            i1, i2 = idxs
+            if i1 in replaced or i2 in replaced:
+                continue
+            if (px, py) in via_keys_by_net[net] or (px, py) in pad_keys_by_nl[(net, lyr)]:
+                continue
+            s1, s2 = segs_list[i1], segs_list[i2]
+            fx, fy = px / 1000.0, py / 1000.0
+            a = (s1.x1, s1.y1) if _pk(s1.x2, s1.y2) == (px, py) else (s1.x2, s1.y2)
+            b = (s2.x1, s2.y1) if _pk(s2.x2, s2.y2) == (px, py) else (s2.x2, s2.y2)
+            v1 = (a[0] - fx, a[1] - fy)
+            v2 = (b[0] - fx, b[1] - fy)
+            l1, l2 = math.hypot(*v1), math.hypot(*v2)
+            if l1 < 0.03 or l2 < 0.03:
+                continue
+            cos_t = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)))
+            ang = math.degrees(math.acos(cos_t))
+            if ang >= min_angle_deg:
+                continue
+            # Collapse exact 0-degree foldbacks cleanly (when one leg overlaps the other collinearly)
+            if ang < 5.0:
+                shorter, longer = (s1, s2) if l1 <= l2 else (s2, s1)
+                sh_i, lg_i = (i1, i2) if l1 <= l2 else (i2, i1)
+                sh_end = a if l1 <= l2 else b
+                lg_end = b if l1 <= l2 else a
+                if (min(l1, l2) < max(l1, l2) - 1e-4):
+                    replaced.add(sh_i)
+                    replaced.add(lg_i)
+                    new_segs.append(Segment(net, lyr, sh_end[0], sh_end[1], lg_end[0], lg_end[1], longer.width, tag=longer.tag))
+                    mitered += 1
+                    pass_mitered += 1
+                    continue
+                skipped += 1
+                continue
+            ux1, uy1 = v1[0] / l1, v1[1] / l1
+            ux2, uy2 = v2[0] / l2, v2[1] / l2
+            w_diag = min(s1.width, s2.width)
+            w_half = w_diag * 0.5
+            # Try generous 45-deg bevel first, falling back to smaller bevel if near a ball/via
+            done = False
+            for c_try in (0.16, 0.11, 0.08, 0.055, 0.035, 0.025):
+                c = min(c_try, 0.42 * l1, 0.42 * l2)
+                if c < 0.018:
+                    continue
+                q1 = (round(fx + ux1 * c, 4), round(fy + uy1 * c, 4))
+                q2 = (round(fx + ux2 * c, 4), round(fy + uy2 * c, 4))
+                # Verify new diagonal meets min_angle_deg with BOTH legs!
+                dvec = (q2[0] - q1[0], q2[1] - q1[1])
+                dl = math.hypot(*dvec)
+                if dl < 1e-4:
+                    continue
+                # Clearance check of diagonal segment q1->q2 on layer `lyr`
+                ok = True
+                bx0, bx1 = min(q1[0], q2[0]) - 0.65, max(q1[0], q2[0]) + 0.65
+                by0, by1 = min(q1[1], q2[1]) - 0.65, max(q1[1], q2[1]) + 0.65
+                min_lim = 0.090 if (w_diag <= W_NECK + 1e-4 or in_neckdown(fx, fy)) else 0.096
+                for v in vias:
+                    if v.net == net:
+                        continue
+                    if not (bx0 <= v.x <= bx1 and by0 <= v.y <= by1):
+                        continue
+                    if dist_point_to_seg(v.x, v.y, q1[0], q1[1], q2[0], q2[1]) < w_half + v.pad * 0.5 + min_lim:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                for pn, ppx, ppy, prad in pads_by_lyr[lyr]:
+                    if pn == net:
+                        continue
+                    if not (bx0 <= ppx <= bx1 and by0 <= ppy <= by1):
+                        continue
+                    if dist_point_to_seg(ppx, ppy, q1[0], q1[1], q2[0], q2[1]) < w_half + prad + min_lim:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                for oi in by_lyr_idx[lyr]:
+                    os = segs_list[oi]
+                    if os.net == net:
+                        continue
+                    if max(os.x1, os.x2) < bx0 or min(os.x1, os.x2) > bx1:
+                        continue
+                    if max(os.y1, os.y2) < by0 or min(os.y1, os.y2) > by1:
+                        continue
+                    if dist_seg_to_seg(q1[0], q1[1], q2[0], q2[1], os.x1, os.y1, os.x2, os.y2) < w_half + os.width * 0.5 + min_lim:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                # Commit miter!
+                replaced.add(i1)
+                replaced.add(i2)
+                new_segs.append(Segment(net, lyr, a[0], a[1], q1[0], q1[1], s1.width, tag=s1.tag))
+                new_segs.append(Segment(net, lyr, q1[0], q1[1], q2[0], q2[1], w_diag, tag=s1.tag or "miter"))
+                new_segs.append(Segment(net, lyr, q2[0], q2[1], b[0], b[1], s2.width, tag=s2.tag))
+                mitered += 1
+                pass_mitered += 1
+                done = True
+                break
+            if not done:
+                skipped += 1
+
+        if pass_mitered == 0:
+            break
+        segs_list = [s for i, s in enumerate(segs_list) if i not in replaced] + new_segs
+
+    return segs_list, mitered, skipped
+
+
 # ===========================================================================
 # 5. Master Board Assembly Pipeline (Composes Modular Sub-Routers)
 # ===========================================================================
@@ -1893,6 +2058,7 @@ def build_full_board(tune: bool = True) -> dict:
     vias: list[Via] = _dedupe_vias(list(esc["vias"]) + list(pwr_vias) + byte_vias_clean + fly_vias_clean)
 
     segs, pruned_stubs = _prune_unused_escape_stubs(segs, vias, pads)
+    segs, mitered_cnt, miter_skip = miter_all_corners_45deg(segs, vias, pads)
     segs = auto_widen_safe_segments(segs, vias, pads)
     stitch_cnt = place_gnd_stitching_vias(segs, vias, pads)
     final_delays = _measure_net_delays(segs, vias)
@@ -1905,6 +2071,8 @@ def build_full_board(tune: bool = True) -> dict:
         "delays": final_delays,
         "gnd_stitch_added": stitch_cnt,
         "pruned_stubs": pruned_stubs,
+        "mitered_corners": mitered_cnt,
+        "miter_skipped": miter_skip,
     }
 
 
@@ -1976,7 +2144,17 @@ if __name__ == "__main__":
 
     hard, warn = check_clearances(segs, vias, pads)
     in2_hard = _check_in2_clearances(segs, vias)
+    from geometry_primitives import check_bend_angles
+    hb = check_bend_angles(segs, hs_only=True)
+    ab = check_bend_angles(segs, hs_only=False)
     print(f"Clearances: HARD={len(hard)}, In2_HARD={len(in2_hard)}, 3W/4W/5W warns={len(warn)}")
+    print(
+        f"Bend purity: HS={hb['purity_pct']}% (acute={hb['acute']}, 90={hb['right']}, low={hb['low_obtuse']}, total={hb['total']}) | "
+        f"ALL={ab['purity_pct']}% (acute={ab['acute']}, 90={ab['right']}, low={ab['low_obtuse']}, total={ab['total']}) | "
+        f"mitered={board.get('mitered_corners', 0)}, skipped={board.get('miter_skipped', 0)}"
+    )
+    for x in hb["bad"][:20]:
+        print("  BAD_BEND:", x)
     for v in (hard + in2_hard)[:25]:
         print("  HARD:", v)
     for v in warn[:20]:

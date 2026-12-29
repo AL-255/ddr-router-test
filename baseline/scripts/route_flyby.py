@@ -173,11 +173,11 @@ def _exact_h_meander(
     y_base: float,
     extra_len: float,
     direction: float,
-    pitch: float = 0.46,
+    pitch: float = 0.62,
     max_amp: float = 3.0,
-    chamfer: float = 0.12,
+    chamfer: float = 0.25,
 ) -> list[tuple[float, float]]:
-    """Generate chamfered horizontal serpentine whose extra length matches extra_len to < 0.02 mm."""
+    """Generate 45-degree-beveled horizontal XP accordion matching extra_len to < 0.02 mm."""
     if extra_len <= 0.03:
         return [(x_start, y_base), (x_end, y_base)]
     base = abs(x_end - x_start)
@@ -375,33 +375,36 @@ def _build_base_routes(
     ], 0.10))
     # DDR_A2: routed cleanly on In2.Cu (3 vias total: v1@U1 + existing U2_esc(24.00,14.80) + existing U3_esc(50.00,14.80))
     # Monotonic non-crossing In2.Cu stack: DRST_B(y=5.80,x=58.20) < A14(y=9.00) < A7(y=11.60) < A2(y=13.45)!
+    # Keep exact T-junction node (28.50, 13.45) unchamfered so both branches meet cleanly.
     v1_a2 = (36.00, 35.50)
-    _add_poly(fixed_segs, "DDR_A2", "F.Cu", [(p_a2_1.x, p_a2_1.y), (36.60, 36.20), v1_a2], W_SE, tag="a2_u1")
+    _add_poly(fixed_segs, "DDR_A2", "F.Cu", chamfer_ortho_path([(p_a2_1.x, p_a2_1.y), (36.60, 36.20), v1_a2], 0.12), W_SE, tag="a2_u1")
     fixed_vias.append(Via("DDR_A2", v1_a2[0], v1_a2[1], tag="a2_via"))
-    _add_poly(fixed_segs, "DDR_A2", "In2.Cu", [
-        v1_a2, (35.80, 35.50), (35.80, 23.00), (28.50, 23.00),
+    _add_poly(fixed_segs, "DDR_A2", "In2.Cu", chamfer_ortho_path([
+        v1_a2, (35.80, 35.50), (35.80, 23.00), (28.50, 23.00), (28.50, 13.45),
+    ], 0.30), W_SE, tag="a2_in2")
+    _add_poly(fixed_segs, "DDR_A2", "In2.Cu", chamfer_ortho_path([
         (28.50, 13.45), (24.80, 13.45), (24.80, 14.80), (24.00, 14.80),
-    ], W_SE, tag="a2_in2")
-    _add_poly(fixed_segs, "DDR_A2", "In2.Cu", [
+    ], 0.30), W_SE, tag="a2_in2")
+    _add_poly(fixed_segs, "DDR_A2", "In2.Cu", chamfer_ortho_path([
         (28.50, 13.45), (28.50, 12.40), (49.20, 12.40), (49.20, 14.80), (50.00, 14.80),
-    ], W_SE, tag="a2_in2")
+    ], 0.30), W_SE, tag="a2_in2")
 
-    # 6 U1 F:BOT nets wrapped around U1 RIGHT (innermost A11@46.80 -> outermost RAS_B@49.05)
-    # Per #105: y_fan >= 28.10 leaves U2 BOT (27.40..27.55) 100% open for DM2/DQ19/DQ16 v2 vias!
+    # 6 U1 F:RIGHT nets (exiting U1 interstitials Y=43.6..50.8 -> NO wrap below U1!)
+    # Monotone order: innermost A11(xr=46.80, yt=33.70, clears DDR_DQ7@46.30!) -> outermost RAS_B(xr=49.05, yt=31.70)
     fb_u1_bot_specs = [
-        ("DDR_A11",   57.20, 46.80, 33.70, 23.60, 29.10),
-        ("DDR_A7",    57.65, 47.25, 33.30, 24.05, 28.90),
-        ("DDR_BA2",   58.10, 47.70, 32.90, 24.50, 28.70),
-        ("DDR_WE_B",  58.55, 48.15, 32.50, 24.95, 28.50),
-        ("DDR_CAS_B", 59.00, 48.60, 32.10, 25.40, 28.30),
-        ("DDR_RAS_B", 59.45, 49.05, 31.70, 25.85, 28.10),
+        ("DDR_A11",   46.80, 33.70, 23.60, 29.10),
+        ("DDR_A7",    47.25, 33.30, 24.05, 28.90),
+        ("DDR_BA2",   47.70, 32.90, 24.50, 28.70),
+        ("DDR_WE_B",  48.15, 32.50, 24.95, 28.50),
+        ("DDR_CAS_B", 48.60, 32.10, 25.40, 28.30),
+        ("DDR_RAS_B", 49.05, 31.70, 25.85, 28.10),
     ]
-    for net, yb, xr, yt, x_u2, y_fan in fb_u1_bot_specs:
+    for net, xr, yt, x_u2, y_fan in fb_u1_bot_specs:
         p1, p2 = u1[net], u2f[net]
         hop_paths[net]["u1_u2"] = ("F.Cu", chamfer_ortho_path([
-            (p1.x, p1.y), (p1.x, yb), (xr, yb), (xr, yt),
+            (p1.x, p1.y), (xr, p1.y), (xr, yt),
             (x_u2, yt), (x_u2, y_fan), (p2.x, y_fan), (p2.x, p2.y),
-        ], 0.05))
+        ], 0.20))
 
     # -----------------------------------------------------------------------
     # 2. GROUP_FB U2 -> U3 (B.Cu, 10 nets) — strictly LEFT of VTT@39.80 & RIGHT of BF_R@34.16!
@@ -421,9 +424,9 @@ def _build_base_routes(
 
     # DDR_A2 U2->U3 is already connected on In2.Cu above (3 vias total!).
     # DDR_A7 U2->U3: direct In2.Cu between existing U2_esc(27.25,12.80) and U3_esc(51.60,13.60) (2 vias TOTAL — 0 extra vias!).
-    _add_poly(fixed_segs, "DDR_A7", "In2.Cu", [
+    _add_poly(fixed_segs, "DDR_A7", "In2.Cu", chamfer_ortho_path([
         (27.25, 12.80), (27.25, 11.60), (51.60, 11.60), (51.60, 13.60),
-    ], W_SE, tag="a7_in2")
+    ], 0.30), W_SE, tag="a7_in2")
 
     fb_u23_low_specs = [
         ("DDR_RAS_B", 23.20, 8.15, 36.96, 19.26, 10.05, 42.60),
@@ -501,9 +504,9 @@ def _build_base_routes(
     v3_a14 = (47.20, 10.95)
     v_rvtt18 = (45.35, 10.10)
     rvtt18_p1, _ = next(c for c in passives if c.ref == "R_VTT18").pad_positions()
-    _add_poly(fixed_segs, "DDR_A14", "In2.Cu", [
+    _add_poly(fixed_segs, "DDR_A14", "In2.Cu", chamfer_ortho_path([
         (21.20, 12.58), (21.20, 11.20), (26.00, 11.20), (26.00, 9.00), (47.20, 9.00), v3_a14,
-    ], W_SE, tag="a14_in2")
+    ], 0.30), W_SE, tag="a14_in2")
     _add_poly(fixed_segs, "DDR_A14", "In2.Cu", [
         (45.35, 9.00), v_rvtt18,
     ], W_SE, tag="a14_in2")
@@ -572,7 +575,7 @@ def _build_base_routes(
     vr_rst = (24.40, 4.11)
     _add_poly(fixed_segs, "DDR_DRST_B", "F.Cu", [(p_rst1.x, p_rst1.y), (44.20, 35.80), v1_rst], W_SE, tag="rst_u1")
     fixed_vias.append(Via("DDR_DRST_B", v1_rst[0], v1_rst[1], tag="rst_via"))
-    _add_poly(fixed_segs, "DDR_DRST_B", "In2.Cu", [v1_rst, (58.20, 35.20), (58.20, 4.90), (20.40, 4.90), (20.40, 10.60), v2_rst], W_SE, tag="rst_in2")
+    _add_poly(fixed_segs, "DDR_DRST_B", "In2.Cu", chamfer_ortho_path([v1_rst, (58.20, 35.20), (58.20, 4.90), (20.40, 4.90), (20.40, 10.60), v2_rst], 0.40), W_SE, tag="rst_in2")
     _add_poly(fixed_segs, "DDR_DRST_B", "In2.Cu", [(58.20, 12.20), v3_rst], W_SE, tag="rst_in2")
     _add_poly(fixed_segs, "DDR_DRST_B", "In2.Cu", [(24.40, 4.90), vr_rst], W_SE, tag="rst_in2")
     fixed_vias.append(Via("DDR_DRST_B", v2_rst[0], v2_rst[1], tag="rst_via"))
@@ -803,26 +806,25 @@ def _full_span_v_meander(
     x_base: float,
     extra_len: float,
     direction: float,
-    pitch: float = 0.45,
+    pitch: float = 0.62,
     max_amp: float = 2.0,
-    chamfer: float = 0.10,
+    chamfer: float = 0.25,
 ) -> list[tuple[float, float]]:
-    """Fill the entire [y_start, y_end] span with uniform low-amplitude rectangular lobes.
+    """Fill [y_start, y_end] with crisp 45-degree-beveled XP accordion lobes.
 
-    Minimizes perpendicular footprint (X-extent) for dense X-allocated serpentine ribbons!
+    Uses wide diagonal bevels (min(chamfer, 0.42*amp, 0.42*pitch)) instead of sharp comb teeth.
     """
     if extra_len <= 0.03:
         return [(x_base, y_start), (x_base, y_end)]
     span = abs(y_end - y_start)
     sgn = 1.0 if y_end >= y_start else -1.0
-    # Number of half-waves of width `pitch` that fit inside span (leave 0.3 mm margins)
-    n_waves = max(1, int((span - 0.6) // (2.0 * pitch)))
+    n_waves = max(1, int((span - 0.8) // (2.0 * pitch)))
     used_span = n_waves * 2.0 * pitch
     y0 = y_start + sgn * 0.5 * (span - used_span)
 
     def _build(amp: float) -> list[tuple[float, float]]:
         pts: list[tuple[float, float]] = [(x_base, y_start)]
-        if amp < 0.02:
+        if amp < 0.12:
             pts.append((x_base, y_end))
             return pts
         xp = round(x_base + direction * amp, 4)
@@ -832,7 +834,7 @@ def _full_span_v_meander(
             pts.extend([(x_base, ya), (xp, ya), (xp, yb), (x_base, yb)])
         pts.append((x_base, y_end))
         ch = min(chamfer, amp * 0.42, pitch * 0.42)
-        return chamfer_ortho_path(pts, ch) if ch >= 0.02 else clean_points(pts)
+        return chamfer_ortho_path(pts, ch) if ch >= 0.04 else clean_points(pts)
 
     lo, hi = 0.02, max_amp
     best = _build(lo)
@@ -857,23 +859,28 @@ def _tune_all_hops(
     escapes: dict,
     hop_paths: dict[str, dict[str, tuple[str, list[tuple[float, float]]]]],
 ) -> tuple[float, float]:
-    """Tune hop1 (U1->U2) and hop2 (U2->U3) across ALL 26 ACC+CK nets on 72.0 x 64.0 mm.
+    """Tune hop1 (U1->U2) and hop2 (U2->U3) compactly with 45-degree XP accordions.
 
-    Uses minimal-footprint full-span X-allocated vertical serpentines so adjacent nets
-    keep >= 0.45 mm (3W) spacing with 0 crossings and +-0.2 ps accuracy.
-    Also tunes coupled DDR_CK_P/N (5W=0.560 mm E2E, intra-pair <= +-0.5 ps at U2 & U3).
+    baseline-v2 architecture:
+      - Eliminates the old target_u2=698ps / target_u3=1428ps blowout (which wrapped U1 and
+        forced 232 mm DDR_CKE + giant comb walls at X=3..10 and X=60..67).
+      - Uses compact CK-anchored targets (target_u2 ~ 470ps, target_u3 ~ 930ps) so 22+/24
+        ACC nets tighten dramatically toward CK@U3 with smooth 45-deg beveled waves!
     """
     est = _measure_base_hop_delays(escapes, hop_paths)
 
-    target_u2 = max(est[n]["U2"] for n in ACC_NETS + CK_NETS) + 12.0
-    max_h2 = max(est[n]["hop2"] for n in ACC_NETS + CK_NETS) + 22.0
-    target_u3 = target_u2 + max_h2
+    # Compact targets: anchored to realistic achieved CK (U2~465-475ps, U3~895-910ps)
+    # without chasing the single longest outlier net (DDR_A12=1010ps, DDR_RAS_B@U2=570ps)!
+    target_u2 = 470.0
+    target_u3 = 900.0
     hop2_target = target_u3 - target_u2
 
     def _want_extra_mm(net: str, hop: str, target_ps: float) -> float:
         tpd = TPD_DIFF if net in DIFF_FLYBY_NETS else TPD_SE
-        cur_ps = est[net]["U2"] if hop == "u1_u2" else est[net]["hop2"]
-        return max(0.0, (target_ps - cur_ps) / tpd)
+        if hop == "u1_u2":
+            return max(0.0, (target_ps - est[net]["U2"]) / tpd)
+        # On hop2, aim directly at total U3 target (compensating for actual U2 delay!)
+        return max(0.0, (target_u3 - (est[net]["U2"] + est[net]["hop2"])) / tpd)
 
     def _meander_extent(pts: list[tuple[float, float]], x_base: float, direction: float) -> float:
         if direction > 0:
@@ -891,7 +898,6 @@ def _tune_all_hops(
     # =======================================================================
 
     # 1A) Coupled DDR_CK_N/P on F.Cu inside [X=10.8..21.2, Y=30.45..35.30]
-    #     (clears DM3@10.20, VDD_DDR(15.40,29.63), DQ22..DQS2_P@27.80, BYTE0/1/2 v1@>=36.05!)
     p1n, p2n = u1["DDR_CK_N"], u2f["DDR_CK_N"]
     p1p, p2p = u1["DDR_CK_P"], u2f["DDR_CK_P"]
     want_ck1_extra = 0.5 * (_want_extra_mm("DDR_CK_N", "u1_u2", target_u2) + _want_extra_mm("DDR_CK_P", "u1_u2", target_u2))
@@ -907,7 +913,7 @@ def _tune_all_hops(
                 yc = round(yc + step, 4)
                 pts.append((pts[-1][0], yc))
         pts.extend([(21.95, yc), (21.95, 27.70)])
-        return chamfer_ortho_path(pts, 0.22)
+        return chamfer_ortho_path(pts, 0.35)
 
     orig_ck1 = 0.5 * (polyline_length(hop_paths["DDR_CK_N"]["u1_u2"][1]) + polyline_length(hop_paths["DDR_CK_P"]["u1_u2"][1]))
     want_ck1_len = orig_ck1 + want_ck1_extra
@@ -927,31 +933,41 @@ def _tune_all_hops(
     hop_paths["DDR_CK_N"]["u1_u2"] = ("F.Cu", clean_points([(p1n.x, p1n.y), (34.20, 36.80)] + cn1[1:-1] + [(p2n.x, 27.45), (p2n.x, p2n.y)]))
     hop_paths["DDR_CK_P"]["u1_u2"] = ("F.Cu", clean_points([(p1p.x, p1p.y), (35.00, 36.80), (34.50, 36.30)] + cp1[1:-1] + [(p2p.x, 27.20), (p2p.x, p2p.y)]))
 
-    # 1B) GROUP_FB U1_BOT (5 nets: A11, A7, BA2, WE_B, CAS_B, RAS_B — 6 nets, F.Cu)
-    #     Per #105: y_fan >= 28.10 leaves U2 BOT v2 (27.40..27.55) open!
+    # 1B) GROUP_FB U1_RIGHT (6 nets: A11, A7, BA2, WE_B, CAS_B, RAS_B — NO wrap below U1!)
     fb_u1_bot_specs = [
-        ("DDR_A11",   57.20, 33.70, 23.60, 29.10),
-        ("DDR_A7",    57.65, 33.30, 24.05, 28.90),
-        ("DDR_BA2",   58.10, 32.90, 24.50, 28.70),
-        ("DDR_WE_B",  58.55, 32.50, 24.95, 28.50),
-        ("DDR_CAS_B", 59.00, 32.10, 25.40, 28.30),
-        ("DDR_RAS_B", 59.45, 31.70, 25.85, 28.10),
+        ("DDR_A11",   33.70, 23.60, 29.10),
+        ("DDR_A7",    33.30, 24.05, 28.90),
+        ("DDR_BA2",   32.90, 24.50, 28.70),
+        ("DDR_WE_B",  32.50, 24.95, 28.50),
+        ("DDR_CAS_B", 32.10, 25.40, 28.30),
+        ("DDR_RAS_B", 31.70, 25.85, 28.10),
     ]
     x_cur = 46.80
-    for net, yb, yt, x_u2, y_fan in fb_u1_bot_specs:
+    for net, yt, x_u2, y_fan in fb_u1_bot_specs:
         p1, p2 = u1[net], u2f[net]
         extra = _want_extra_mm(net, "u1_u2", target_u2)
         orig_len = polyline_length(hop_paths[net]["u1_u2"][1])
-        head = chamfer_ortho_path([(p1.x, p1.y), (p1.x, yb), (x_cur, yb), (x_cur, 56.50)], 0.05)
-        tail = chamfer_ortho_path([(x_cur, 34.20), (x_cur, yt), (x_u2, yt), (x_u2, y_fan), (p2.x, y_fan), (p2.x, p2.y)], 0.05)
-        straight_len = polyline_length(head) + (56.50 - 34.20) + polyline_length(tail)
+        if extra < 0.8:
+            # Keep sleek straight 45-deg ribbon (zero unnecessary zig-zags!)
+            hop_paths[net]["u1_u2"] = ("F.Cu", chamfer_ortho_path([
+                (p1.x, p1.y), (x_cur, p1.y), (x_cur, yt),
+                (x_u2, yt), (x_u2, y_fan), (p2.x, y_fan), (p2.x, p2.y),
+            ], 0.22))
+            x_cur = round(x_cur + 0.45, 4)
+            continue
+        y_bot_m = p1.y - 0.50
+        y_top_m = yt + 0.50
+        head = chamfer_ortho_path([(p1.x, p1.y), (x_cur, p1.y), (x_cur, y_bot_m)], 0.16)
+        tail = chamfer_ortho_path([(x_cur, y_top_m), (x_cur, yt), (x_u2, yt), (x_u2, y_fan), (p2.x, y_fan), (p2.x, p2.y)], 0.16)
+        straight_len = polyline_length(head) + (y_bot_m - y_top_m) + polyline_length(tail)
         adj_extra = max(0.0, orig_len + extra - straight_len)
-        m_pts = _full_span_v_meander(56.50, 34.20, x_cur, adj_extra, direction=+1.0, pitch=0.45, max_amp=2.0, chamfer=0.10)
+        m_pts = _full_span_v_meander(y_bot_m, y_top_m, x_cur, adj_extra, direction=+1.0, pitch=0.62, max_amp=1.6, chamfer=0.25)
         ext = _meander_extent(m_pts, x_cur, +1.0)
-        hop_paths[net]["u1_u2"] = ("F.Cu", clean_points(head[:-1] + m_pts + tail[1:]))
+        hop_paths[net]["u1_u2"] = ("F.Cu", chamfer_ortho_path(clean_points(head[:-1] + m_pts + tail[1:]), 0.18))
         x_cur = round(x_cur + ext + 0.45, 4)
 
-    # 1B) GROUP_BF_L U1 -> U2 (8 nets, B.Cu) — X-allocated full-span serpentines inside X=[2.55..10.30]
+    # 1C) GROUP_BF_L U1 -> U2 (8 nets, B.Cu) — compact 45-deg waves toward target_u2=475ps
+    #     A6/A8/A10/A14/A12 are ALREADY >=482ps untuned -> ZERO meanders on B.Cu left margin!
     bfl_u12_order = ["DDR_CKE", "DDR_BA1", "DDR_A4", "DDR_A6", "DDR_A8", "DDR_A10", "DDR_A14", "DDR_A12"]
     x_cur = 10.30
     for net in bfl_u12_order:
@@ -964,29 +980,46 @@ def _tune_all_hops(
 
         def _bfl12_tail(xu: float) -> list[tuple[float, float]]:
             if net == "DDR_BA1":
-                return chamfer_ortho_path([(xu, y_top_m), (xu, p2.y), (16.40, p2.y), (16.40, 14.95), (17.40, 14.95), (p2.x, p2.y)], 0.08)
+                return chamfer_ortho_path([(xu, y_top_m), (xu, p2.y), (16.40, p2.y), (16.40, 14.95), (17.40, 14.95), (p2.x, p2.y)], 0.16)
             if net == "DDR_A10":
-                return chamfer_ortho_path([(xu, y_top_m), (xu, 12.35), (17.00, 12.35), (17.25, 12.10), (p2.x, p2.y)], 0.04)
+                return chamfer_ortho_path([(xu, y_top_m), (xu, 12.35), (17.00, 12.35), (17.25, 12.10), (p2.x, p2.y)], 0.12)
             if net == "DDR_A14":
-                return chamfer_ortho_path([(xu, y_top_m), (xu, 11.88), (17.55, 11.88), (p2.x, p2.y)], 0.04)
+                return chamfer_ortho_path([(xu, y_top_m), (xu, 11.88), (17.55, 11.88), (p2.x, p2.y)], 0.12)
             if net == "DDR_A12":
-                return chamfer_ortho_path([(xu, y_top_m), (xu, 11.35), (17.00, 11.35), (17.00, 11.65), (p2.x, p2.y)], 0.04)
-            return chamfer_ortho_path([(xu, y_top_m), (xu, p2.y), (p2.x, p2.y)], 0.12)
+                return chamfer_ortho_path([(xu, y_top_m), (xu, 11.35), (17.00, 11.35), (17.00, 11.65), (p2.x, p2.y)], 0.12)
+            return chamfer_ortho_path([(xu, y_top_m), (xu, p2.y), (p2.x, p2.y)], 0.22)
 
-        head = chamfer_ortho_path([(p1.x, p1.y), (25.80, p1.y), (x_use, p1.y), (x_use, y_bot_m)], 0.12)
+        if extra < 0.8:
+            # Straight 45-deg ribbon — ultra-clean parallel XP bus!
+            pts_full = chamfer_ortho_path(
+                [(p1.x, p1.y), (25.80, p1.y), (x_use, p1.y), (x_use, y_top_m)] + _bfl12_tail(x_use)[1:],
+                0.22,
+            )
+            hop_paths[net]["u1_u2"] = ("B.Cu", pts_full)
+            x_cur = round(x_use - 0.45, 4)
+            continue
+
+        head = chamfer_ortho_path([(p1.x, p1.y), (25.80, p1.y), (x_use, p1.y), (x_use, y_bot_m)], 0.22)
         tail = _bfl12_tail(x_use)
         straight_len = polyline_length(head) + (y_bot_m - y_top_m) + polyline_length(tail)
         adj_extra = max(0.0, orig_len + extra - straight_len)
-        m_pts = _full_span_v_meander(y_bot_m, y_top_m, x_use, adj_extra, direction=-1.0, pitch=0.45, max_amp=2.0, chamfer=0.10)
+        m_pts = _full_span_v_meander(y_bot_m, y_top_m, x_use, adj_extra, direction=-1.0, pitch=0.62, max_amp=1.6, chamfer=0.25)
         ext = _meander_extent(m_pts, x_use, -1.0)
-        hop_paths[net]["u1_u2"] = ("B.Cu", clean_points(head[:-1] + m_pts + tail[1:]))
+        hop_paths[net]["u1_u2"] = ("B.Cu", chamfer_ortho_path(clean_points(head[:-1] + m_pts + tail[1:]), 0.18))
         x_cur = round(x_use - ext - 0.45, 4)
 
+    # Track achieved U2 delay after hop1 tuning so hop2 targets EXACT total U3 = target_u3!
+    est_post1 = _measure_base_hop_delays(escapes, hop_paths)
+
+    def _want_u3_extra_mm(net: str) -> float:
+        tpd = TPD_DIFF if net in DIFF_FLYBY_NETS else TPD_SE
+        return max(0.0, (target_u3 - est_post1[net]["U3"]) / tpd)
+
     # =======================================================================
-    # HOP 2 (U2 -> U3)
+    # HOP 2 (U2 -> U3) — EVERY reachable net aims directly at target_u3=935ps!
     # =======================================================================
 
-    # 2A) GROUP_BF_L U2 -> U3 (7 nets, F.Cu; DDR_A14 is on In2.Cu) — 0.24mm pitch, clears R_RST, GND(41.20,5.74), & VTT(39.8,7.40)!
+    # 2A) GROUP_BF_L U2 -> U3 (7 nets, F.Cu; DDR_A14 is on In2.Cu)
     bfl_u23_specs = [
         ("DDR_A8",  6.62, 46.22, 10.65),
         ("DDR_A6",  6.38, 46.64, 10.40),
@@ -999,25 +1032,32 @@ def _tune_all_hops(
     x_cur = 13.40
     for net, yt, x3_fan, y_drop in bfl_u23_specs:
         p1, p2 = u2f[net], u3f[net]
-        extra = _want_extra_mm(net, "u2_u3", hop2_target)
+        extra = _want_u3_extra_mm(net)
         orig_len = polyline_length(hop_paths[net]["u2_u3"][1])
-        base_head = chamfer_ortho_path([(p1.x, p1.y), (x_cur, p1.y)], 0.10)
+        if extra < 0.8:
+            # A10/A12/CKE stay sleek & straight — ZERO unnecessary comb wall!
+            hop_paths[net]["u2_u3"] = ("F.Cu", chamfer_ortho_path([
+                (p1.x, p1.y), (x_cur, p1.y), (x_cur, yt),
+                (x3_fan, yt), (x3_fan, y_drop), (p2.x, y_drop), (p2.x, p2.y),
+            ], 0.22))
+            x_cur = round(x_cur - 0.45, 4)
+            continue
+        base_head = chamfer_ortho_path([(p1.x, p1.y), (x_cur, p1.y)], 0.18)
         h_extra_used = 0.0
         if net == "DDR_A8":
-            # Strictly below A6@6.38 and above VTT(39.80,7.40) (max_amp=0.30 -> Y<=6.92!)
-            h_mid = _exact_h_meander(16.50, 39.00, yt, min(extra, 10.0), direction=+1.0, pitch=0.45, max_amp=0.30, chamfer=0.06)
+            h_mid = _exact_h_meander(16.50, 39.00, yt, min(extra, 10.0), direction=+1.0, pitch=0.62, max_amp=0.30, chamfer=0.12)
             h_extra_used = polyline_length(h_mid) - (39.00 - 16.50)
-            base_tail = chamfer_ortho_path([(x_cur, yt), (16.50, yt)] + h_mid[1:] + [(x3_fan, yt), (x3_fan, y_drop), (p2.x, y_drop), (p2.x, p2.y)], 0.08)
+            base_tail = chamfer_ortho_path([(x_cur, yt), (16.50, yt)] + h_mid[1:] + [(x3_fan, yt), (x3_fan, y_drop), (p2.x, y_drop), (p2.x, p2.y)], 0.14)
         else:
-            base_tail = chamfer_ortho_path([(x_cur, yt), (x3_fan, yt), (x3_fan, y_drop), (p2.x, y_drop), (p2.x, p2.y)], 0.10)
+            base_tail = chamfer_ortho_path([(x_cur, yt), (x3_fan, yt), (x3_fan, y_drop), (p2.x, y_drop), (p2.x, p2.y)], 0.18)
         straight_len = polyline_length(base_head) + abs(p1.y - yt) + polyline_length(base_tail) - h_extra_used
         adj_extra = max(0.0, orig_len + extra - straight_len - h_extra_used)
-        m_pts = _full_span_v_meander(p1.y, yt, x_cur, adj_extra, direction=-1.0, pitch=0.45, max_amp=1.1, chamfer=0.10)
+        m_pts = _full_span_v_meander(p1.y, yt, x_cur, adj_extra, direction=-1.0, pitch=0.62, max_amp=1.2, chamfer=0.25)
         ext = _meander_extent(m_pts, x_cur, -1.0)
-        hop_paths[net]["u2_u3"] = ("F.Cu", clean_points(base_head[:-1] + m_pts + base_tail[1:]))
+        hop_paths[net]["u2_u3"] = ("F.Cu", chamfer_ortho_path(clean_points(base_head[:-1] + m_pts + base_tail[1:]), 0.18))
         x_cur = round(x_cur - ext - 0.45, 4)
 
-    # 2B) GROUP_BF_R U2 -> U3 (8 nets, F.Cu) — X-allocated full-span serpentines inside X=[60.60..70.20]
+    # 2B) GROUP_BF_R U2 -> U3 (8 nets, F.Cu) — compact 45-deg waves right beside U3!
     bfr_u23_specs = [
         ("DDR_A9",   35.10, 28.30, 4.98, 56.28,  9.40, 10.45),
         ("DDR_A13",  34.60, 28.70, 4.54, 55.15, 10.00, 10.00),
@@ -1031,66 +1071,70 @@ def _tune_all_hops(
     x_cur = 60.60
     for net, xd, yb, yt, x3_fan, y_u2_t, y_u3_drop in bfr_u23_specs:
         p1, p2 = u2f[net], u3f[net]
-        extra = _want_extra_mm(net, "u2_u3", hop2_target)
+        extra = _want_u3_extra_mm(net)
         orig_len = polyline_length(hop_paths[net]["u2_u3"][1])
         y_top_m = 5.50
+        if extra < 0.8:
+            if y_u2_t is None:
+                pts_full = chamfer_ortho_path([(p1.x, p1.y), (xd, p1.y), (xd, yb), (x_cur, yb), (x_cur, yt), (x3_fan, yt), (x3_fan, y_u3_drop), (p2.x, y_u3_drop), (p2.x, p2.y)], 0.22)
+            else:
+                pts_full = chamfer_ortho_path([(p1.x, p1.y), (p1.x, y_u2_t), (xd, y_u2_t), (xd, yb), (x_cur, yb), (x_cur, yt), (x3_fan, yt), (x3_fan, y_u3_drop), (p2.x, y_u3_drop), (p2.x, p2.y)], 0.22)
+            hop_paths[net]["u2_u3"] = ("F.Cu", pts_full)
+            x_cur = round(x_cur + 0.45, 4)
+            continue
         if y_u2_t is None:
-            head = chamfer_ortho_path([(p1.x, p1.y), (xd, p1.y), (xd, yb), (x_cur, yb), (x_cur, 27.50)], 0.12)
+            head = chamfer_ortho_path([(p1.x, p1.y), (xd, p1.y), (xd, yb), (x_cur, yb), (x_cur, 27.50)], 0.22)
         else:
-            head = chamfer_ortho_path([(p1.x, p1.y), (p1.x, y_u2_t), (xd, y_u2_t), (xd, yb), (x_cur, yb), (x_cur, 27.50)], 0.12)
-        tail = chamfer_ortho_path([(x_cur, y_top_m), (x_cur, yt), (x3_fan, yt), (x3_fan, y_u3_drop), (p2.x, y_u3_drop), (p2.x, p2.y)], 0.12)
+            head = chamfer_ortho_path([(p1.x, p1.y), (p1.x, y_u2_t), (xd, y_u2_t), (xd, yb), (x_cur, yb), (x_cur, 27.50)], 0.22)
+        tail = chamfer_ortho_path([(x_cur, y_top_m), (x_cur, yt), (x3_fan, yt), (x3_fan, y_u3_drop), (p2.x, y_u3_drop), (p2.x, p2.y)], 0.22)
         straight_len = polyline_length(head) + (27.50 - y_top_m) + polyline_length(tail)
         adj_extra = max(0.0, orig_len + extra - straight_len)
-        m_pts = _full_span_v_meander(27.50, y_top_m, x_cur, adj_extra, direction=+1.0, pitch=0.45, max_amp=2.0, chamfer=0.10)
+        m_pts = _full_span_v_meander(27.50, y_top_m, x_cur, adj_extra, direction=+1.0, pitch=0.62, max_amp=1.6, chamfer=0.25)
         ext = _meander_extent(m_pts, x_cur, +1.0)
-        hop_paths[net]["u2_u3"] = ("F.Cu", clean_points(head[:-1] + m_pts + tail[1:]))
+        hop_paths[net]["u2_u3"] = ("F.Cu", chamfer_ortho_path(clean_points(head[:-1] + m_pts + tail[1:]), 0.18))
         x_cur = round(x_cur + ext + 0.45, 4)
 
-    # 2C) GROUP_FB U2 -> U3 (4 top nets: A11, A1, CK_N, CK_P, B.Cu) inside empty [X=20.0..39.0, Y=2.0..6.25]
-    #     CK_N/P coupled trombone inside [X=22.4..37.2, Y=6.25..10.40] (4.15 mm amp -> +65 mm, 5W-clean!)
+    # 2C) GROUP_FB U2 -> U3 (4 top nets: A11, A1, CK_N, CK_P, B.Cu)
     est2 = _measure_base_hop_delays(escapes, hop_paths)
     ck2_extra = 0.5 * (
-        max(0.0, (hop2_target - est2["DDR_CK_N"]["hop2"]) / TPD_DIFF)
-        + max(0.0, (hop2_target - est2["DDR_CK_P"]["hop2"]) / TPD_DIFF)
+        max(0.0, (target_u3 - est2["DDR_CK_N"]["U3"]) / TPD_DIFF)
+        + max(0.0, (target_u3 - est2["DDR_CK_P"]["U3"]) / TPD_DIFF)
     )
     if ck2_extra > 0.2:
-        # Coupled horizontal trombone strictly above RAS_B@8.15 (max_amp=1.50 -> Y<=7.60!)
         c_left, c_right = _make_coupled_h_trombone(
             22.40, 36.80, 6.10, ck2_extra, direction=+1.0,
-            gap_c2c=C2C_DIFF, pitch=0.95, max_amp=1.45, chamfer=0.16,
+            gap_c2c=C2C_DIFF, pitch=0.95, max_amp=1.60, chamfer=0.34,
         )
         if c_left[2][1] > c_right[2][1]:
             c_left, c_right = c_right, c_left
         hop_paths["DDR_CK_N"]["u2_u3"] = ("B.Cu", chamfer_ortho_path(
             [(u2b["DDR_CK_N"].x, u2b["DDR_CK_N"].y), (u2b["DDR_CK_N"].x, 10.15), (21.60, 10.15), (21.60, 5.95)]
             + c_left + [(37.76, 5.95), (37.76, u3b["DDR_CK_N"].y), (u3b["DDR_CK_N"].x, u3b["DDR_CK_N"].y)],
-            0.14,
+            0.18,
         ))
         hop_paths["DDR_CK_P"]["u2_u3"] = ("B.Cu", chamfer_ortho_path(
             [(u2b["DDR_CK_P"].x, u2b["DDR_CK_P"].y), (u2b["DDR_CK_P"].x, 9.85), (21.90, 9.85), (21.90, 6.25)]
             + c_right + [(37.46, 6.25), (37.46, u3b["DDR_CK_P"].y), (u3b["DDR_CK_P"].x, u3b["DDR_CK_P"].y)],
-            0.14,
+            0.18,
         ))
 
-    # A11 splits around vr_rst(24.40,4.11) & GND(25.20,2.34): [20.40..23.70] + [25.90..31.40], then top y=2.00!
-    # A1  meanders in [32.00..37.80, 2.50..5.20] — ZERO crossings!
     p1_11, p2_11 = u2b["DDR_A11"], u3b["DDR_A11"]
-    ex_11 = max(0.0, (hop2_target - est2["DDR_A11"]["hop2"]) / TPD_SE)
-    h_11a = _exact_h_meander(20.40, 23.70, 4.70, min(ex_11, 22.0), direction=-1.0, pitch=0.45, max_amp=2.70, chamfer=0.08)
+    ex_11 = max(0.0, (target_u3 - est2["DDR_A11"]["U3"]) / TPD_SE)
+    h_11a = _exact_h_meander(20.40, 23.70, 4.70, min(ex_11, 20.0), direction=-1.0, pitch=0.62, max_amp=2.60, chamfer=0.22)
     rem_11 = max(0.0, ex_11 - (polyline_length(h_11a) - (23.70 - 20.40)))
-    h_11b = _exact_h_meander(25.90, 31.40, 4.70, rem_11, direction=-1.0, pitch=0.45, max_amp=2.70, chamfer=0.08)
+    h_11b = _exact_h_meander(25.90, 31.40, 4.70, rem_11, direction=-1.0, pitch=0.62, max_amp=2.60, chamfer=0.22)
     hop_paths["DDR_A11"]["u2_u3"] = ("B.Cu", chamfer_ortho_path(
         [(p1_11.x, p1_11.y), (p1_11.x, 10.65), (19.80, 10.65), (19.80, 4.70)]
         + h_11a + [(25.90, 4.70)] + h_11b + [(31.40, 2.00), (38.96, 2.00), (38.96, p2_11.y), (p2_11.x, p2_11.y)],
-        0.10,
+        0.18,
     ))
     p1_1, p2_1 = u2b["DDR_A1"], u3b["DDR_A1"]
-    ex_1 = max(0.0, (hop2_target - est2["DDR_A1"]["hop2"]) / TPD_SE)
-    h_1 = _exact_h_meander(32.00, 37.80, 5.20, ex_1, direction=-1.0, pitch=0.45, max_amp=2.70, chamfer=0.08)
+    ex_1 = max(0.0, (target_u3 - est2["DDR_A1"]["U3"]) / TPD_SE)
+    h_1 = _exact_h_meander(32.00, 37.80, 5.20, ex_1, direction=-1.0, pitch=0.62, max_amp=2.60, chamfer=0.22)
     hop_paths["DDR_A1"]["u2_u3"] = ("B.Cu", chamfer_ortho_path(
         [(p1_1.x, p1_1.y), (p1_1.x, 10.40), (20.40, 10.40), (20.40, 5.20)]
         + h_1 + [(38.46, 5.20), (38.46, p2_1.y), (p2_1.x, p2_1.y)],
-        0.10,
+        0.18,
     ))
 
     # Fine intra-pair phase match bump on shorter CK leg (F.Cu U1->U2) — exact single U-bump to +-0.1 ps!
@@ -1110,8 +1154,7 @@ def _tune_all_hops(
             x1, y1 = pts[best_i]
             x2, _ = pts[best_i + 1]
             dir_y = +1.0 if short_net == "DDR_CK_N" else -1.0
-            # Exact single rectangular U-bump (stays >=0.45mm below A1@34.25!)
-            mid_pts = _single_h_trombone(x1, x2, y1, want_bump, dir_y, min_width=0.60, max_amp=0.55, chamfer=0.08)
+            mid_pts = _single_h_trombone(x1, x2, y1, want_bump, dir_y, min_width=0.60, max_amp=0.55, chamfer=0.14)
             hop_paths[short_net]["u1_u2"] = ("F.Cu", clean_points(pts[:best_i] + mid_pts + pts[best_i + 2:]))
 
     return target_u2, target_u3

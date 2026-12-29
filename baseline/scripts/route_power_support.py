@@ -45,6 +45,7 @@ from geometry_primitives import (  # noqa: E402
     PassiveComponent,
     Segment,
     Via,
+    chamfer_ortho_path,
     check_clearances,
     clean_points,
 )
@@ -103,8 +104,9 @@ def _add_poly(
     pts: list[tuple[float, float]],
     width: float,
     tag: str = "",
+    chamfer: float = 0.22,
 ) -> None:
-    pts = clean_points(pts)
+    pts = chamfer_ortho_path(clean_points(pts), chamfer) if chamfer > 0.0 else clean_points(pts)
     for (x1, y1), (x2, y2) in zip(pts[:-1], pts[1:]):
         if math.hypot(x2 - x1, y2 - y1) > 1e-4:
             segs.append(Segment(net, layer, x1, y1, x2, y2, width, tag=tag))
@@ -192,12 +194,12 @@ def _build_passives(escapes: dict) -> list[PassiveComponent]:
     comps.append(PassiveComponent("R_ZQ2",   "240R",  "R_0402", round(69.56 + DX3, 4), round(28.29 + DY3, 4),  90.0, "U3_ZQ",      "GND",      "B.Cu"))
     comps.append(PassiveComponent("R_VRP",   "80.6R", "R_0402", round(56.55 + DX1, 4), round(64.00 + DY1, 4),  90.0, "DDR_VRP",    "GND",      "B.Cu"))
     comps.append(PassiveComponent("R_VRN",   "80.6R", "R_0402", round(58.15 + DX1, 4), round(64.00 + DY1, 4), 270.0, "DDR_VRN",    "VDD_DDR",  "B.Cu"))
-    comps.append(PassiveComponent("R_VREF1", "1.0k",  "R_0402", round(43.20 + DX1, 4), round(68.40 + DY1, 4),   0.0, "VDD_DDR",    "VREF_DDR", "B.Cu"))
-    comps.append(PassiveComponent("R_VREF2", "1.0k",  "R_0402", round(43.20 + DX1, 4), round(69.80 + DY1, 4), 180.0, "VREF_DDR",   "GND",      "B.Cu"))
+    comps.append(PassiveComponent("R_VREF1", "1.0k",  "R_0402", 24.40, 48.00,   0.0, "VDD_DDR",    "VREF_DDR", "B.Cu"))
+    comps.append(PassiveComponent("R_VREF2", "1.0k",  "R_0402", 24.40, 49.40, 180.0, "VREF_DDR",   "GND",      "B.Cu"))
 
     # --- 5 VREF Bypass Capacitors (100nF, C_0402_1005Metric, pad offset +/-0.48 mm) ---
-    comps.append(PassiveComponent("C_VREF1", "100nF", "C_0402", round(43.20 + DX1, 4), round(71.20 + DY1, 4), 180.0, "VREF_DDR", "GND", "B.Cu"))
-    comps.append(PassiveComponent("C_VREF2", "100nF", "C_0402", round(64.00 + DX1, 4), round(71.20 + DY1, 4),  90.0, "VREF_DDR", "GND", "B.Cu"))
+    comps.append(PassiveComponent("C_VREF1", "100nF", "C_0402", 24.40, 50.80, 180.0, "VREF_DDR", "GND", "B.Cu"))
+    comps.append(PassiveComponent("C_VREF2", "100nF", "C_0402", 43.00, 44.80,   0.0, "VREF_DDR", "GND", "B.Cu"))
     comps.append(PassiveComponent("C_VREF3", "100nF", "C_0402", round(26.80 + DX2, 4), round(29.00 + DY2, 4), 180.0, "VREF_DDR", "GND", "B.Cu"))
     comps.append(PassiveComponent("C_VREF4", "100nF", "C_0402", round(40.80 + DX2, 4), round(32.40 + DY2, 4),   0.0, "VREF_DDR", "GND", "F.Cu"))
     comps.append(PassiveComponent("C_VREF5", "100nF", "C_0402", round(82.40 + DX3, 4), round(33.40 + DY3, 4),   0.0, "VREF_DDR", "GND", "F.Cu"))
@@ -366,7 +368,7 @@ def _route_power_support(
     vias.append(Via("VDD_DDR", round(57.40 + DX1, 4), round(64.40 + DY1, 4), tag="vrn"))
 
     # ------------------------------------------------------------------
-    # 3. VREF_DDR Distribution Network (1 single connected component!)
+    # 3. VREF_DDR Distribution Network (100% In2.Cu tree, ZERO B.Cu outer perimeter ring!)
     # ------------------------------------------------------------------
     rv1_p1, rv1_p2 = comp_map["R_VREF1"].pad_positions()
     rv2_p1, rv2_p2 = comp_map["R_VREF2"].pad_positions()
@@ -384,91 +386,96 @@ def _route_power_support(
     _add_poly(segs, "GND", "B.Cu", [cv1_p2, (round(cv1_p2[0] - 0.75, 4), cv1_p2[1])], W_PWR, tag="vref")
     vias.append(Via("GND", round(cv1_p2[0] - 0.75, 4), cv1_p2[1], tag="vref"))
 
-    # Divider right-side bus + exact shared corner nodes
+    # Divider right-side bus -> short via straight onto In2.Cu at (25.48, 50.80)
     _add_poly(segs, "VREF_DDR", "B.Cu", [rv1_p2, rv2_p1, cv1_p1], W_VREF, tag="vref")
+    v_div_in2 = (round(cv1_p1[0] + 0.60, 4), cv1_p1[1])
+    _add_poly(segs, "VREF_DDR", "B.Cu", [cv1_p1, v_div_in2], W_VREF, tag="vref")
+    vias.append(Via("VREF_DDR", v_div_in2[0], v_div_in2[1], tag="vref_in2"))
 
-    # Clamped outer B.Cu perimeter inside board edges [0..BOARD_W] x [0..BOARD_H]
-    y_bot_rail = round(min(BOARD_H - 4.0, 76.20 + DY1), 4)   # 57.00 on 72x64 mm
-    x_left_rail = round(max(2.00, 6.00 + DX1), 4)            # 2.00
-    x_right_rail = round(min(BOARD_W - 2.00, 94.00 + DX3), 4)  # 66.80
-    y_top_rail = 1.40                                        # >= 0.94 mm above R_RST GND via & >= 4.3 mm above C_VTT2/3
+    # C_VREF2 tucked on B.Cu at (43.00, 44.80), rot=0: vias snapped cleanly to U1 interstitials (42.20,44.40) & (43.80,44.40)
+    # Centered cleanly between DDR_A11 (Y=43.60) and DDR_A7 (Y=46.00) on F.Cu!
+    v_cv2_in2 = (42.20, 44.40)
+    _add_poly(segs, "VREF_DDR", "B.Cu", [cv2_p1, v_cv2_in2], W_VREF, tag="vref", chamfer=0.0)
+    vias.append(Via("VREF_DDR", v_cv2_in2[0], v_cv2_in2[1], tag="vref_in2"))
+    _add_poly(segs, "GND", "B.Cu", [cv2_p2, (43.80, 44.40)], W_PWR, tag="vref", chamfer=0.0)
+    vias.append(Via("GND", 43.80, 44.40, tag="vref"))
 
-    c_bot_div = (round(cv1_p1[0], 4), y_bot_rail)
-    c_bot_r = (cv2_p1[0], y_bot_rail)
-    c_bot_l = (x_left_rail, y_bot_rail)
-    c_top_l = (x_left_rail, y_top_rail)
-    c_top_u2 = (round(26.80 + DX2, 4), y_top_rail)           # 15.60
-    c_top_r = (x_right_rail, y_top_rail)
-    y_cv5_via = round(32.20 + DY3, 4)                        # 19.40
-
-    # C_VREF2 GND via (above C_VREF2)
-    _add_poly(segs, "GND", "B.Cu", [cv2_p2, (cv2_p2[0], round(cv2_p2[1] - 0.75, 4))], W_PWR, tag="vref")
-    vias.append(Via("GND", cv2_p2[0], round(cv2_p2[1] - 0.75, 4), tag="vref"))
-
-    # Bottom / left / top / right B.Cu VREF_DDR perimeter trunk
-    _add_poly(segs, "VREF_DDR", "B.Cu", [cv1_p1, c_bot_div], W_VREF, tag="vref")
-    _add_poly(segs, "VREF_DDR", "B.Cu", [c_bot_div, c_bot_r, cv2_p1], W_VREF, tag="vref")
-    _add_poly(segs, "VREF_DDR", "B.Cu", [c_bot_div, c_bot_l, c_top_l, c_top_u2], W_VREF, tag="vref")
-    _add_poly(segs, "VREF_DDR", "B.Cu", [c_top_u2, c_top_r, (x_right_rail, y_cv5_via), (cv5_p1[0], y_cv5_via)], W_VREF, tag="vref")
-
-    # C_VREF3 (B.Cu left of U2, below GROUP_BF_L BA1): drop from top trunk on In2.Cu, share R_ZQ1 GND via
-    vias.append(Via("VREF_DDR", c_top_u2[0], c_top_u2[1], tag="vref_in2"))
-    v_u2_vref = (round(28.00 + DX2, 4), round(29.60 + DY2, 4))
+    # Local U2_M8 / C_VREF3 on B.Cu + via into In2.Cu
+    v_u2_vref = (round(28.00 + DX2, 4), round(29.60 + DY2, 4))  # (16.80, 16.80)
     vias.append(Via("VREF_DDR", v_u2_vref[0], v_u2_vref[1], tag="vref_in2"))
-    _add_poly(segs, "VREF_DDR", "In2.Cu", [c_top_u2, (c_top_u2[0], round(28.40 + DY2, 4)), v_u2_vref], 0.140, tag="vref_in2")
     p_u2m8 = u2_bp["U2_M8_VREF_DDR"]
     _add_poly(segs, "VREF_DDR", "B.Cu", [v_u2_vref, (p_u2m8.x, p_u2m8.y)], W_NECK, tag="vref")
-    _add_poly(segs, "VREF_DDR", "B.Cu", [v_u2_vref, (round(27.60 + DX2, 4), v_u2_vref[1]), (round(27.60 + DX2, 4), cv3_p1[1]), cv3_p1], W_NECK, tag="vref")
+    _add_poly(segs, "VREF_DDR", "B.Cu", [v_u2_vref, (round(27.60 + DX2, 4), v_u2_vref[1]), (round(27.60 + DX2, 4), cv3_p1[1]), cv3_p1], W_NECK, tag="vref", chamfer=0.14)
     _add_poly(segs, "GND", "B.Cu", [cv3_p2, v_zq1_gnd], W_PWR, tag="vref")
 
-    # C_VREF5 (F.Cu right of U3): U3_H1 -> C_VREF5.pad1 -> via to B.Cu perimeter
+    # Local U3_H1 / C_VREF5 on F.Cu + via into In2.Cu at (54.72, 19.40)
+    y_cv5_via = round(32.20 + DY3, 4)  # 19.40
     p_u3h1 = u3_fp["U3_H1_VREF_DDR"]
-    _add_poly(segs, "VREF_DDR", "F.Cu", [(p_u3h1.x, p_u3h1.y), (cv5_p1[0], p_u3h1.y), (cv5_p1[0], y_cv5_via)], W_NECK, tag="vref")
-    _add_poly(segs, "VREF_DDR", "F.Cu", [(cv5_p1[0], p_u3h1.y), cv5_p1], W_NECK, tag="vref")
-    vias.append(Via("VREF_DDR", cv5_p1[0], y_cv5_via, tag="vref"))
+    _add_poly(segs, "VREF_DDR", "F.Cu", [(p_u3h1.x, p_u3h1.y), (cv5_p1[0], p_u3h1.y), (cv5_p1[0], y_cv5_via)], W_NECK, tag="vref", chamfer=0.0)
+    _add_poly(segs, "VREF_DDR", "F.Cu", [(cv5_p1[0], p_u3h1.y), cv5_p1], W_NECK, tag="vref", chamfer=0.0)
+    vias.append(Via("VREF_DDR", cv5_p1[0], y_cv5_via, tag="vref_in2"))
     _add_poly(segs, "GND", "F.Cu", [cv5_p2, (round(cv5_p2[0] + 0.75, 4), cv5_p2[1])], W_PWR, tag="vref")
     vias.append(Via("GND", round(cv5_p2[0] + 0.75, 4), cv5_p2[1], tag="vref"))
 
-    # U3_M8 -> via -> In2.Cu down X=69.70+DX3 -> Y=34.95+DY3 -> X=56.00+DX1 -> In2.Cu -> (29.12, 22.15) -> (29.12, 20.60)
-    # -> via (29.12, 20.60) -> F.Cu straight up to C_VREF4.pad1 (29.12, 19.60) -> U2_H1 (27.60, 19.60)!
-    # Keeps inter-DRAM F.Cu corridor (X=29.12..36.80, Y=22.15) 100% OPEN for all 8 GROUP_BF_R nets at 3W!
+    # Local U2_H1 / C_VREF4 on F.Cu + via into In2.Cu at (29.12, 20.60)
     p_u3m8 = u3_bp["U3_M8_VREF_DDR"]
-    x_u3m8_v = round(69.70 + DX3, 4)
-    y_mid_in2 = round(34.95 + DY3, 4)       # 22.15 on 72x64 mm
-    x_mid_v = round(56.00 + DX1, 4)         # 36.80 on 72x64 mm
-    y_cv4_v = round(cv4_p1[1] + 1.00, 4)    # 20.60 on 72x64 mm
+    x_u3m8_v = round(69.70 + DX3, 4)       # 42.50
+    y_mid_in2 = round(34.95 + DY3, 4)      # 22.15
+    x_mid_v = round(56.00 + DX1, 4)        # 36.80
+    y_cv4_v = round(cv4_p1[1] + 1.00, 4)   # 20.60
     _add_poly(segs, "VREF_DDR", "B.Cu", [(p_u3m8.x, p_u3m8.y), (x_u3m8_v, p_u3m8.y)], W_NECK, tag="vref")
-    vias.append(Via("VREF_DDR", x_u3m8_v, p_u3m8.y, tag="vref"))
-    _add_poly(segs, "VREF_DDR", "In2.Cu", [(x_u3m8_v, p_u3m8.y), (x_u3m8_v, y_mid_in2), (cv4_p1[0], y_mid_in2), (cv4_p1[0], y_cv4_v)], 0.140, tag="vref_in2")
-    vias.append(Via("VREF_DDR", cv4_p1[0], y_cv4_v, tag="vref_in2"))
-    _add_poly(segs, "VREF_DDR", "F.Cu", [(cv4_p1[0], y_cv4_v), cv4_p1], W_NECK, tag="vref")
-
+    vias.append(Via("VREF_DDR", x_u3m8_v, p_u3m8.y, tag="vref_in2"))
     p_u2h1 = u2_fp["U2_H1_VREF_DDR"]
     _add_poly(segs, "VREF_DDR", "F.Cu", [(p_u2h1.x, p_u2h1.y), cv4_p1], W_VREF, tag="vref")
+    _add_poly(segs, "VREF_DDR", "F.Cu", [(cv4_p1[0], y_cv4_v), cv4_p1], W_NECK, tag="vref")
+    vias.append(Via("VREF_DDR", cv4_p1[0], y_cv4_v, tag="vref_in2"))
     _add_poly(segs, "GND", "F.Cu", [cv4_p2, (round(cv4_p2[0] + 0.75, 4), cv4_p2[1])], W_PWR, tag="vref")
     vias.append(Via("GND", round(cv4_p2[0] + 0.75, 4), cv4_p2[1], tag="vref"))
 
-    # Close U1.H6 <-> U1.P6 <-> divider <-> mid via on In2.Cu (zero F.Cu/B.Cu collisions!)
-    v_h6 = (round(57.40 + DX1, 4), round(62.80 + DY1, 4))
-    v_p6 = (round(51.80 + DX1, 4), round(62.80 + DY1, 4))
-    v_div_in2 = (round(cv1_p1[0], 4), round(74.80 + DY1, 4))
-    vias.append(Via("VREF_DDR", v_div_in2[0], v_div_in2[1], tag="vref_in2"))
-    _add_poly(segs, "VREF_DDR", "In2.Cu", [v_h6, v_p6], 0.140, tag="vref_in2")
+    # Unified In2.Cu star bus (45-deg chamfered, 0 outer B.Cu loops!):
+    v_h6 = (round(57.40 + DX1, 4), round(62.80 + DY1, 4))  # (38.20, 43.60)
+    v_p6 = (round(51.80 + DX1, 4), round(62.80 + DY1, 4))  # (32.60, 43.60)
+    y_vref_bus = 28.60
+    # 1a) U2_M8 -> jog UP to y=15.80, left x=13.55 -> south to y=45.00 (0 via/In2.Cu hits!) -> U1.P6 spine x=33.40!
     _add_poly(
         segs, "VREF_DDR", "In2.Cu",
-        [v_p6, (round(52.60 + DX1, 4), round(63.60 + DY1, 4)), (round(52.60 + DX1, 4), v_div_in2[1]), v_div_in2],
-        0.140, tag="vref_in2",
+        [v_u2_vref, (v_u2_vref[0], 15.80), (13.55, 15.80), (13.55, 45.00), (33.40, 45.00)],
+        0.140, tag="vref_in2", chamfer=0.35,
+    )
+    # 1b) C_VREF5 -> y=28.60 -> x=36.80 (strictly EAST of DDR_A2@35.80 -> ZERO In2.Cu crossings!)
+    _add_poly(
+        segs, "VREF_DDR", "In2.Cu",
+        [(x_mid_v, y_vref_bus), (cv5_p1[0], y_vref_bus), (cv5_p1[0], y_cv5_via)],
+        0.140, tag="vref_in2", chamfer=0.40,
+    )
+    # 2) U3_M8 <-> C_VREF4 (y=22.15) and vertical drop x=36.80 connecting spine (y=28.60) -> U1.H6 (38.20, 43.60)
+    _add_poly(
+        segs, "VREF_DDR", "In2.Cu",
+        [(x_u3m8_v, p_u3m8.y), (x_u3m8_v, y_mid_in2), (x_mid_v, y_mid_in2)],
+        0.140, tag="vref_in2", chamfer=0.40,
     )
     _add_poly(
         segs, "VREF_DDR", "In2.Cu",
-        [
-            (x_mid_v, y_mid_in2),
-            (x_mid_v, round(59.80 + DY1, 4)),
-            (round(56.80 + DX1, 4), round(60.60 + DY1, 4)),
-            (round(56.80 + DX1, 4), round(62.20 + DY1, 4)),
-            v_h6,
-        ],
-        0.140, tag="vref_in2",
+        [(x_mid_v, y_mid_in2), (cv4_p1[0], y_mid_in2), (cv4_p1[0], y_cv4_v)],
+        0.140, tag="vref_in2", chamfer=0.40,
+    )
+    _add_poly(
+        segs, "VREF_DDR", "In2.Cu",
+        [(x_mid_v, y_mid_in2), (x_mid_v, y_vref_bus)],
+        0.140, tag="vref_in2", chamfer=0.0,
+    )
+    _add_poly(
+        segs, "VREF_DDR", "In2.Cu",
+        [(x_mid_v, y_vref_bus), (x_mid_v, 40.60), (37.60, 41.40), (37.60, 43.00), v_h6],
+        0.140, tag="vref_in2", chamfer=0.35,
+    )
+    # 3) U1.H6 <-> U1.P6 <-> divider (25.48, 50.80) AND U1.H6 <-> C_VREF2 (42.00, 44.80)
+    _add_poly(segs, "VREF_DDR", "In2.Cu", [v_h6, v_p6], 0.140, tag="vref_in2", chamfer=0.25)
+    _add_poly(segs, "VREF_DDR", "In2.Cu", [v_h6, (v_cv2_in2[0], v_h6[1]), v_cv2_in2], 0.140, tag="vref_in2", chamfer=0.35)
+    _add_poly(
+        segs, "VREF_DDR", "In2.Cu",
+        [v_p6, (33.40, 44.40), (33.40, v_div_in2[1]), v_div_in2],
+        0.140, tag="vref_in2", chamfer=0.35,
     )
 
     # ------------------------------------------------------------------

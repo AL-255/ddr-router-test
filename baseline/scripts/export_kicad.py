@@ -434,7 +434,7 @@ def export_baseline_kicad(out_pcb: Path = DEFAULT_OUT_PCB, tune: bool = True) ->
                 at_xy_rot=(comp.x, comp.y, comp.rot),
                 pad_nets=pad_nets,
                 layer=comp.layer,
-                hide_ref=comp.ref.startswith("R_VTT") or (comp.ref.startswith("C") and comp.ref[1:].isdigit()),
+                hide_ref=comp.footprint.startswith(("R_", "C_")),
                 hide_val=True,
             )
         )

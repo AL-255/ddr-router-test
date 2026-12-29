@@ -179,11 +179,14 @@ def chamfer_ortho_path(
         ux1, uy1 = dx1 / l1, dy1 / l1
         ux2, uy2 = dx2 / l2, dy2 / l2
         dot = ux1 * ux2 + uy1 * uy2
-        if abs(dot) > 0.25:  # already collinear or 45-deg
+        # Only skip already-straight (>=170 deg) or gentle 135-deg-or-wider bends (dot >= 0.65)
+        if dot > 0.65:
             out.append((x1, y1))
             continue
-        c = min(chamfer, 0.40 * l1, 0.40 * l2)
-        if c < 0.02:
+        # For 90-deg bends (dot~0), exact 45-deg bevel takes c on each leg.
+        # For sharper corners (dot<0), clamp chamfer safely so segments stay octilinear/obtuse.
+        c = min(chamfer, 0.42 * l1, 0.42 * l2)
+        if c < 0.015:
             out.append((x1, y1))
             continue
         out.append((round(x1 - ux1 * c, 4), round(y1 - uy1 * c, 4)))
@@ -454,3 +457,68 @@ def check_clearances(
                         hs_warnings.append(f"[{layer}] 3W/kW {e2e:.4f}mm < {req:.3f}mm: {d1} vs {d2}")
 
     return hard_errors, hs_warnings
+
+
+def check_bend_angles(
+    segments: list[Segment],
+    min_angle_deg: float = 130.0,
+    hs_only: bool = False,
+) -> dict[str, object]:
+    """Audit all degree-2 trace corners across layers for bend-angle purity."""
+    from collections import defaultdict
+
+    adj: dict[tuple[str, str, int, int], list[tuple[int, int]]] = defaultdict(list)
+
+    def _pk(x: float, y: float) -> tuple[int, int]:
+        return (int(round(x * 1000)), int(round(y * 1000)))
+
+    for s in segments:
+        if hs_only and (not s.net.startswith("DDR_") or s.net in ("DDR_VRN", "DDR_VRP")):
+            continue
+        p1, p2 = _pk(s.x1, s.y1), _pk(s.x2, s.y2)
+        if p1 == p2:
+            continue
+        adj[(s.net, s.layer, p1[0], p1[1])].append(p2)
+        adj[(s.net, s.layer, p2[0], p2[1])].append(p1)
+
+    total = 0
+    acute = 0
+    right = 0
+    low_obtuse = 0
+    obtuse_ok = 0
+    bad_list: list[tuple[str, str, float, float, float]] = []
+
+    for (net, lyr, px, py), nbrs in adj.items():
+        if len(nbrs) != 2:
+            continue
+        a, b = nbrs
+        v1 = (a[0] - px, a[1] - py)
+        v2 = (b[0] - px, b[1] - py)
+        l1 = math.hypot(v1[0], v1[1])
+        l2 = math.hypot(v2[0], v2[1])
+        if l1 < 1e-6 or l2 < 1e-6:
+            continue
+        cos_t = max(-1.0, min(1.0, (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2)))
+        ang = math.degrees(math.acos(cos_t))
+        total += 1
+        if ang < 85.0:
+            acute += 1
+            bad_list.append((net, lyr, px / 1000.0, py / 1000.0, round(ang, 1)))
+        elif ang < 95.0:
+            right += 1
+            bad_list.append((net, lyr, px / 1000.0, py / 1000.0, round(ang, 1)))
+        elif ang < min_angle_deg:
+            low_obtuse += 1
+            bad_list.append((net, lyr, px / 1000.0, py / 1000.0, round(ang, 1)))
+        else:
+            obtuse_ok += 1
+
+    return {
+        "total": total,
+        "acute": acute,
+        "right": right,
+        "low_obtuse": low_obtuse,
+        "obtuse_ok": obtuse_ok,
+        "purity_pct": round(100.0 * obtuse_ok / max(1, total), 2),
+        "bad": bad_list,
+    }

@@ -28,6 +28,7 @@ from geometry_primitives import (
     W_NECK,
     Segment,
     Via,
+    chamfer_ortho_path,
     check_clearances,
     poly_to_segments,
 )
@@ -248,18 +249,20 @@ def build_u1_escapes() -> tuple[list[Segment], list[Via], dict[str, EscapePort]]
         segs.extend(poly_to_segments(net, "F.Cu", pts, W_NECK, W_NECK, tag="u1_esc"))
         ports[net] = EscapePort(net, "F.Cu", pts[-1][0], 57.0, "TOP", False)
 
-    # 3. F.Cu BOT: 6 GROUP_FB nets (A11, A7, BA2, WE_B, CAS_B, RAS_B) — ZERO C1..C12 hits!
+    # 3. F.Cu RIGHT: 6 GROUP_FB nets (A11, A7, BA2, WE_B, CAS_B, RAS_B) — turn right inside U1
+    #    interstitial ball channels (world Y=43.6..50.8) instead of wrapping below U1 to Y=59.5!
     u1_fcu_bot_pts = [
-        ("DDR_RAS_B", [(52.2, 60.8), (51.8, 60.4), (46.2, 60.4), (46.2, 75.0)]),
-        ("DDR_CAS_B", [(52.2, 61.6), (51.8, 62.0), (51.8, 75.0)]),
-        ("DDR_WE_B",  [(53.8, 61.6), (53.4, 62.0), (53.4, 75.0)]),
-        ("DDR_BA2",   [(56.2, 61.6), (55.8, 62.0), (55.8, 75.0)]),
-        ("DDR_A7",    [(55.4, 60.8), (55.8, 60.4), (56.6, 60.4), (56.6, 75.0)]),
-        ("DDR_A11",   [(57.8, 60.8), (58.2, 61.2), (58.2, 75.0)]),
+        ("DDR_RAS_B", [(52.2, 60.8), (51.8, 60.4), (46.2, 60.4), (46.2, 70.0), (64.4, 70.0)]),
+        ("DDR_CAS_B", [(52.2, 61.6), (51.8, 62.0), (51.8, 68.4), (64.4, 68.4)]),
+        ("DDR_WE_B",  [(53.8, 61.6), (53.4, 62.0), (53.4, 66.8), (64.4, 66.8)]),
+        ("DDR_BA2",   [(56.2, 61.6), (55.8, 62.0), (55.8, 66.0), (64.4, 66.0)]),
+        ("DDR_A7",    [(55.4, 60.8), (55.8, 60.4), (56.6, 60.4), (56.6, 65.2), (64.4, 65.2)]),
+        ("DDR_A11",   [(57.8, 60.8), (58.2, 61.2), (58.2, 62.8), (64.4, 62.8)]),
     ]
     for net, pts in u1_fcu_bot_pts:
-        segs.extend(poly_to_segments(net, "F.Cu", pts, W_NECK, W_NECK, tag="u1_esc"))
-        ports[net] = EscapePort(net, "F.Cu", pts[-1][0], 75.0, "BOT", False)
+        cpts = chamfer_ortho_path(pts, 0.18)
+        segs.extend(poly_to_segments(net, "F.Cu", cpts, W_NECK, W_NECK, tag="u1_esc"))
+        ports[net] = EscapePort(net, "F.Cu", cpts[-1][0], cpts[-1][1], "RIGHT", False)
 
     # 5. Pre-placed inner power/GND vias (clear of B.Cu signal routes)
     u1_pre_pwr = {
