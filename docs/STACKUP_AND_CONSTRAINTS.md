@@ -295,10 +295,10 @@ All active ICs and passives are placed on `F.Cu` (KiCad screen coordinates, orig
 
 | Reference / Feature | Value / Part | Center `(X, Y)` mm | Rotation (KiCad) | Orientation & Routing Role |
 | --- | --- | --- | --- | --- |
-| **Board Outline** | `Edge.Cuts` | **`110.0 mm x 90.0 mm`** | — | `X in [0, 110]`, `Y in [0, 90]` |
-| **`U1`** | `XC7Z020-CLG400` (`17 x 17 mm`) | **`(55.0, 66.0)`** | **`270°`** (`90°` CW) | Bank 502 faces UP (`-Y`): Byte 0/1 left, ACC center, Byte 2/3 right |
-| **`U2`** | `MT41K256M16TW-107` (`8 x 14 mm`, `DQ[15:0]`) | **`(34.0, 32.0)`** | **`180°`** | Rows `A..H` (DQ) face DOWN toward `U1`; Rows `J..T` (ACC) face UP |
-| **`U3`** | `MT41K256M16TW-107` (`8 x 14 mm`, `DQ[31:16]`) | **`(76.0, 32.0)`** | **`180°`** | Rows `A..H` (DQ) face DOWN toward `U1`; Rows `J..T` (ACC) face UP |
+| **Board Outline** | `Edge.Cuts` | **`72.0 mm x 64.0 mm`** | — | `X in [0, 72]`, `Y in [0, 64]` (compact 4-layer midpoint, 26.0 mm DRAM C2C) |
+| **`U1`** | `XC7Z020-CLG400` (`17 x 17 mm`) | **`(35.8, 46.8)`** | **`270°`** (`90°` CW) | Bank 502 faces UP (`-Y`): Byte 2/3 left, ACC center, Byte 0/1 right |
+| **`U2`** | `MT41K256M16TW-107` (`7.5 x 13.5 mm`, `DQ[31:16]`) | **`(22.8, 19.2)`** | **`180°`** | Rows `A..H` (DQ) face DOWN toward `U1`; Rows `J..T` (ACC) face UP |
+| **`U3`** | `MT41K256M16TW-107` (`7.5 x 13.5 mm`, `DQ[15:0]`) | **`(48.8, 19.2)`** | **`180°`** | Rows `A..H` (DQ) face DOWN toward `U1`; Rows `J..T` (ACC) face UP |
 | **`R_VTT_L` / `R_VTT_R`** | 26x `0402` `49.9 Ω` 1% to `VTT` (`0.675 V`) | Left & right of `U3` | — | Split banks for `U3` cols 7–9 (`R_VTT_L`) and cols 1–3 (`R_VTT_R`), all `<= 8.0 mm` from `U3` pads |
 | **Support Passives** | `DRST_B` `4.7 kΩ` to `GND`; `U2/U3.ZQ` `240 Ω` 1% to `GND`; `U1.VRN/VRP` `80.6 Ω` to `VDD_DDR`/`GND`; `0402` `100 nF` decoupling & `VREF` caps | Adjacent to IC pins | — | Authentic hardware support network |
 | **Baseline Pin-Swap Policy** | Legal within-byte `DQ` swap + optional `Byte 2 <-> Byte 3` swap on `U3` | — | — | Yields clean planar byte-lane routing & mirror symmetry; exact map logged in `baseline/BASELINE_REPORT.md` |
