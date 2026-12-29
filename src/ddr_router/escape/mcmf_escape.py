@@ -203,7 +203,13 @@ def _solve_layer_mcmf(
                     norm = math.hypot(dr, dc) or 1.0
                     align = (dc * preferred_side_vec[0] + dr * preferred_side_vec[1]) / norm
                     side_bias = int(round((1.0 - align) * 4.0))
-                g.add_edge(_out(rc), snk, capacity=1, weight=10 + side_bias)
+                # Strongly prefer full-pitch (0.80mm-separated, even along edge) exit ports
+                # so adjacent escaped traces leave the BGA collar with >= 0.80mm pitch!
+                on_h_edge = r in (r_min, r_max)
+                on_v_edge = c in (c_min, c_max)
+                is_even_port = (on_h_edge and (c % 2 == 0)) or (on_v_edge and (r % 2 == 0))
+                half_pitch_pen = 0 if is_even_port else 18
+                g.add_edge(_out(rc), snk, capacity=1, weight=10 + side_bias + half_pitch_pen)
 
     # Connect SRC -> start pins
     for pin_key, s_rc in start_nodes.items():
@@ -297,12 +303,25 @@ def escape_bga(
     # Initial layer partition: outer rings (0, 1) and center-alley-adjacent -> L1; inner rings -> L4
     l1_pins: Set[Tuple[int, int]] = set()
     l4_pins: Set[Tuple[int, int]] = set()
+    net_to_rc: Dict[int, Tuple[int, int]] = {bga.ball_grid[rc].net_id: rc for rc in signal_rcs}
     for rc in signal_rcs:
         depth = analysis.ring_depth.get(rc, 0)
         if depth <= 1 or rc in analysis.center_alley_adjacent:
             l1_pins.add(rc)
         else:
             l4_pins.add(rc)
+
+    def _sync_diff_pair_layers() -> None:
+        """Keep differential pair partners (CK_P/N, DQS_P/N) on the same escape layer."""
+        for rc in list(l4_pins):
+            spec = board.ddr_groups.get(bga.ball_grid[rc].net_id)
+            if spec.diff_partner_net_id is not None and spec.diff_partner_net_id in net_to_rc:
+                prc = net_to_rc[spec.diff_partner_net_id]
+                if prc in l1_pins:
+                    l1_pins.remove(prc)
+                    l4_pins.add(prc)
+
+    _sync_diff_pair_layers()
 
     # Half-pitch grid bounds with 1 half-step (0.40mm) outer escape collar right at BGA edge
     # (keeps neckdown length compact <= 2.5mm/BGA while maintaining >= 0.16mm outer ball clearance)
@@ -316,21 +335,64 @@ def escape_bga(
 
     # Iterative promotion: any pin unable to escape on L1 promotes to L4 (with dogbone via)
     for _round in range(4):
+        _sync_diff_pair_layers()
         dogbones = _assign_dogbones(sorted(l4_pins), analysis, l1_pins)
         dogbone_half = {cand.grid_via_rc for cand in dogbones.values()}
 
-        # L1 blocks all balls + all dogbone via locations
-        l1_blocked = all_ball_half | dogbone_half
-        l1_starts = {rc: (2 * rc[0], 2 * rc[1]) for rc in sorted(l1_pins)}
-        l1_paths = _solve_layer_mcmf(
-            l1_starts,
-            l1_blocked,
-            r_min,
-            r_max,
-            c_min,
-            c_max,
-            allow_start_diagonals=True,
-            preferred_side_vec=preferred_side_vec,
+        # Pre-assign outer-ring adjacent differential pairs (CK_P/N, DQS_P/N) on L1 so both
+        # legs exit side-by-side on the SAME BGA face with no SE trace squeezed between them.
+        fixed_l1_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+        fixed_l1_cells: Set[Tuple[int, int]] = set()
+        seen_dp: Set[Tuple[int, int]] = set()
+        for rc in sorted(l1_pins):
+            if rc in seen_dp:
+                continue
+            spec = board.ddr_groups.get(bga.ball_grid[rc].net_id)
+            if spec.diff_partner_net_id is None or spec.diff_partner_net_id not in net_to_rc:
+                continue
+            prc = net_to_rc[spec.diff_partner_net_id]
+            if prc not in l1_pins:
+                continue
+            seen_dp.add(rc)
+            seen_dp.add(prc)
+            r1, c1 = rc
+            r2, c2 = prc
+            # Check if both balls share an outer BGA face and are adjacent
+            face_step: Optional[Tuple[int, int]] = None
+            if c1 == c2 == bga.num_cols - 1 and abs(r1 - r2) == 1:
+                face_step = (0, 1)
+            elif c1 == c2 == 0 and abs(r1 - r2) == 1:
+                face_step = (0, -1)
+            elif r1 == r2 == 0 and abs(c1 - c2) == 1:
+                face_step = (-1, 0)
+            elif r1 == r2 == bga.num_rows - 1 and abs(c1 - c2) == 1:
+                face_step = (1, 0)
+            if face_step is not None:
+                e1 = (2 * r1 + face_step[0], 2 * c1 + face_step[1])
+                e2 = (2 * r2 + face_step[0], 2 * c2 + face_step[1])
+                mid_e = ((e1[0] + e2[0]) // 2, (e1[1] + e2[1]) // 2)
+                if e1 not in dogbone_half and e2 not in dogbone_half:
+                    fixed_l1_paths[rc] = [(2 * r1, 2 * c1), e1]
+                    fixed_l1_paths[prc] = [(2 * r2, 2 * c2), e2]
+                    fixed_l1_cells.update({e1, e2, mid_e})
+
+        # L1 blocks all balls + all dogbone via locations + reserved diff-pair exit cells
+        l1_blocked = all_ball_half | dogbone_half | fixed_l1_cells
+        l1_starts = {
+            rc: (2 * rc[0], 2 * rc[1]) for rc in sorted(l1_pins) if rc not in fixed_l1_paths
+        }
+        l1_paths = dict(fixed_l1_paths)
+        l1_paths.update(
+            _solve_layer_mcmf(
+                l1_starts,
+                l1_blocked,
+                r_min,
+                r_max,
+                c_min,
+                c_max,
+                allow_start_diagonals=True,
+                preferred_side_vec=preferred_side_vec,
+            )
         )
 
         failed_l1 = [rc for rc in l1_pins if rc not in l1_paths]
@@ -343,6 +405,7 @@ def escape_bga(
                 l1_pins.remove(rc)
                 l4_pins.add(rc)
                 promoted_any = True
+        _sync_diff_pair_layers()
         if not promoted_any:
             break
 

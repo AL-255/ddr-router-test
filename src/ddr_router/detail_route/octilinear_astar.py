@@ -187,6 +187,7 @@ def _simplify_layer_points(
     kernel: ClearanceKernel,
     *,
     allow_neckdown: bool = True,
+    ignore_net_ids: Iterable[int] = (),
 ) -> List[TraceSegment]:
     """Merge collinear consecutive points and emit clean TraceSegments."""
     if len(points) < 2:
@@ -217,21 +218,31 @@ def _simplify_layer_points(
             continue
         seg_w = width_mm
         is_neck = False
-        # Only use neckdown width if strictly inside a BGA collar AND nominal width is wider
+        # Only neck down inside a BGA collar when nominal impedance width actually
+        # fails clearance (preserves 50-ohm impedance and stays within neckdown length budget)
+        p_start = Point2D(round(a.x, 5), round(a.y, 5))
+        p_end = Point2D(round(b.x, 5), round(b.y, 5))
         if (
             neck_enabled
             and width_mm > neck_w + 1e-6
             and kernel.segment_in_neckdown_collar(a, b)
-            and width_mm > 0.20
         ):
-            seg_w = neck_w
-            is_neck = True
+            nom_seg = TraceSegment(
+                net_id=net_id,
+                layer=layer,
+                start=p_start,
+                end=p_end,
+                width_mm=width_mm,
+            )
+            if not kernel.check_segment(nom_seg, ignore_net_ids=ignore_net_ids).ok:
+                seg_w = neck_w
+                is_neck = True
         segments.append(
             TraceSegment(
                 net_id=net_id,
                 layer=layer,
-                start=Point2D(round(a.x, 5), round(a.y, 5)),
-                end=Point2D(round(b.x, 5), round(b.y, 5)),
+                start=p_start,
+                end=p_end,
                 width_mm=seg_w,
                 is_neckdown=is_neck,
             )
@@ -397,6 +408,12 @@ def route_octilinear(
     pad_clr_neck = config.impedance.neckdown.clearance_mm + 0.015
     via_r = via_cfg.pad_mm * 0.5
 
+    own_pads = kernel.board.get_pads_by_net(net_id)
+    neck_w_eff = (
+        min(trace_w, config.impedance.neckdown.width_mm)
+        if (allow_neckdown and config.impedance.neckdown.enabled)
+        else trace_w
+    )
     for lyr_idx, lyr_name in enumerate(layers):
         for pad in kernel.static_pads_by_layer.get(lyr_name, ()):
             if pad.net_id in ignored:
@@ -404,7 +421,33 @@ def route_octilinear(
             pr = max(pad.size_mm) * 0.5
             pad_in_neck = kernel.is_in_neckdown_collar(pad.pos)
             clr = pad_clr_neck if pad_in_neck else pad_clr_outer
-            r_trace = pr + trace_w * 0.5 + clr
+            if (
+                not pad_in_neck
+                and spec.signal_class.is_ddr_high_speed
+                and spec.diff_partner_net_id != pad.net_id
+            ):
+                spec_b = kernel.board.ddr_groups.get(pad.net_id)
+                if spec_b.signal_class.is_ddr_high_speed:
+                    near_own = any(
+                        p.footprint_ref == pad.footprint_ref
+                        and p.pos.distance_to(pad.pos) < 2.5
+                        for p in own_pads
+                    )
+                    if not near_own:
+                        kw_req = config.required_e2e_clearance_mm(
+                            spec.signal_class.value,
+                            spec.group_id,
+                            clr_ref_w,
+                            spec_b.signal_class.value,
+                            spec_b.group_id,
+                            kernel.nominal_width_mm(pad.net_id, lyr_name),
+                            is_diff_partner=False,
+                            in_neckdown=False,
+                            layer=lyr_name,
+                        )
+                        clr = max(clr, kw_req + 0.015)
+            pad_trace_w = neck_w_eff if pad_in_neck else trace_w
+            r_trace = pr + pad_trace_w * 0.5 + clr
             res = _rasterize_circle(grid_x, grid_y, pad.pos.x, pad.pos.y, r_trace, x0, y0, step, nx, ny)
             if res is not None:
                 sy_sl, sx_sl, mask = res
@@ -415,18 +458,35 @@ def route_octilinear(
                 sy_sl, sx_sl, mask = vres
                 via_blocked[sy_sl, sx_sl] |= mask
 
-        # Static non-routed copper segments (always hard obstacles)
+        # Static non-routed copper segments (including BGA escape copper; collar-aware)
         for seg in kernel.static_segments_by_layer.get(lyr_name, ()):
             if seg.net_id in ignored:
                 continue
-            req = kernel.required_clearance_mm(
+            req_outer = kernel.required_clearance_mm(
                 net_id, clr_ref_w, seg.net_id, seg.width_mm, in_neckdown=False, layer=lyr_name
             )
-            r_seg = trace_w * 0.5 + seg.width_mm * 0.5 + req + 0.015
-            res = _rasterize_segment(grid_x, grid_y, seg.start, seg.end, r_seg, x0, y0, step, nx, ny)
-            if res is not None:
-                sy_sl, sx_sl, mask = res
-                hard_blocked[lyr_idx, sy_sl, sx_sl] |= mask
+            req_neck = kernel.required_clearance_mm(
+                net_id, clr_ref_w, seg.net_id, seg.width_mm, in_neckdown=True, layer=lyr_name
+            )
+            r_outer = trace_w * 0.5 + seg.width_mm * 0.5 + req_outer + 0.015
+            r_neck = neck_w_eff * 0.5 + seg.width_mm * 0.5 + req_neck + 0.015
+            res_outer = _rasterize_segment(
+                grid_x, grid_y, seg.start, seg.end, r_outer, x0, y0, step, nx, ny
+            )
+            if res_outer is not None:
+                sy_sl, sx_sl, mask_outer = res_outer
+                local_collar = in_collar[sy_sl, sx_sl]
+                if np.any(local_collar):
+                    eff_mask = mask_outer & (~local_collar)
+                    res_neck = _rasterize_segment(
+                        grid_x, grid_y, seg.start, seg.end, r_neck, x0, y0, step, nx, ny
+                    )
+                    if res_neck is not None:
+                        ny_sl, nx_sl, mask_neck = res_neck
+                        hard_blocked[lyr_idx, ny_sl, nx_sl] |= mask_neck & in_collar[ny_sl, nx_sl]
+                    hard_blocked[lyr_idx, sy_sl, sx_sl] |= eff_mask
+                else:
+                    hard_blocked[lyr_idx, sy_sl, sx_sl] |= mask_outer
             r_vseg = via_r + seg.width_mm * 0.5 + pad_clr_outer
             vres = _rasterize_segment(grid_x, grid_y, seg.start, seg.end, r_vseg, x0, y0, step, nx, ny)
             if vres is not None:
@@ -468,8 +528,8 @@ def route_octilinear(
                 net_id, clr_ref_w, other_nid, seg.width_mm, in_neckdown=True, layer=seg.layer
             )
             r_outer = trace_w * 0.5 + seg.width_mm * 0.5 + req_outer + 0.015
-            r_neck = trace_w * 0.5 + seg.width_mm * 0.5 + req_neck + 0.015
-            r_short = trace_w * 0.5 + seg.width_mm * 0.5 + min_drc + 0.01
+            r_neck = neck_w_eff * 0.5 + seg.width_mm * 0.5 + req_neck + 0.015
+            r_short = neck_w_eff * 0.5 + seg.width_mm * 0.5 + min_drc + 0.01
 
             res_outer = _rasterize_segment(
                 grid_x, grid_y, seg.start, seg.end, r_outer, x0, y0, step, nx, ny
@@ -677,7 +737,13 @@ def route_octilinear(
             via_pt = cur_pts[-1]
             segments.extend(
                 _simplify_layer_points(
-                    cur_pts, net_id, layers[cur_lyr_idx], trace_w, kernel, allow_neckdown=allow_neckdown
+                    cur_pts,
+                    net_id,
+                    layers[cur_lyr_idx],
+                    trace_w,
+                    kernel,
+                    allow_neckdown=allow_neckdown,
+                    ignore_net_ids=ignored,
                 )
             )
             vias.append(
@@ -702,7 +768,13 @@ def route_octilinear(
         cur_pts.extend(_octilinear_snap_segments(cur_pts[-1], goal_pt, last_dir))
     segments.extend(
         _simplify_layer_points(
-            cur_pts, net_id, layers[cur_lyr_idx], trace_w, kernel, allow_neckdown=allow_neckdown
+            cur_pts,
+            net_id,
+            layers[cur_lyr_idx],
+            trace_w,
+            kernel,
+            allow_neckdown=allow_neckdown,
+            ignore_net_ids=ignored,
         )
     )
 

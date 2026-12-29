@@ -451,33 +451,51 @@ def _snap_key(pt: Point2D, tol_mm: float = 0.05) -> Tuple[int, int]:
     return (int(round(pt.x / tol_mm)), int(round(pt.y / tol_mm)))
 
 
+def _point_to_segment_projection(
+    pt: Point2D, a: Point2D, b: Point2D
+) -> Tuple[float, float]:
+    dx = b.x - a.x
+    dy = b.y - a.y
+    len_sq = dx * dx + dy * dy
+    if len_sq < 1e-12:
+        return 0.0, pt.distance_to(a)
+    t = ((pt.x - a.x) * dx + (pt.y - a.y) * dy) / len_sq
+    proj = Point2D(a.x + t * dx, a.y + t * dy)
+    return t, pt.distance_to(proj)
+
+
 def _build_net_graph(
     board: BoardModel,
     net_id: int,
     config: RouterConfig,
     is_diff: bool,
-    snap_tol_mm: float = 0.05,
+    snap_tol_mm: float = 0.025,
 ) -> Tuple[nx.Graph, Dict[str, List[Tuple[str, int, int]]], Dict[str, float], int]:
     """Build a per-net copper connectivity graph across layers + vias.
 
     Nodes are ``(layer, gx, gy)``; edges store ``length_mm``, ``delay_ps``, and ``is_via``.
+    Splits segments at interior T-junctions and bridges close vertices (<=0.06mm) so
+    graph connectivity matches physical copper and ``DelayModel`` identically.
     Returns ``(graph, ref_to_nodes, layer_lengths_mm, via_count)``.
     """
     g = nx.Graph()
     layer_lengths: Dict[str, float] = {}
+    sig_layers = set(config.stackup.signal_layers)
 
     def _add_edge(u: Tuple[str, int, int], v: Tuple[str, int, int], length_mm: float, delay_ps: float, is_via: bool) -> None:
         if u == v:
             return
         if g.has_edge(u, v):
-            if length_mm < g[u][v]["length_mm"]:
+            if delay_ps < g[u][v]["delay_ps"]:
                 g[u][v].update(length_mm=length_mm, delay_ps=delay_ps, is_via=is_via)
         else:
             g.add_edge(u, v, length_mm=length_mm, delay_ps=delay_ps, is_via=is_via)
 
-    for seg in board.get_segments_by_net(net_id):
-        if seg.layer not in config.stackup.signal_layers:
-            continue
+    net_segs = [s for s in board.get_segments_by_net(net_id) if s.layer in sig_layers]
+    net_vias = board.get_vias_by_net(net_id)
+    net_pads = board.get_pads_by_net(net_id)
+
+    for seg in net_segs:
         length = seg.length_mm
         layer_lengths[seg.layer] = layer_lengths.get(seg.layer, 0.0) + length
         tpd = config.delay_ps_per_mm(seg.layer, is_diff=is_diff)
@@ -486,7 +504,7 @@ def _build_net_graph(
         _add_edge((seg.layer, k0[0], k0[1]), (seg.layer, k1[0], k1[1]), length, length * tpd, False)
 
     for arc in board.get_arcs_by_net(net_id):
-        if arc.layer not in config.stackup.signal_layers:
+        if arc.layer not in sig_layers:
             continue
         length = arc.length_mm
         layer_lengths[arc.layer] = layer_lengths.get(arc.layer, 0.0) + length
@@ -500,21 +518,49 @@ def _build_net_graph(
         if config.skew_budgets.include_via_z_delay
         else 0.0
     )
-    net_vias = board.get_vias_by_net(net_id)
     for via in net_vias:
         k = _snap_key(via.pos, snap_tol_mm)
         u = (via.layers[0], k[0], k[1])
         v = (via.layers[1], k[0], k[1])
         _add_edge(u, v, 0.0, via_delay, True)
 
-    # Connect nearby endpoints on same layer within 1.5*snap_tol (handles tiny rounding gaps)
-    # and attach footprint pads
     ref_to_nodes: Dict[str, List[Tuple[str, int, int]]] = {}
     layer_nodes: Dict[str, List[Tuple[str, int, int]]] = {}
     for node in list(g.nodes()):
         layer_nodes.setdefault(node[0], []).append(node)
 
-    for pad in board.get_pads_by_net(net_id):
+    # Bridge close vertices on the same layer (<= 0.06mm) to eliminate bucket-boundary gaps
+    merge_tol = max(2.0 * snap_tol_mm, 0.06)
+    for lyr, nodes in layer_nodes.items():
+        n_cnt = len(nodes)
+        for i in range(n_cnt):
+            u = nodes[i]
+            for j in range(i + 1, n_cnt):
+                v = nodes[j]
+                if g.has_edge(u, v):
+                    continue
+                dx = (v[1] - u[1]) * snap_tol_mm
+                dy = (v[2] - u[2]) * snap_tol_mm
+                if abs(dx) > merge_tol or abs(dy) > merge_tol:
+                    continue
+                if math.hypot(dx, dy) <= merge_tol:
+                    _add_edge(u, v, 0.0, 0.0, False)
+
+    # Snap vias to nearby same-layer nodes within via pad radius
+    for via in net_vias:
+        k = _snap_key(via.pos, snap_tol_mm)
+        via_snap_r = via.pad_mm / 2.0 + 0.03
+        for lyr in via.layers:
+            vnode = (lyr, k[0], k[1])
+            for existing in layer_nodes.get(lyr, ()):
+                if existing == vnode:
+                    continue
+                dx = (existing[1] - k[0]) * snap_tol_mm
+                dy = (existing[2] - k[1]) * snap_tol_mm
+                if math.hypot(dx, dy) <= via_snap_r:
+                    _add_edge(vnode, existing, 0.0, 0.0, False)
+
+    for pad in net_pads:
         pad_layers = [
             lyr
             for lyr in config.stackup.signal_layers
@@ -626,14 +672,15 @@ def _check_timing_and_topology(
                 or (r in board.footprints and board.footprints[r].is_vtt_resistor)
             ]
 
-            if topo_mode in {"fly_by", "multidrop"} and len(present_drams) >= 2:
-                # Main trunk ends at VTT resistor if present, else last DRAM
+            if topo_mode == "fly_by" and len(present_drams) >= 2:
+                # Main trunk ends at VTT resistor if present, else last DRAM.
+                # When VTT is attached, check tap stubs on ALL DRAMs including the last DRAM!
                 trunk_end = vtt_refs[0] if vtt_refs else present_drams[-1]
                 trunk_nodes = set(sink_node_paths[trunk_end])
                 max_stub = config.topology.addr_cmd_ctrl_clock.max_stub_length_mm
-                for dref in present_drams[:-1]:
+                drams_to_check = present_drams if vtt_refs else present_drams[:-1]
+                for dref in drams_to_check:
                     dpath = sink_node_paths[dref]
-                    # Stub is suffix after last node shared with trunk
                     last_shared = 0
                     for idx, nd in enumerate(dpath):
                         if nd in trunk_nodes:
@@ -653,6 +700,81 @@ def _check_timing_and_topology(
                             )
                         )
                 # Check VTT distance past last DRAM
+                if vtt_refs and config.topology.addr_cmd_ctrl_clock.vtt_termination.enabled:
+                    last_dram = present_drams[-1]
+                    vtt_ref = vtt_refs[0]
+                    tail_res = _shortest_path_metrics(
+                        g, ref_to_nodes[last_dram], ref_to_nodes[vtt_ref]
+                    )
+                    max_vtt = (
+                        config.topology.addr_cmd_ctrl_clock.vtt_termination.max_distance_after_last_dram_mm
+                    )
+                    if tail_res is not None and tail_res[0] > max_vtt + 1e-4:
+                        stub_violations.append(
+                            StubViolation(
+                                kind="vtt_distance",
+                                net_name=spec.name,
+                                actual_mm=round(tail_res[0], 3),
+                                limit_mm=max_vtt,
+                                detail=f"{spec.name} distance {last_dram}->{vtt_ref} is {tail_res[0]:.2f}mm > {max_vtt:.2f}mm",
+                            )
+                        )
+
+            elif topo_mode == "multidrop" and len(present_drams) >= 2:
+                # For multidrop, the spine spans between the extreme DRAMs (not just U1->VTT),
+                # so only intermediate tap branches off the spine are stubs!
+                spine_res = _shortest_path_metrics(
+                    g, ref_to_nodes[present_drams[0]], ref_to_nodes[present_drams[-1]]
+                )
+                spine_nodes = set(spine_res[3]) if spine_res is not None else set()
+                max_stub = config.topology.addr_cmd_ctrl_clock.max_stub_length_mm
+                for dref in present_drams[1:-1]:
+                    dpath = sink_node_paths[dref]
+                    last_shared = 0
+                    for idx, nd in enumerate(dpath):
+                        if nd in spine_nodes:
+                            last_shared = idx
+                    stub_len = sum(
+                        float(g[a][b]["length_mm"])
+                        for a, b in zip(dpath[last_shared:-1], dpath[last_shared + 1 :])
+                    )
+                    if stub_len > max_stub + 1e-4:
+                        stub_violations.append(
+                            StubViolation(
+                                kind="stub_length",
+                                net_name=spec.name,
+                                actual_mm=round(stub_len, 3),
+                                limit_mm=max_stub,
+                                detail=f"{spec.name} multidrop stub to {dref} is {stub_len:.2f}mm > {max_stub:.2f}mm",
+                            )
+                        )
+                if vtt_refs and config.topology.addr_cmd_ctrl_clock.vtt_termination.enabled:
+                    vtt_ref = vtt_refs[0]
+                    nearest_tail = min(
+                        (
+                            r[0]
+                            for dref in present_drams
+                            if (r := _shortest_path_metrics(g, ref_to_nodes[dref], ref_to_nodes[vtt_ref]))
+                            is not None
+                        ),
+                        default=None,
+                    )
+                    max_vtt = (
+                        config.topology.addr_cmd_ctrl_clock.vtt_termination.max_distance_after_last_dram_mm
+                    )
+                    if nearest_tail is not None and nearest_tail > max_vtt + 1e-4:
+                        stub_violations.append(
+                            StubViolation(
+                                kind="vtt_distance",
+                                net_name=spec.name,
+                                actual_mm=round(nearest_tail, 3),
+                                limit_mm=max_vtt,
+                                detail=f"{spec.name} distance DRAM->{vtt_ref} is {nearest_tail:.2f}mm > {max_vtt:.2f}mm",
+                            )
+                        )
+
+            elif topo_mode == "daisy_chain" and len(present_drams) >= 2:
+                # Verify VTT tail distance SK-8 past last DRAM
                 if vtt_refs and config.topology.addr_cmd_ctrl_clock.vtt_termination.enabled:
                     last_dram = present_drams[-1]
                     vtt_ref = vtt_refs[0]

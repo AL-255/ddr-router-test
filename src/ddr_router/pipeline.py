@@ -230,6 +230,7 @@ def run_ddr_routing_pipeline(
         topologies=topologies,
         global_result=global_res,
         target_net_ids=target_ids,
+        escape_plan=escape_plan,
         grid_step_mm=opts.grid_step_mm,
         max_iterations=opts.max_detail_iterations,
         place_stitching_vias=True,

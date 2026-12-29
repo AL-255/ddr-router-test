@@ -437,27 +437,36 @@ class SkewSolver:
             present_drams = [dref for dref in dram_refs if dref in ft0.branches]
 
         if topo_mode in {"t_topology", "star"} and len(present_drams) >= 2:
-            # 3A. First close SK-9 branch symmetry (M -> U2 vs M -> U3) on CK and every ACC net!
+            # 3A. First close SK-9 branch symmetry (M -> U2 vs M -> U3) tightly on BOTH legs of CK and every ACC net!
+            strict_branch_tol = min(0.20, 0.45 * branch_tol_mm)
             if ck_pair is not None:
                 ft_cp = _net_ft(ck_pair.pos_net_id)
                 ft_cn = _net_ft(ck_pair.neg_net_id)
-                branch_lens: Dict[str, float] = {}
+                branch_p: Dict[str, float] = {}
+                branch_n: Dict[str, float] = {}
                 for dref in present_drams:
                     excl_p = ft_cp.exclusive_branch_segment_indices(dref, present_drams)
                     excl_n = ft_cn.exclusive_branch_segment_indices(dref, present_drams)
-                    lp = sum(segs_by_net[ck_pair.pos_net_id][i].length_mm for i in excl_p)
-                    ln = sum(segs_by_net[ck_pair.neg_net_id][i].length_mm for i in excl_n)
-                    branch_lens[dref] = 0.5 * (lp + ln)
-                max_bl = max(branch_lens.values())
+                    branch_p[dref] = sum(segs_by_net[ck_pair.pos_net_id][i].length_mm for i in excl_p)
+                    branch_n[dref] = sum(segs_by_net[ck_pair.neg_net_id][i].length_mm for i in excl_n)
+                max_bl = max(0.5 * (branch_p[d] + branch_n[d]) for d in present_drams)
                 for dref in present_drams:
-                    gap_mm = max_bl - branch_lens[dref]
-                    if gap_mm > branch_tol_mm:
+                    avg_bl = 0.5 * (branch_p[dref] + branch_n[dref])
+                    worst_leg_gap = max(
+                        max(branch_p.values()) - branch_p[dref],
+                        max(branch_n.values()) - branch_n[dref],
+                    )
+                    gap_mm = max(max_bl - avg_bl, 0.0)
+                    if gap_mm > strict_branch_tol or worst_leg_gap > strict_branch_tol:
                         ft_cp = _net_ft(ck_pair.pos_net_id)
                         ft_cn = _net_ft(ck_pair.neg_net_id)
                         excl_p = ft_cp.exclusive_branch_segment_indices(dref, present_drams)
                         excl_n = ft_cn.exclusive_branch_segment_indices(dref, present_drams)
-                        gap_ps = self.delay_model.trace_delay_ps(gap_mm, "F.Cu", is_diff=True)
+                        target_add = max(gap_mm, 0.5 * worst_leg_gap)
+                        gap_ps = self.delay_model.trace_delay_ps(target_add, "F.Cu", is_diff=True)
                         _tune_diff_pair(ck_pair, excl_p, excl_n, gap_ps, f"branch:{dref}")
+                # Re-equalize P/N on each branch so both legs individually satisfy SK-1 AND SK-9
+                _equalize_all_diff_pairs()
 
             for nid in acc_ids:
                 ft = _net_ft(nid)
@@ -473,7 +482,7 @@ class SkewSolver:
                 max_bl = max(b_lens.values())
                 for dref in present_drams:
                     gap_mm = max_bl - b_lens[dref]
-                    if gap_mm > branch_tol_mm:
+                    if gap_mm > strict_branch_tol:
                         ft = _net_ft(nid)
                         excl = ft.exclusive_branch_segment_indices(dref, present_drams)
                         gap_ps = self.delay_model.trace_delay_ps(gap_mm, "F.Cu", is_diff=False)
@@ -483,7 +492,6 @@ class SkewSolver:
             target_candidates: List[float] = []
             for dref in present_drams:
                 if dref in ck_floor_by_dram:
-                    # Add 5 ps safety margin above DQS if CK needs lengthening
                     ck_now = _ck_delay(dref)
                     if ck_now is None or ck_now < ck_floor_by_dram[dref]:
                         target_candidates.append(ck_floor_by_dram[dref] + 5.0)
@@ -519,7 +527,37 @@ class SkewSolver:
                     for d in present_drams
                 }
 
-                # Tune every ACC net: common deficit on shared trunk, tiny residual on branch
+                # If CK branches differ slightly in delay (e.g. 3D via-pair on 1 branch = +21ps),
+                # nudge the faster CK branch by up to 0.35mm (staying strictly inside SK-9 0.50mm)
+                # to shrink the CK@U2 vs CK@U3 arrival spread before matching ACC nets!
+                if ck_pair is not None and len(present_drams) == 2:
+                    d0, d1 = present_drams[0], present_drams[1]
+                    t0, t1 = ref_by_dram[d0], ref_by_dram[d1]
+                    if abs(t0 - t1) > 12.0:
+                        faster = d0 if t0 < t1 else d1
+                        ft_cp = _net_ft(ck_pair.pos_net_id)
+                        ft_cn = _net_ft(ck_pair.neg_net_id)
+                        excl_p = ft_cp.exclusive_branch_segment_indices(faster, present_drams)
+                        excl_n = ft_cn.exclusive_branch_segment_indices(faster, present_drams)
+                        # Only add up to remaining SK-9 headroom (0.38mm max mismatch)
+                        lp0 = sum(segs_by_net[ck_pair.pos_net_id][i].length_mm for i in excl_p)
+                        slower = d1 if faster == d0 else d0
+                        lp1 = sum(
+                            segs_by_net[ck_pair.pos_net_id][i].length_mm
+                            for i in ft_cp.exclusive_branch_segment_indices(slower, present_drams)
+                        )
+                        headroom_mm = max(0.0, (branch_tol_mm - 0.12) - max(0.0, lp0 - lp1))
+                        if headroom_mm > 0.05:
+                            add_ps = self.delay_model.trace_delay_ps(headroom_mm, "F.Cu", is_diff=True)
+                            _tune_diff_pair(ck_pair, excl_p, excl_n, add_ps, f"branch_via_comp:{faster}")
+                            ck_actual = {d: _ck_delay(d) for d in present_drams}
+                            ref_by_dram = {
+                                d: (ck_actual[d] if ck_actual[d] is not None else t_star)
+                                for d in present_drams
+                            }
+
+                # Tune every ACC net: center shared trunk on midpoint of per-DRAM deficits,
+                # then apply tiny bounded branch trim (<= SK-9 headroom) if needed!
                 for nid in acc_ids:
                     ft = _net_ft(nid)
                     deficits = {
@@ -529,22 +567,34 @@ class SkewSolver:
                     }
                     if not deficits:
                         continue
-                    trunk_delta = min(deficits.values())
+                    trunk_delta = 0.5 * (min(deficits.values()) + max(deficits.values()))
                     if trunk_delta > se_tol_ps * 0.5:
                         trunk_segs = ft.shared_trunk_segment_indices(present_drams)
                         if trunk_segs:
                             _tune_se_net(nid, trunk_segs, trunk_delta, "trunk")
-                    # Re-check per-DRAM residual (only tune branch if needed & won't hurt SK-9)
                     ft = _net_ft(nid)
+                    b_lens_now = {
+                        d: sum(
+                            segs_by_net[nid][i].length_mm
+                            for i in ft.exclusive_branch_segment_indices(d, present_drams)
+                        )
+                        for d in present_drams
+                    }
+                    min_b = min(b_lens_now.values())
                     for d in present_drams:
                         d_now = ft.delay_to(d)
                         if d_now is None:
                             continue
                         rem = ref_by_dram[d] - d_now
                         if rem > se_tol_ps:
-                            excl = ft.exclusive_branch_segment_indices(d, present_drams)
-                            if excl:
-                                _tune_se_net(nid, excl, rem, f"branch:{d}")
+                            # Cap branch trim so SK-9 (max_bl - min_bl <= branch_tol_mm) is preserved
+                            headroom_mm = max(0.0, (branch_tol_mm - 0.10) - (b_lens_now[d] - min_b))
+                            max_add_ps = self.delay_model.trace_delay_ps(headroom_mm, "F.Cu", is_diff=False)
+                            add_ps = min(rem, max_add_ps)
+                            if add_ps > se_tol_ps * 0.4:
+                                excl = ft.exclusive_branch_segment_indices(d, present_drams)
+                                if excl:
+                                    _tune_se_net(nid, excl, add_ps, f"branch:{d}")
 
         elif present_drams:
             # Fly-by / Daisy-chain / Multidrop (or single-DRAM): solve hop-by-hop U1->U2, U2->U3...

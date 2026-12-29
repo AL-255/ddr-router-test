@@ -123,6 +123,30 @@ def synthesize_star(
             TopologyEdge(parent_id=hub_id, child_id=pid, balance_group_id=bal_group)
         )
 
+    # Attach optional VTT termination resistors to nearest DRAM leaf
+    vtt_cfg = config.topology.addr_cmd_ctrl_clock.vtt_termination
+    if vtt_cfg.enabled and terminals.vtt_pads:
+        for vpad in terminals.vtt_pads:
+            nearest_dram = min(drams, key=lambda d: d.pos.distance_to(vpad.pos))
+            dram_id = f"{nearest_dram.footprint_ref}.{nearest_dram.number}"
+            vtt_id = f"{vpad.footprint_ref}.{vpad.number}"
+            if vtt_id not in nodes:
+                nodes[vtt_id] = TopologyNode(
+                    node_id=vtt_id,
+                    kind="vtt_pin",
+                    pos=vpad.pos,
+                    footprint_ref=vpad.footprint_ref,
+                    pad_number=vpad.number,
+                )
+                edges.append(
+                    TopologyEdge(
+                        parent_id=dram_id,
+                        child_id=vtt_id,
+                        max_stub_mm=vtt_cfg.max_distance_after_last_dram_mm,
+                        layer_hint="F.Cu",
+                    )
+                )
+
     return TopologyTree(
         net_id=net_id,
         net_name=net_name,

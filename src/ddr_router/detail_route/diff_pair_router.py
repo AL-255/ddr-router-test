@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from shapely.geometry import Polygon
 
@@ -15,6 +15,9 @@ from ..model.netlist import DiffPairSpec
 from ..model.solution import TopologyEdge, TopologyTree
 from .clearance_kernel import ClearanceKernel
 from .octilinear_astar import OCTILINEAR_DIRS, _ANY_DIR, route_octilinear
+
+if TYPE_CHECKING:
+    from ..escape.mcmf_escape import EscapePlan
 
 
 @dataclass
@@ -146,6 +149,7 @@ def _rank_breakout_directions(
     half_c2c: float,
     width_mm: float,
     w_super: float,
+    avoid_dir_vec: Optional[Tuple[float, float]] = None,
 ) -> List[Tuple[float, int, int]]:
     """Rank all 8 octilinear breakout directions ``(score, dir_idx, pos_side)`` best-first.
 
@@ -170,6 +174,10 @@ def _rank_breakout_directions(
             score = -15.0 + align + perp
         else:
             score = align + 0.65 * perp
+        if avoid_dir_vec is not None:
+            avoid_dot = fx * avoid_dir_vec[0] + fy * avoid_dir_vec[1]
+            if avoid_dot > 0.25:
+                score -= 12.0 * avoid_dot
 
         launch_mid, p_pts, n_pts = _build_pad_breakout(pos_pt, neg_pt, d_idx, side, half_c2c)
         p_segs = _polyline_to_segments(p_pts, pos_net_id, layer, width_mm)
@@ -462,6 +470,73 @@ def expand_centerline_to_pair(
     return (pos_segs, neg_segs, pos_vias, neg_vias)
 
 
+def _insert_symmetry_via_pair(
+    kernel: ClearanceKernel,
+    net_id: int,
+    segments: Sequence[TraceSegment],
+    vias: Sequence[Via],
+    config: RouterConfig,
+    *,
+    ignore_net_ids: Iterable[int] = (),
+) -> Optional[Tuple[List[TraceSegment], List[Via]]]:
+    """Insert a clean 2-via layer-matching bridge on a 0-via leg to match a 2-via partner leg.
+
+    Used when a polarity-inverted BGA diff pair requires one leg to underpass on B.Cu (2 vias)
+    so both P and N maintain identical via counts (``len(vias_P) == len(vias_N) == 2``) and
+    identical via z-delay.
+    """
+    if len(kernel.signal_layers) < 2:
+        return None
+    alt_layer = kernel.signal_layers[1]
+    vp = config.via_rules.signal_via.pad_mm
+    vd = config.via_rules.signal_via.drill_mm
+    bridge_len = max(0.85, vp + 0.45)
+
+    # Search longest straight F.Cu segments outside BGA collars first
+    ranked = sorted(
+        enumerate(segments),
+        key=lambda item: item[1].length_mm,
+        reverse=True,
+    )
+    for idx, seg in ranked:
+        if seg.layer != "F.Cu" or seg.length_mm < bridge_len + 0.80:
+            continue
+        dx = seg.end.x - seg.start.x
+        dy = seg.end.y - seg.start.y
+        L = seg.length_mm
+        ux, uy = dx / L, dy / L
+        # Sample candidate midpoints along the segment
+        for frac in (0.50, 0.35, 0.65, 0.25, 0.75):
+            mid_d = frac * L
+            d1 = mid_d - 0.5 * bridge_len
+            d2 = mid_d + 0.5 * bridge_len
+            if d1 < 0.35 or L - d2 < 0.35:
+                continue
+            p1 = Point2D(round(seg.start.x + ux * d1, 5), round(seg.start.y + uy * d1, 5))
+            p2 = Point2D(round(seg.start.x + ux * d2, 5), round(seg.start.y + uy * d2, 5))
+            if kernel.is_in_neckdown_collar(p1) or kernel.is_in_neckdown_collar(p2):
+                continue
+            v1 = Via(net_id, p1, vp, vd, ("F.Cu", alt_layer), role="signal")
+            v2 = Via(net_id, p2, vp, vd, ("F.Cu", alt_layer), role="signal")
+            bseg = TraceSegment(net_id, alt_layer, p1, p2, seg.width_mm)
+            if (
+                kernel.check_via(v1, ignore_net_ids=ignore_net_ids).ok
+                and kernel.check_via(v2, ignore_net_ids=ignore_net_ids).ok
+                and kernel.check_segment(bseg, ignore_net_ids=ignore_net_ids).ok
+            ):
+                new_segs = (
+                    list(segments[:idx])
+                    + [
+                        TraceSegment(net_id, "F.Cu", seg.start, p1, seg.width_mm),
+                        bseg,
+                        TraceSegment(net_id, "F.Cu", p2, seg.end, seg.width_mm),
+                    ]
+                    + list(segments[idx + 1 :])
+                )
+                return new_segs, list(vias) + [v1, v2]
+    return None
+
+
 def _route_fallback_paired_legs(
     kernel: ClearanceKernel,
     pair: DiffPairSpec,
@@ -480,6 +555,9 @@ def _route_fallback_paired_legs(
     allow_sharing: bool,
     present_factor: float,
     history_grid: Optional[Dict[str, Tuple[float, float, float, object]]],
+    existing_pos_segs: Sequence[TraceSegment] = (),
+    existing_neg_segs: Sequence[TraceSegment] = (),
+    avoid_land_dir_vec: Optional[Tuple[float, float]] = None,
 ) -> DiffPairRouteResult:
     """Fallback when pad polarity is inverted across rotated BGAs on the same layer.
 
@@ -490,35 +568,51 @@ def _route_fallback_paired_legs(
     w_diff = config.diff_width(start_layer)
 
     # First try 0-via planar routing for both legs so diff via count stays identical (0 == 0)
+    prev_p_segs = kernel.get_net_segments(pair.pos_net_id)
+    prev_p_vias = kernel.get_net_vias(pair.pos_net_id)
+    prev_n_segs = kernel.get_net_segments(pair.neg_net_id)
+    prev_n_vias = kernel.get_net_vias(pair.neg_net_id)
+
     for via_budget in (0, max_vias):
         if via_budget < initial_vias:
             continue
-        p_res = route_octilinear(
-            kernel,
-            pair.pos_net_id,
-            pos_start,
-            start_layer,
-            pos_end,
-            end_layer,
-            copper_width_mm=w_diff,
-            clearance_ref_width_mm=w_diff,
-            max_vias=via_budget,
-            initial_vias=initial_vias,
-            grid_step_mm=grid_step_mm,
-            corridor_polygon=corridor_polygon,
-            corridor_margin_mm=corridor_margin_mm + 2.0,
-            allow_sharing=allow_sharing,
-            present_factor=present_factor,
-            history_grid=history_grid,
-            allow_neckdown=False,
-        )
+        # Temporarily place existing N tree legs so P cannot cross them
+        if existing_neg_segs:
+            kernel.set_net_route(pair.neg_net_id, list(prev_n_segs) + list(existing_neg_segs), prev_n_vias)
+        try:
+            p_res = route_octilinear(
+                kernel,
+                pair.pos_net_id,
+                pos_start,
+                start_layer,
+                pos_end,
+                end_layer,
+                copper_width_mm=w_diff,
+                clearance_ref_width_mm=w_diff,
+                max_vias=via_budget,
+                initial_vias=initial_vias,
+                grid_step_mm=grid_step_mm,
+                corridor_polygon=corridor_polygon,
+                corridor_margin_mm=corridor_margin_mm + 2.0,
+                allow_sharing=allow_sharing,
+                present_factor=present_factor,
+                history_grid=history_grid,
+                allow_neckdown=True,
+            )
+        finally:
+            if prev_n_segs or prev_n_vias:
+                kernel.set_net_route(pair.neg_net_id, prev_n_segs, prev_n_vias)
+            else:
+                kernel.remove_net_route(pair.neg_net_id)
         if not p_res.success:
             continue
 
-        # Temporarily place P so N maintains exact intra-pair Gap_diff clearance
-        prev_p_segs = kernel.get_net_segments(pair.pos_net_id)
-        prev_p_vias = kernel.get_net_vias(pair.pos_net_id)
-        kernel.set_net_route(pair.pos_net_id, p_res.segments, p_res.vias)
+        # Temporarily place P (including existing P tree legs) so N maintains exact Gap_diff
+        kernel.set_net_route(
+            pair.pos_net_id,
+            list(prev_p_segs) + list(existing_pos_segs) + list(p_res.segments),
+            list(prev_p_vias) + list(p_res.vias),
+        )
         try:
             n_res = route_octilinear(
                 kernel,
@@ -529,7 +623,7 @@ def _route_fallback_paired_legs(
                 end_layer,
                 copper_width_mm=w_diff,
                 clearance_ref_width_mm=w_diff,
-                max_vias=len(p_res.vias) + initial_vias,
+                max_vias=via_budget,
                 initial_vias=initial_vias,
                 grid_step_mm=grid_step_mm,
                 corridor_polygon=corridor_polygon,
@@ -537,7 +631,7 @@ def _route_fallback_paired_legs(
                 allow_sharing=allow_sharing,
                 present_factor=present_factor,
                 history_grid=history_grid,
-                allow_neckdown=False,
+                allow_neckdown=True,
             )
         finally:
             if prev_p_segs or prev_p_vias:
@@ -545,24 +639,57 @@ def _route_fallback_paired_legs(
             else:
                 kernel.remove_net_route(pair.pos_net_id)
 
-        if n_res.success and len(n_res.vias) == len(p_res.vias):
-            if not _pair_has_self_violation(p_res.segments, n_res.segments, config):
-                p_len = sum(s.length_mm for s in p_res.segments)
-                n_len = sum(s.length_mm for s in n_res.segments)
+        if n_res.success:
+            p_segs_out = list(p_res.segments)
+            p_vias_out = list(p_res.vias)
+            n_segs_out = list(n_res.segments)
+            n_vias_out = list(n_res.vias)
+
+            # Match via counts symmetrically when a polarity-inverted twist forced 2 vias on one leg
+            if len(p_vias_out) + 2 == len(n_vias_out) and len(n_vias_out) <= max_vias:
+                bridged = _insert_symmetry_via_pair(
+                    kernel,
+                    pair.pos_net_id,
+                    p_segs_out,
+                    p_vias_out,
+                    config,
+                    ignore_net_ids={pair.pos_net_id},
+                )
+                if bridged is not None:
+                    p_segs_out, p_vias_out = bridged
+            elif len(n_vias_out) + 2 == len(p_vias_out) and len(p_vias_out) <= max_vias:
+                bridged = _insert_symmetry_via_pair(
+                    kernel,
+                    pair.neg_net_id,
+                    n_segs_out,
+                    n_vias_out,
+                    config,
+                    ignore_net_ids={pair.neg_net_id},
+                )
+                if bridged is not None:
+                    n_segs_out, n_vias_out = bridged
+
+            if len(n_vias_out) == len(p_vias_out) and not _pair_has_self_violation(
+                list(existing_pos_segs) + p_segs_out,
+                list(existing_neg_segs) + n_segs_out,
+                config,
+            ):
+                p_len = sum(s.length_mm for s in p_segs_out)
+                n_len = sum(s.length_mm for s in n_segs_out)
                 return DiffPairRouteResult(
                     pair_name=pair.name,
                     pos_net_id=pair.pos_net_id,
                     neg_net_id=pair.neg_net_id,
                     success=True,
-                    pos_segments=p_res.segments,
-                    neg_segments=n_res.segments,
-                    pos_vias=p_res.vias,
-                    neg_vias=n_res.vias,
+                    pos_segments=p_segs_out,
+                    neg_segments=n_segs_out,
+                    pos_vias=p_vias_out,
+                    neg_vias=n_vias_out,
                     centerline=p_res.waypoints,
                     pos_length_mm=round(p_len, 4),
                     neg_length_mm=round(n_len, 4),
                     skew_mm=round(abs(p_len - n_len), 4),
-                    vias_per_leg=len(p_res.vias),
+                    vias_per_leg=len(p_vias_out),
                 )
 
     return DiffPairRouteResult(
@@ -593,6 +720,7 @@ def route_diff_pair(
     history_grid: Optional[Dict[str, Tuple[float, float, float, object]]] = None,
     existing_pos_segs: Sequence[TraceSegment] = (),
     existing_neg_segs: Sequence[TraceSegment] = (),
+    avoid_land_dir_vec: Optional[Tuple[float, float]] = None,
 ) -> DiffPairRouteResult:
     """Route a 2-terminal coupled differential pair using centerline-first super-trace A*."""
     config = kernel.config
@@ -631,6 +759,7 @@ def route_diff_pair(
         half_c2c=half_c2c,
         width_mm=w_diff,
         w_super=w_super,
+        avoid_dir_vec=avoid_land_dir_vec,
     )
 
     # Build polarity-compatible (launch_dir, land_out_dir) pairs (pos_side_launch == -pos_side_land)
@@ -701,7 +830,7 @@ def route_diff_pair(
             allow_sharing=allow_sharing,
             present_factor=present_factor,
             history_grid=history_grid,
-            allow_neckdown=False,
+            allow_neckdown=True,
         )
         if not res.success or not res.segments:
             continue
@@ -806,6 +935,8 @@ def route_diff_pair(
         allow_sharing=allow_sharing,
         present_factor=present_factor,
         history_grid=history_grid,
+        existing_pos_segs=existing_pos_segs,
+        existing_neg_segs=existing_neg_segs,
     )
 
 
@@ -819,6 +950,7 @@ def route_diff_pair_tree(
     allow_sharing: bool = False,
     present_factor: float = 1.0,
     history_grid: Optional[Dict[str, Tuple[float, float, float, object]]] = None,
+    escape_plan: Optional["EscapePlan"] = None,
 ) -> DiffPairRouteResult:
     """Route a multi-terminal differential pair (e.g. Fly-by or T-topology CK_P/N).
 
@@ -886,14 +1018,45 @@ def route_diff_pair_tree(
         )
     eff_root = tap_collapse.get(pos_tree.root_id, pos_tree.root_id)
 
-    node_pair_pts: Dict[str, Tuple[Point2D, Optional[Point2D]]] = {}
+    # Also find optional VTT resistor pad on neg_net_id (which has a distinct ref like R_VTT_N)
+    vtt_prefix = config.topology.addr_cmd_ctrl_clock.vtt_termination.resistor_prefix.upper()
+    neg_vtt_pad = None
+    for p in board.get_pads_by_net(pair.neg_net_id):
+        if p.footprint_ref.upper().startswith(vtt_prefix) or (
+            p.footprint_ref in board.footprints and board.footprints[p.footprint_ref].is_vtt_resistor
+        ):
+            neg_vtt_pad = p
+            break
+
+    # Map footprint pad positions -> BGA escape exit ports/layers when escape_plan is provided
+    escape_vias_pos = 0
+    node_pair_pts: Dict[str, Tuple[Point2D, Optional[Point2D], str]] = {}
     for nid, nd in pos_tree.nodes.items():
         if nid in tap_collapse:
             continue
         if nd.footprint_ref and nd.footprint_ref in pos_by_ref:
-            pp = pos_by_ref[nd.footprint_ref].pos
-            np_pad = neg_by_ref.get(nd.footprint_ref)
-            node_pair_pts[nid] = (pp, np_pad.pos if np_pad is not None else None)
+            ppad = pos_by_ref[nd.footprint_ref]
+            npad = neg_by_ref.get(nd.footprint_ref)
+            if npad is None and nd.kind == "vtt_pin" and neg_vtt_pad is not None:
+                npad = neg_vtt_pad
+            pp = ppad.pos
+            np_pt = npad.pos if npad is not None else None
+            ep_layer = "F.Cu"
+            if escape_plan is not None:
+                ep_p = escape_plan.escaped_pins.get((nd.footprint_ref, ppad.number))
+                ep_n = (
+                    escape_plan.escaped_pins.get((npad.footprint_ref, npad.number))
+                    if npad is not None
+                    else None
+                )
+                if ep_p is not None:
+                    pp = ep_p.exit_pos
+                    ep_layer = ep_p.layer
+                    if ep_p.via is not None:
+                        escape_vias_pos += 1
+                if ep_n is not None:
+                    np_pt = ep_n.exit_pos
+            node_pair_pts[nid] = (pp, np_pt, ep_layer)
         else:
             # Space virtual T-split / Star-hub P & N using the pad-pair separation
             # so coupled breakouts and fallback routing never self-collide on coarse grids
@@ -901,6 +1064,7 @@ def route_diff_pair_tree(
             node_pair_pts[nid] = (
                 Point2D(round(nd.pos.x - h * orient_x, 4), round(nd.pos.y - h * orient_y, 4)),
                 Point2D(round(nd.pos.x + h * orient_x, 4), round(nd.pos.y + h * orient_y, 4)),
+                "F.Cu",
             )
 
     all_pos_segs: List[TraceSegment] = []
@@ -908,13 +1072,24 @@ def route_diff_pair_tree(
     all_pos_vias: List[Via] = []
     all_neg_vias: List[Via] = []
     all_centerline: List[Tuple[Point2D, str]] = []
-    vias_used = 0
+    vias_used = escape_vias_pos
+
+    # Pre-existing BGA escape segments for this pair (checked to prevent partner breakout
+    # from crossing back over the BGA escape copper, without re-emitting them)
+    esc_pos_segs: List[TraceSegment] = []
+    esc_neg_segs: List[TraceSegment] = []
+    if escape_plan is not None:
+        for ep in escape_plan.escaped_pins.values():
+            if ep.net_id == pair.pos_net_id:
+                esc_pos_segs.extend(ep.segments)
+            elif ep.net_id == pair.neg_net_id:
+                esc_neg_segs.extend(ep.segments)
 
     queue = deque([eff_root])
     while queue:
         u_id = queue.popleft()
         u_node = pos_tree.nodes[u_id]
-        u_pos, u_neg = node_pair_pts[u_id]
+        u_pos, u_neg, u_lyr = node_pair_pts[u_id]
         out_edges = eff_children.get(u_id, [])
         is_branch_split = u_node.kind == "steiner_branch" and len(out_edges) >= 2
         alt_layer = (
@@ -925,21 +1100,29 @@ def route_diff_pair_tree(
 
         for e_idx, edge in enumerate(out_edges):
             v_id = edge.child_id
-            v_pos, v_neg = node_pair_pts[v_id]
+            v_pos, v_neg, v_lyr = node_pair_pts[v_id]
 
             if u_neg is not None and v_neg is not None:
                 # For a 3-way differential branch (T-topology / Star), two 2-wire pairs
                 # cannot split planarly on one layer without crossing (Jordan curve theorem).
-                # Route branch 0 on F.Cu and drop branch >=1 via a symmetric via pair at the
-                # split node to B.Cu (returning to F.Cu at the DRAM pad => exactly 2 vias/leg).
+                # Route branch 0 on u_lyr and drop branch >=1 via a symmetric via pair at the
+                # split node to alt_layer (returning to v_lyr at the DRAM pad => <= 2 vias/leg).
                 use_split_via = (
                     is_branch_split
                     and e_idx >= 1
-                    and alt_layer != "F.Cu"
+                    and alt_layer != u_lyr
                     and vias_used + 2 <= max_vias
                 )
-                branch_start_lyr = alt_layer if use_split_via else "F.Cu"
+                branch_start_lyr = alt_layer if use_split_via else u_lyr
                 branch_init_vias = vias_used + (1 if use_split_via else 0)
+
+                # If v_id has a downstream VTT resistor child, keep the VTT-facing side of v_id open
+                avoid_vec: Optional[Tuple[float, float]] = None
+                for child_e in eff_children.get(v_id, ()):
+                    cnd = pos_tree.nodes[child_e.child_id]
+                    if cnd.kind == "vtt_pin":
+                        avoid_vec = _unit_vec(cnd.pos.x - v_pos.x, cnd.pos.y - v_pos.y)
+                        break
 
                 leg = route_diff_pair(
                     kernel,
@@ -949,7 +1132,7 @@ def route_diff_pair_tree(
                     v_pos,
                     v_neg,
                     start_layer=branch_start_lyr,
-                    end_layer="F.Cu",
+                    end_layer=v_lyr,
                     max_vias=max_vias,
                     initial_vias=branch_init_vias,
                     grid_step_mm=grid_step_mm,
@@ -957,8 +1140,9 @@ def route_diff_pair_tree(
                     allow_sharing=allow_sharing,
                     present_factor=present_factor,
                     history_grid=history_grid,
-                    existing_pos_segs=all_pos_segs,
-                    existing_neg_segs=all_neg_segs,
+                    existing_pos_segs=esc_pos_segs + all_pos_segs,
+                    existing_neg_segs=esc_neg_segs + all_neg_segs,
+                    avoid_land_dir_vec=avoid_vec,
                 )
                 if not leg.success and use_split_via:
                     # Retry without split via if planar routing happens to succeed
@@ -970,8 +1154,8 @@ def route_diff_pair_tree(
                         u_neg,
                         v_pos,
                         v_neg,
-                        start_layer="F.Cu",
-                        end_layer="F.Cu",
+                        start_layer=u_lyr,
+                        end_layer=v_lyr,
                         max_vias=max_vias,
                         initial_vias=vias_used,
                         grid_step_mm=grid_step_mm,
@@ -979,8 +1163,9 @@ def route_diff_pair_tree(
                         allow_sharing=allow_sharing,
                         present_factor=present_factor,
                         history_grid=history_grid,
-                        existing_pos_segs=all_pos_segs,
-                        existing_neg_segs=all_neg_segs,
+                        existing_pos_segs=esc_pos_segs + all_pos_segs,
+                        existing_neg_segs=esc_neg_segs + all_neg_segs,
+                        avoid_land_dir_vec=avoid_vec,
                     )
                 if not leg.success:
                     return DiffPairRouteResult(
@@ -993,10 +1178,10 @@ def route_diff_pair_tree(
                     vp = config.via_rules.signal_via.pad_mm
                     vd = config.via_rules.signal_via.drill_mm
                     all_pos_vias.append(
-                        Via(pair.pos_net_id, u_pos, vp, vd, ("F.Cu", alt_layer), role="signal")
+                        Via(pair.pos_net_id, u_pos, vp, vd, (u_lyr, alt_layer), role="signal")
                     )
                     all_neg_vias.append(
-                        Via(pair.neg_net_id, u_neg, vp, vd, ("F.Cu", alt_layer), role="signal")
+                        Via(pair.neg_net_id, u_neg, vp, vd, (u_lyr, alt_layer), role="signal")
                     )
                     vias_used += 1
                 all_pos_segs.extend(leg.pos_segments)
@@ -1010,9 +1195,9 @@ def route_diff_pair_tree(
                     kernel,
                     pair.pos_net_id,
                     u_pos,
-                    "F.Cu",
+                    u_lyr,
                     v_pos,
-                    "F.Cu",
+                    v_lyr,
                     copper_width_mm=config.diff_width(),
                     clearance_ref_width_mm=config.diff_width(),
                     max_vias=max_vias,

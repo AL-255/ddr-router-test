@@ -471,10 +471,36 @@ class DelayModel:
                 layer="via",
             )
 
-        # Snap vias & pads to nearby graph nodes within small tolerance / pad radius
+        # Snap close segment endpoints on the same layer (eliminates quantization bucket-boundary
+        # disconnections when adjacent segments meet across a snap_tol_mm/2 rounding seam).
         layer_nodes: Dict[str, List[Tuple[str, int, int]]] = {}
         for nd in list(g.nodes()):
             layer_nodes.setdefault(nd[0], []).append(nd)
+
+        merge_tol = max(2.0 * snap_tol_mm, 0.06)
+        for lyr, nodes in layer_nodes.items():
+            tpd_lyr = self.delay_ps_per_mm(lyr, is_diff=is_diff)
+            n_cnt = len(nodes)
+            for i in range(n_cnt):
+                u = nodes[i]
+                for j in range(i + 1, n_cnt):
+                    v = nodes[j]
+                    if g.has_edge(u, v):
+                        continue
+                    dx = (v[1] - u[1]) * snap_tol_mm
+                    dy = (v[2] - u[2]) * snap_tol_mm
+                    if abs(dx) > merge_tol or abs(dy) > merge_tol:
+                        continue
+                    d = math.hypot(dx, dy)
+                    if 0.0 < d <= merge_tol:
+                        _add_edge(
+                            u,
+                            v,
+                            length_mm=0.0,
+                            delay_ps=0.0,
+                            is_via=False,
+                            layer=lyr,
+                        )
 
         for via in vias:
             k = _snap_key(via.pos, snap_tol_mm)

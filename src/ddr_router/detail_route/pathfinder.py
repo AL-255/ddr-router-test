@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from shapely.geometry import Polygon
@@ -24,6 +24,9 @@ from ..model.solution import RoutingSolution, TopologyEdge, TopologyTree
 from .clearance_kernel import ClearanceKernel, ClearanceViolation
 from .diff_pair_router import route_diff_pair_tree
 from .octilinear_astar import route_octilinear
+
+if TYPE_CHECKING:
+    from ..escape.mcmf_escape import EscapePlan
 
 
 @dataclass
@@ -181,6 +184,7 @@ class PathFinderRouter:
         allow_sharing: bool,
         present_factor: float,
         history_grid: Dict[str, Tuple[float, float, float, np.ndarray]],
+        escape_plan: Optional["EscapePlan"] = None,
     ) -> Tuple[bool, List[TraceSegment], List[Via]]:
         spec = self.board.ddr_groups.get(net_id)
         max_vias = self.config.max_vias_for_class(spec.signal_class.value)
@@ -190,27 +194,72 @@ class PathFinderRouter:
 
         all_segs: List[TraceSegment] = []
         all_vias: List[Via] = []
-        vias_used = 0
         default_lyr = kernel.signal_layers[0]
 
-        # Resolve virtual steiner_branch tap positions: if a short tap sits inside a
-        # higher-priority net's clearance halo (e.g., CK 5W guard), mirror it to the clear
-        # opposite side of its DRAM pad while preserving <= max_stub_mm.
-        node_pos: Dict[str, Point2D] = {nid: nd.pos for nid, nd in tree.nodes.items()}
+        # Resolve pin endpoints to their BGA escape exit ports/layers when escape_plan exists
+        node_pos: Dict[str, Point2D] = {}
+        node_lyr: Dict[str, str] = {}
+        escape_vias_used = 0
+        for nid, nd in tree.nodes.items():
+            pos = nd.pos
+            lyr = default_lyr
+            if (
+                escape_plan is not None
+                and nd.footprint_ref is not None
+                and nd.pad_number is not None
+            ):
+                ep = escape_plan.escaped_pins.get((nd.footprint_ref, nd.pad_number))
+                if ep is not None:
+                    pos = ep.exit_pos
+                    lyr = ep.layer
+                    if ep.via is not None:
+                        escape_vias_used += 1
+            node_pos[nid] = pos
+            node_lyr[nid] = lyr
+
+        vias_used = escape_vias_used
+
+        # Collapse close fly-by/multidrop tap nodes to their escaped BGA exit port when the
+        # attached DRAM pin already escaped to the BGA perimeter (avoids re-entering BGA!)
+        if escape_plan is not None:
+            for nid, nd in tree.nodes.items():
+                if nd.kind != "steiner_branch":
+                    continue
+                for edge in children.get(nid, []):
+                    cnd = tree.nodes[edge.child_id]
+                    if (
+                        cnd.kind == "dram_pin"
+                        and cnd.footprint_ref is not None
+                        and cnd.pad_number is not None
+                        and (cnd.footprint_ref, cnd.pad_number) in escape_plan.escaped_pins
+                        and nd.pos.distance_to(cnd.pos) <= 2.5
+                    ):
+                        node_pos[nid] = node_pos[edge.child_id]
+                        node_lyr[nid] = node_lyr[edge.child_id]
+                        break
+
+        # Resolve virtual steiner_branch tap positions: if blocked on its layer by a
+        # higher-priority net's clearance halo (e.g., CK 5W guard), mirror/nudge to clear space.
         se_w = self.config.se_width(default_lyr)
         for nid, nd in tree.nodes.items():
             if nd.kind != "steiner_branch":
                 continue
+            cur_pos = node_pos[nid]
+            cur_lyr = node_lyr[nid]
+            if any(
+                cur_pos.distance_to(node_pos[e.child_id]) <= 1e-4
+                for e in children.get(nid, [])
+            ):
+                continue
             probe = TraceSegment(
                 net_id,
-                default_lyr,
-                Point2D(nd.pos.x - 0.05, nd.pos.y),
-                Point2D(nd.pos.x + 0.05, nd.pos.y),
+                cur_lyr,
+                Point2D(cur_pos.x - 0.05, cur_pos.y),
+                Point2D(cur_pos.x + 0.05, cur_pos.y),
                 se_w,
             )
             if kernel.check_segment(probe).ok:
                 continue
-            # Find attached dram_pin child to mirror across; else nudge virtual entry point
             dram_child = None
             for edge in children.get(nid, []):
                 cnd = tree.nodes[edge.child_id]
@@ -218,17 +267,18 @@ class PathFinderRouter:
                     dram_child = cnd
                     break
             if dram_child is not None:
-                dx = nd.pos.x - dram_child.pos.x
-                dy = nd.pos.y - dram_child.pos.y
+                cpos = node_pos[dram_child.node_id]
+                dx = cur_pos.x - cpos.x
+                dy = cur_pos.y - cpos.y
                 cands = (
-                    Point2D(round(dram_child.pos.x - dx, 4), round(dram_child.pos.y - dy, 4)),
-                    Point2D(round(dram_child.pos.x + dy, 4), round(dram_child.pos.y - dx, 4)),
-                    Point2D(round(dram_child.pos.x - dy, 4), round(dram_child.pos.y + dx, 4)),
-                    dram_child.pos,
+                    Point2D(round(cpos.x - dx, 4), round(cpos.y - dy, 4)),
+                    Point2D(round(cpos.x + dy, 4), round(cpos.y - dx, 4)),
+                    Point2D(round(cpos.x - dy, 4), round(cpos.y + dx, 4)),
+                    cpos,
                 )
             else:
                 cands = tuple(
-                    Point2D(round(nd.pos.x + ox, 4), round(nd.pos.y + oy, 4))
+                    Point2D(round(cur_pos.x + ox, 4), round(cur_pos.y + oy, 4))
                     for ox, oy in (
                         (0.0, 0.8),
                         (0.0, -0.8),
@@ -243,7 +293,7 @@ class PathFinderRouter:
             for cand_pt in cands:
                 cprobe = TraceSegment(
                     net_id,
-                    default_lyr,
+                    cur_lyr,
                     Point2D(cand_pt.x - 0.05, cand_pt.y),
                     Point2D(cand_pt.x + 0.05, cand_pt.y),
                     se_w,
@@ -252,51 +302,112 @@ class PathFinderRouter:
                     node_pos[nid] = cand_pt
                     break
 
-        queue = deque([tree.root_id])
-        while queue:
-            u_id = queue.popleft()
-            u_pos = node_pos[u_id]
-            for edge in children.get(u_id, []):
-                v_id = edge.child_id
-                v_pos = node_pos[v_id]
-                if u_pos.distance_to(v_pos) <= 1e-4:
-                    queue.append(v_id)
-                    continue
-
-                # First try within the global corridor; if that fails, widen corridor
+        def _route_one_edge(
+            u_pos: Point2D,
+            u_lyr: str,
+            v_pos: Point2D,
+            v_lyr: str,
+            cur_vias: int,
+            edge_max_vias: int,
+        ):
+            res = route_octilinear(
+                kernel,
+                net_id,
+                u_pos,
+                u_lyr,
+                v_pos,
+                v_lyr,
+                max_vias=edge_max_vias,
+                initial_vias=cur_vias,
+                grid_step_mm=self.grid_step_mm,
+                corridor_polygon=corridor,
+                corridor_margin_mm=self.corridor_margin_mm,
+                allow_sharing=allow_sharing,
+                present_factor=present_factor,
+                history_grid=history_grid,
+            )
+            if not res.success and corridor is not None:
                 res = route_octilinear(
                     kernel,
                     net_id,
                     u_pos,
-                    default_lyr,
+                    u_lyr,
                     v_pos,
-                    default_lyr,
-                    max_vias=max_vias,
-                    initial_vias=vias_used,
+                    v_lyr,
+                    max_vias=edge_max_vias,
+                    initial_vias=cur_vias,
                     grid_step_mm=self.grid_step_mm,
-                    corridor_polygon=corridor,
-                    corridor_margin_mm=self.corridor_margin_mm,
+                    corridor_polygon=None,
+                    corridor_margin_mm=self.corridor_margin_mm + 4.0,
                     allow_sharing=allow_sharing,
                     present_factor=present_factor,
                     history_grid=history_grid,
                 )
-                if not res.success and corridor is not None:
-                    res = route_octilinear(
-                        kernel,
-                        net_id,
-                        u_pos,
-                        default_lyr,
-                        v_pos,
-                        default_lyr,
-                        max_vias=max_vias,
-                        initial_vias=vias_used,
-                        grid_step_mm=self.grid_step_mm,
-                        corridor_polygon=None,
-                        corridor_margin_mm=self.corridor_margin_mm + 4.0,
-                        allow_sharing=allow_sharing,
-                        present_factor=present_factor,
-                        history_grid=history_grid,
-                    )
+            return res
+
+        queue = deque([tree.root_id])
+        while queue:
+            u_id = queue.popleft()
+            u_pos = node_pos[u_id]
+            u_lyr = node_lyr[u_id]
+            out_edges = list(children.get(u_id, []))
+
+            # For a 2-way steiner split (T-topology / Star / Multidrop), compare both
+            # branch orderings (trying 0 extra vias on one branch and full budget on the
+            # other, plus unconstrained fallback) and pick the shortest valid pair so a
+            # planar detour never explodes to 80-140mm just to avoid using 2 vias.
+            if (
+                tree.nodes[u_id].kind == "steiner_branch"
+                and len(out_edges) == 2
+                and vias_used < max_vias
+            ):
+                e0, e1 = out_edges[0], out_edges[1]
+                p0, l0 = node_pos[e0.child_id], node_lyr[e0.child_id]
+                p1, l1 = node_pos[e1.child_id], node_lyr[e1.child_id]
+                man0 = abs(u_pos.x - p0.x) + abs(u_pos.y - p0.y)
+                man1 = abs(u_pos.x - p1.x) + abs(u_pos.y - p1.y)
+                max_len0 = 1.65 * man0 + 8.0
+                max_len1 = 1.65 * man1 + 8.0
+
+                best_pair = None  # (score, segs_list, vias_list, new_vias_used, child_order)
+                for (ea, pa, la, lim_a, eb, pb, lb, lim_b) in (
+                    (e0, p0, l0, max_len0, e1, p1, l1, max_len1),
+                    (e1, p1, l1, max_len1, e0, p0, l0, max_len0),
+                ):
+                    ra = _route_one_edge(u_pos, u_lyr, pa, la, vias_used, vias_used)
+                    if not ra.success or ra.length_mm > lim_a:
+                        continue
+                    rb = _route_one_edge(u_pos, u_lyr, pb, lb, ra.vias_used, max_vias)
+                    if not rb.success:
+                        continue
+                    score = ra.length_mm + rb.length_mm + 2.0 * abs(ra.length_mm - rb.length_mm)
+                    if best_pair is None or score < best_pair[0]:
+                        best_pair = (
+                            score,
+                            list(ra.segments) + list(rb.segments),
+                            list(ra.vias) + list(rb.vias),
+                            rb.vias_used,
+                            (ea.child_id, eb.child_id),
+                        )
+
+                if best_pair is not None:
+                    _, segs_ab, vias_ab, new_v, child_order = best_pair
+                    all_segs.extend(segs_ab)
+                    all_vias.extend(vias_ab)
+                    vias_used = new_v
+                    queue.append(child_order[0])
+                    queue.append(child_order[1])
+                    continue
+
+            for edge in out_edges:
+                v_id = edge.child_id
+                v_pos = node_pos[v_id]
+                v_lyr = node_lyr[v_id]
+                if u_pos.distance_to(v_pos) <= 1e-4 and u_lyr == v_lyr:
+                    queue.append(v_id)
+                    continue
+
+                res = _route_one_edge(u_pos, u_lyr, v_pos, v_lyr, vias_used, max_vias)
                 if not res.success:
                     return (False, [], [])
 
@@ -319,6 +430,7 @@ class PathFinderRouter:
         allow_sharing: bool,
         present_factor: float,
         history_grid: Dict[str, Tuple[float, float, float, np.ndarray]],
+        escape_plan: Optional["EscapePlan"] = None,
     ) -> bool:
         tree = topologies.get(primary_id)
         if tree is None:
@@ -326,7 +438,6 @@ class PathFinderRouter:
         corridor = self._corridor_for_net(global_result, primary_id)
 
         if kind == "diff_pair" and dp is not None:
-            # Try strict first, then negotiated if allowed
             res = route_diff_pair_tree(
                 kernel,
                 dp,
@@ -336,6 +447,7 @@ class PathFinderRouter:
                 allow_sharing=False,
                 present_factor=present_factor,
                 history_grid=history_grid,
+                escape_plan=escape_plan,
             )
             if not res.success and allow_sharing:
                 res = route_diff_pair_tree(
@@ -347,6 +459,7 @@ class PathFinderRouter:
                     allow_sharing=True,
                     present_factor=present_factor,
                     history_grid=history_grid,
+                    escape_plan=escape_plan,
                 )
             if not res.success:
                 return False
@@ -354,7 +467,6 @@ class PathFinderRouter:
             kernel.set_net_route(dp.neg_net_id, res.neg_segments, res.neg_vias)
             return True
 
-        # Single-ended net: try strict first, fall back to negotiated sharing when enabled
         ok, segs, vias = self._route_single_tree(
             kernel,
             primary_id,
@@ -363,6 +475,7 @@ class PathFinderRouter:
             allow_sharing=False,
             present_factor=present_factor,
             history_grid=history_grid,
+            escape_plan=escape_plan,
         )
         if not ok and allow_sharing:
             ok, segs, vias = self._route_single_tree(
@@ -373,6 +486,7 @@ class PathFinderRouter:
                 allow_sharing=True,
                 present_factor=present_factor,
                 history_grid=history_grid,
+                escape_plan=escape_plan,
             )
         if not ok:
             return False
@@ -385,6 +499,7 @@ class PathFinderRouter:
         topologies: Optional[Dict[int, TopologyTree]] = None,
         global_result: Optional[GlobalRoutingResult] = None,
         target_net_ids: Optional[Set[int]] = None,
+        escape_plan: Optional["EscapePlan"] = None,
         escape_segments: Sequence[TraceSegment] = (),
         escape_vias: Sequence[Via] = (),
         place_stitching_vias: bool = True,
@@ -422,11 +537,14 @@ class PathFinderRouter:
             routed_net_ids=set(resolved_topos.keys()),
         )
 
-        # Pre-seed optional Phase 2 escape segments/vias
-        for seg in escape_segments:
-            kernel.add_net_copper(seg.net_id, segments=[seg])
-        for via in escape_vias:
-            kernel.add_net_copper(via.net_id, vias=[via])
+        # Register Phase 2 BGA escape segments & dogbone vias as persistent per-net static obstacles
+        pre_segs: List[TraceSegment] = list(escape_segments)
+        pre_vias: List[Via] = list(escape_vias)
+        if escape_plan is not None:
+            pre_segs.extend(escape_plan.all_segments)
+            pre_vias.extend(escape_plan.all_vias)
+        if pre_segs or pre_vias:
+            kernel.add_static_copper(segments=pre_segs, vias=pre_vias)
 
         history_grid = self._build_history_grid()
         units = self._priority_units(set(resolved_topos.keys()))
@@ -451,6 +569,7 @@ class PathFinderRouter:
                 allow_sharing=True,
                 present_factor=1.0,
                 history_grid=history_grid,
+                escape_plan=escape_plan,
             )
             if not ok:
                 unrouted.add(primary_id)
@@ -478,9 +597,39 @@ class PathFinderRouter:
             for nid in unrouted:
                 if nid in net_to_unit:
                     rip_unit_indices.add(net_to_unit[nid])
+                # Also rip up any routed net whose copper sits within 2.5mm of this
+                # unrouted net's terminals/escape ports so PathFinder can untangle BGA collars
+                if nid in resolved_topos:
+                    t_pts: List[Point2D] = []
+                    for nd in resolved_topos[nid].nodes.values():
+                        pt = nd.pos
+                        if (
+                            escape_plan is not None
+                            and nd.footprint_ref is not None
+                            and nd.pad_number is not None
+                        ):
+                            ep = escape_plan.escaped_pins.get((nd.footprint_ref, nd.pad_number))
+                            if ep is not None:
+                                pt = ep.exit_pos
+                        t_pts.append(pt)
+                    for other_nid, segs in list(kernel._net_segments.items()):
+                        if other_nid == nid or other_nid not in net_to_unit:
+                            continue
+                        if any(
+                            min(s.start.distance_to(tp), s.end.distance_to(tp), s.midpoint.distance_to(tp)) <= 2.5
+                            for s in segs
+                            for tp in t_pts
+                        ):
+                            rip_unit_indices.add(net_to_unit[other_nid])
 
             if not rip_unit_indices:
                 break
+
+            # Remember which units were unrouted so we route them FIRST on retry
+            # (letting them claim their BGA exit channel before neighbors route around them)
+            prev_unrouted_units = {
+                net_to_unit[nid] for nid in unrouted if nid in net_to_unit
+            }
 
             # Rip up all affected units cleanly before rerouting
             for uidx in rip_unit_indices:
@@ -491,8 +640,15 @@ class PathFinderRouter:
                     kernel.remove_net_route(dp.neg_net_id)
                     unrouted.discard(dp.neg_net_id)
 
-            # Re-route affected units in priority order (strict preferred as present_factor rises)
-            for uidx in sorted(rip_unit_indices):
+            # Re-route diff pairs first, then previously-unrouted SE units, then remaining SE units
+            reroute_order = sorted(
+                rip_unit_indices,
+                key=lambda u: (
+                    0 if units[u][1] == "diff_pair" else (1 if u in prev_unrouted_units else 2),
+                    u,
+                ),
+            )
+            for uidx in reroute_order:
                 pid, kind, dp = units[uidx]
                 ok = self._route_unit(
                     kernel,
@@ -504,6 +660,7 @@ class PathFinderRouter:
                     allow_sharing=(it < self.max_iterations - 2),
                     present_factor=present_factor,
                     history_grid=history_grid,
+                    escape_plan=escape_plan,
                 )
                 if not ok:
                     unrouted.add(pid)
@@ -512,8 +669,8 @@ class PathFinderRouter:
 
             violations = kernel.find_all_violations()
 
-        routed_segments = kernel.all_dynamic_segments()
-        signal_vias = kernel.all_dynamic_vias()
+        routed_segments = list(pre_segs) + kernel.all_dynamic_segments()
+        signal_vias = list(pre_vias) + kernel.all_dynamic_vias()
 
         # Co-place collision-free GND return-path stitching vias for every L1 <-> L4 signal via
         stitch_report = StitchingReport()
@@ -528,7 +685,11 @@ class PathFinderRouter:
             )
             all_vias.extend(stitch_report.stitching_vias)
 
-        routed_ids = set(kernel._net_segments.keys()) | set(kernel._net_vias.keys())
+        routed_ids = (
+            set(kernel._net_segments.keys())
+            | set(kernel._net_vias.keys())
+            | {s.net_id for s in pre_segs}
+        )
         solution = RoutingSolution(
             routed_net_ids=routed_ids,
             segments=routed_segments,
@@ -558,6 +719,7 @@ def route_board_detailed(
     topologies: Optional[Dict[int, TopologyTree]] = None,
     global_result: Optional[GlobalRoutingResult] = None,
     target_net_ids: Optional[Set[int]] = None,
+    escape_plan: Optional["EscapePlan"] = None,
     grid_step_mm: float = 0.10,
     max_iterations: int = 20,
     place_stitching_vias: bool = True,
@@ -573,5 +735,6 @@ def route_board_detailed(
         topologies=topologies,
         global_result=global_result,
         target_net_ids=target_net_ids,
+        escape_plan=escape_plan,
         place_stitching_vias=place_stitching_vias,
     )

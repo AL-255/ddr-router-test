@@ -133,6 +133,25 @@ class ClearanceKernel:
                 (k, dom.buffer(0.03)) for k, dom in grouped.items()
             ]
 
+    def add_static_copper(
+        self,
+        segments: Sequence[TraceSegment] = (),
+        vias: Sequence[Via] = (),
+    ) -> None:
+        """Register pre-routed BGA escape segments/vias as persistent per-net obstacles.
+
+        Each net ignores its own escape copper while respecting every other net's escape
+        segments and dogbone vias across PathFinder rip-up iterations.
+        """
+        for seg in segments:
+            if seg.layer not in self.signal_layers:
+                continue
+            self.static_segments_by_layer[seg.layer].append(seg)
+            self.static_index.add_segment(seg)
+        for via in vias:
+            self.static_vias.append(via)
+            self.static_index.add_via(via, layers=self.signal_layers)
+
     def _populate_static_index(self) -> None:
         for fp in self.board.footprints.values():
             for pad in fp.pads:
@@ -410,6 +429,33 @@ class ClearanceKernel:
                 )
                 spec_a = self.board.ddr_groups.get(seg.net_id)
                 is_partner = spec_a.diff_partner_net_id == it.net_id
+                if (
+                    it.kind == "pad"
+                    and not in_neck
+                    and not is_partner
+                    and spec_a.signal_class.is_ddr_high_speed
+                ):
+                    spec_b = self.board.ddr_groups.get(it.net_id)
+                    if spec_b.signal_class.is_ddr_high_speed and isinstance(it.payload, Pad):
+                        own_pads = self.board.get_pads_by_net(seg.net_id)
+                        near_own = any(
+                            p.footprint_ref == it.payload.footprint_ref
+                            and p.pos.distance_to(it.payload.pos) < 2.5
+                            for p in own_pads
+                        )
+                        if not near_own:
+                            kw_req = self.config.required_e2e_clearance_mm(
+                                spec_a.signal_class.value,
+                                spec_a.group_id,
+                                seg.width_mm,
+                                spec_b.signal_class.value,
+                                spec_b.group_id,
+                                self.nominal_width_mm(it.net_id, seg.layer),
+                                is_diff_partner=False,
+                                in_neckdown=False,
+                                layer=seg.layer,
+                            )
+                            req = max(req, kw_req)
                 eff_req = (req - 0.012) if is_partner else (req + self.safety_margin_mm)
 
                 if dist < min_clr:

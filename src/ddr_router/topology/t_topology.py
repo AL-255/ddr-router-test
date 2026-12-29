@@ -103,9 +103,11 @@ def synthesize_t_topology(
 
         proj_dist = max(
             3.0,
-            0.40 * ((src_center.x - mid_x) * bx + (src_center.y - mid_y) * by),
+            0.30 * ((src_center.x - mid_x) * bx + (src_center.y - mid_y) * by),
         )
-        m_along = proj_dist + (bus_index - 0.5 * (bus_count - 1)) * pitch
+        # Stagger high-index nets (e.g. rightmost CK) closest to DRAMs so their F.Cu left
+        # branch sits above lower-index ACC trunks instead of slicing across them.
+        m_along = proj_dist - (bus_index - 0.5 * (bus_count - 1)) * pitch
         raw_m = Point2D(mid_x + bx * m_along, mid_y + by * m_along)
         m_pos = project_point_outside_courtyards(raw_m, board, margin_mm=0.60, prefer_dir=(bx, by))
 

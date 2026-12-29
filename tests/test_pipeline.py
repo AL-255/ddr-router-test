@@ -106,6 +106,39 @@ def _build_e2e_ddr_board() -> str:
 \t\t(pad "8" smd circle (at 3 -1.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 4 "DDR_CK_P"))
 \t\t(pad "9" smd circle (at 4 -1.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 5 "DDR_CK_N"))
 \t)
+\t(footprint "Resistor_SMD:R_0402"
+\t\t(layer "F.Cu")
+\t\t(at 64 15.5 0)
+\t\t(property "Reference" "R_VTT1" (at 0 -1 0) (layer "F.SilkS"))
+\t\t(property "Value" "49.9" (at 0 1 0) (layer "F.SilkS"))
+\t\t(pad "1" smd rect (at 0 0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 6 "DDR_A0"))
+\t\t(pad "2" smd rect (at 0 -0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 3 "VTT"))
+\t)
+\t(footprint "Resistor_SMD:R_0402"
+\t\t(layer "F.Cu")
+\t\t(at 68 15.5 0)
+\t\t(property "Reference" "R_VTT2" (at 0 -1 0) (layer "F.SilkS"))
+\t\t(property "Value" "49.9" (at 0 1 0) (layer "F.SilkS"))
+\t\t(pad "1" smd rect (at 0 0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 7 "DDR_A1"))
+\t\t(pad "2" smd rect (at 0 -0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 3 "VTT"))
+\t)
+\t(footprint "Resistor_SMD:R_0402"
+\t\t(layer "F.Cu")
+\t\t(at 73 15.5 0)
+\t\t(property "Reference" "R_VTT3" (at 0 -1 0) (layer "F.SilkS"))
+\t\t(property "Value" "49.9" (at 0 1 0) (layer "F.SilkS"))
+\t\t(pad "1" smd rect (at 0 0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 4 "DDR_CK_P"))
+\t\t(pad "2" smd rect (at 0 -0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 3 "VTT"))
+\t)
+\t(footprint "Resistor_SMD:R_0402"
+\t\t(layer "F.Cu")
+\t\t(at 74 15.5 0)
+\t\t(property "Reference" "R_VTT4" (at 0 -1 0) (layer "F.SilkS"))
+\t\t(property "Value" "49.9" (at 0 1 0) (layer "F.SilkS"))
+\t\t(pad "1" smd rect (at 0 0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 5 "DDR_CK_N"))
+\t\t(pad "2" smd rect (at 0 -0.5) (size 0.5 0.5) (layers "F.Cu" "F.Mask") (net 3 "VTT"))
+\t)
+\t(segment (start 64 15) (end 74 15) (width 0.3) (layer "F.Cu") (net 3) (uuid "40000000-0000-0000-0000-000000000009"))
 \t(zone (net 1) (net_name "GND") (layer "In1.Cu") (uuid "40000000-0000-0000-0000-000000000001")
 \t\t(connect_pads (clearance 0.25))
 \t\t(min_thickness 0.2)
@@ -166,15 +199,13 @@ def test_end_to_end_pipeline_all_5_topologies(tmp_path: Path, topology_mode: str
     _write_e2e_board_with_jlc_pro(in_pcb)
 
     cfg = build_preset_config("JLC04161H-3313", "50_100", topology_mode)  # type: ignore[arg-type]
-    cfg.topology.addr_cmd_ctrl_clock.vtt_termination.enabled = False
+    assert cfg.topology.addr_cmd_ctrl_clock.vtt_termination.enabled is True
 
-    # Run full DRC on fly_by and t_topology (fastest CI) and full HS audit on all 5
-    run_drc = topology_mode in {"fly_by", "t_topology"}
     opts = PipelineOptions(
         enable_pin_swap=True,
         enable_bga_escape_plan=False,
         enable_length_tuning=True,
-        run_drc=run_drc,
+        run_drc=True,
         grid_step_mm=0.25,
         max_detail_iterations=15,
     )
@@ -187,11 +218,13 @@ def test_end_to_end_pipeline_all_5_topologies(tmp_path: Path, topology_mode: str
     assert res.audit_report.spacing_compliance_pct == 100.0
     assert res.audit_report.spacing_violations == []
     assert res.audit_report.return_path_violations == []
-    if run_drc:
-        assert res.drc_report is not None
-        assert res.drc_report.error_count == 0
-        assert res.drc_report.unconnected_count == 0
-        assert res.drc_report.passed
+    assert res.audit_report.stub_violations == []
+    assert res.audit_report.passed
+    assert res.drc_report is not None
+    assert res.drc_report.error_count == 0
+    assert res.drc_report.unconnected_count == 0
+    assert res.drc_report.passed
+    assert res.passed
 
     summary = res.to_summary_dict()
     assert summary["topology_mode"] == topology_mode
@@ -273,7 +306,6 @@ def test_benchmark_suite_strips_and_compares_topologies(tmp_path: Path) -> None:
     _write_e2e_board_with_jlc_pro(raw_pcb)
 
     cfg = build_preset_config("JLC04161H-3313", "50_100", "fly_by")
-    cfg.topology.addr_cmd_ctrl_clock.vtt_termination.enabled = False
     base_opts = PipelineOptions(
         enable_bga_escape_plan=False,
         enable_length_tuning=True,
@@ -283,11 +315,12 @@ def test_benchmark_suite_strips_and_compares_topologies(tmp_path: Path) -> None:
     )
     run_ddr_routing_pipeline(raw_pcb, baseline_pcb, cfg, base_opts)
 
-    # Verify strip helper removes DDR copper cleanly
+    # Verify strip helper removes DDR copper cleanly while preserving non-DDR copper (e.g. VTT bus)
     stripped = tmp_path / "stripped_check.kicad_pcb"
     strip_ddr_copper_from_pcb(baseline_pcb, stripped, cfg)
     b_stripped = read_kicad_pcb(stripped, cfg)
-    assert len(b_stripped.segments) == 0
+    ddr_segs_left = [s for s in b_stripped.segments if s.net_id in b_stripped.ddr_groups.all_ddr_net_ids]
+    assert len(ddr_segs_left) == 0
 
     # Run benchmark suite comparing baseline vs fly_by and t_topology
     bench_dir = tmp_path / "bench_out"
@@ -313,3 +346,169 @@ def test_benchmark_suite_strips_and_compares_topologies(tmp_path: Path) -> None:
         assert entry.drc_errors == 0
         assert entry.drc_unconnected == 0
         assert entry.max_vias_per_net <= 2
+
+
+def _build_08mm_bga_e2e_board() -> str:
+    """Build a 3x 6x6 0.80mm-pitch BGA board (U1 SoC + U2/U3 DRAMs) exercising L1+L4 escape."""
+    nets: List[Tuple[int, str]] = [
+        (0, ""),
+        (1, "GND"),
+        (2, "VDD_DDR"),
+        (3, "VTT"),
+        (4, "DDR_CK_P"),
+        (5, "DDR_CK_N"),
+        (6, "DDR_A0"),
+        (7, "DDR_A1"),
+        (8, "DDR_DQS0_P"),
+        (9, "DDR_DQS0_N"),
+        (10, "DDR_DQ0"),
+        (11, "DDR_DQ1"),
+        (12, "DDR_DQ2"),
+        (13, "DDR_DM0"),
+    ]
+    net_map = dict(nets)
+    net_lines = "\n".join(f'\t(net {nid} "{name}")' for nid, name in nets)
+    rows = "ABCDEF"
+
+    def _bga6x6(ref: str, val: str, cx: float, cy: float, assign: dict[Tuple[int, int], int]) -> str:
+        pads: List[str] = []
+        for r in range(6):
+            for c in range(6):
+                nid = assign.get((r, c), 0)
+                lx = (c - 2.5) * 0.8
+                ly = (r - 2.5) * 0.8
+                pname = f"{rows[r]}{c + 1}"
+                nclause = f' (net {nid} "{net_map[nid]}")' if nid > 0 else ""
+                pads.append(
+                    f'\t\t(pad "{pname}" smd circle (at {lx:.2f} {ly:.2f}) (size 0.38 0.38) '
+                    f'(layers "F.Cu" "F.Mask"){nclause})'
+                )
+        half = 2.5 * 0.8 + 0.5
+        return (
+            f'\t(footprint "Package_BGA:BGA-36_6x6_P0.8mm"\n'
+            f'\t\t(layer "F.Cu") (at {cx} {cy} 0)\n'
+            f'\t\t(property "Reference" "{ref}" (at 0 {half + 2:.1f} 0) (layer "F.SilkS"))\n'
+            f'\t\t(property "Value" "{val}" (at 0 {half + 4:.1f} 0) (layer "F.SilkS"))\n'
+            f'\t\t(fp_rect (start {-half:.2f} {-half:.2f}) (end {half:.2f} {half:.2f}) '
+            f'(stroke (width 0.05) (type solid)) (fill none) (layer "F.CrtYd"))\n'
+            + "\n".join(pads)
+            + "\n\t)"
+        )
+
+    u1_assign = {
+        (0, 0): 8,   # DDR_DQS0_P
+        (0, 1): 9,   # DDR_DQS0_N
+        (2, 0): 10,  # DDR_DQ0
+        (3, 0): 11,  # DDR_DQ1
+        (2, 2): 12,  # DDR_DQ2 (inner ring depth 2 -> L4 dogbone via)
+        (5, 0): 13,  # DDR_DM0
+        (0, 3): 6,   # DDR_A0
+        (2, 3): 7,   # DDR_A1 (inner ring depth 2 -> L4 dogbone via)
+        (0, 4): 4,   # DDR_CK_P
+        (0, 5): 5,   # DDR_CK_N
+    }
+    u2_assign = {
+        (5, 0): 10,  # DDR_DQ0
+        (4, 0): 11,  # DDR_DQ1
+        (3, 2): 12,  # DDR_DQ2 (inner ring depth 2 -> L4 dogbone via)
+        (3, 0): 13,  # DDR_DM0
+        (5, 2): 8,   # DDR_DQS0_P
+        (5, 3): 9,   # DDR_DQS0_N
+        (0, 0): 6,   # DDR_A0
+        (0, 2): 7,   # DDR_A1
+        (5, 4): 4,   # DDR_CK_P
+        (5, 5): 5,   # DDR_CK_N
+    }
+    u3_assign = {
+        (0, 0): 6,   # DDR_A0
+        (0, 2): 7,   # DDR_A1
+        (5, 4): 4,   # DDR_CK_P
+        (5, 5): 5,   # DDR_CK_N
+    }
+    return (
+        '(kicad_pcb\n\t(version 20241229)\n\t(generator "ddr_router_bga_e2e_test")\n'
+        '\t(general (thickness 1.6))\n'
+        '\t(layers\n\t\t(0 "F.Cu" signal) (1 "In1.Cu" power) (2 "In2.Cu" power) (31 "B.Cu" signal)\n'
+        '\t\t(37 "F.SilkS" user) (39 "F.Mask" user) (44 "Edge.Cuts" user) (47 "F.CrtYd" user)\n\t)\n'
+        f"{net_lines}\n"
+        '\t(gr_rect (start 0 0) (end 100 80) (stroke (width 0.1) (type default)) (fill none) (layer "Edge.Cuts"))\n'
+        + _bga6x6("U1", "XC7Z020-CLG400", 50, 58, u1_assign)
+        + "\n"
+        + _bga6x6("U2", "MT41K256M16TW-107", 30, 22, u2_assign)
+        + "\n"
+        + _bga6x6("U3", "MT41K256M16TW-107", 70, 22, u3_assign)
+        + '\n\t(zone (net 1) (net_name "GND") (layer "In1.Cu") (uuid "40000000-0000-0000-0000-000000000001")\n'
+        '\t\t(connect_pads (clearance 0.25)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))\n'
+        '\t\t(polygon (pts (xy 1 1) (xy 99 1) (xy 99 79) (xy 1 79))))\n'
+        '\t(zone (net 2) (net_name "VDD_DDR") (layer "In2.Cu") (uuid "40000000-0000-0000-0000-000000000002")\n'
+        '\t\t(connect_pads (clearance 0.25)) (min_thickness 0.2) (fill yes (thermal_gap 0.3) (thermal_bridge_width 0.3))\n'
+        '\t\t(polygon (pts (xy 1 1) (xy 99 1) (xy 99 79) (xy 1 79))))\n)\n'
+    )
+
+
+def test_e2e_08mm_bga_escape_and_route(tmp_path: Path) -> None:
+    """Verify Phase 2 BGA escape (L1 direct + L4 dogbone vias) integrates cleanly end-to-end."""
+    in_pcb = tmp_path / "in_bga6x6.kicad_pcb"
+    out_pcb = tmp_path / "out_bga6x6.kicad_pcb"
+    in_pcb.write_text(_build_08mm_bga_e2e_board(), encoding="utf-8")
+    pro = {
+        "board": {
+            "design_settings": {
+                "rules": {
+                    "min_clearance": 0.09,
+                    "min_track_width": 0.09,
+                    "min_via_diameter": 0.35,
+                    "min_through_hole_diameter": 0.18,
+                    "min_via_annular_width": 0.075,
+                    "min_copper_edge_clearance": 0.3,
+                    "min_hole_clearance": 0.2,
+                }
+            }
+        },
+        "net_settings": {
+            "classes": [
+                {
+                    "name": "Default",
+                    "clearance": 0.09,
+                    "track_width": 0.14,
+                    "via_diameter": 0.4,
+                    "via_drill": 0.2,
+                    "diff_pair_width": 0.12,
+                    "diff_pair_gap": 0.18,
+                }
+            ]
+        },
+    }
+    in_pcb.with_suffix(".kicad_pro").write_text(json.dumps(pro, indent=2), encoding="utf-8")
+
+    cfg = build_preset_config("JLC04161H-3313", "50_100", "fly_by")
+    cfg.topology.addr_cmd_ctrl_clock.vtt_termination.enabled = False
+    opts = PipelineOptions(
+        enable_pin_swap=True,
+        enable_bga_escape_plan=True,
+        enable_length_tuning=True,
+        run_drc=True,
+        grid_step_mm=0.20,
+        max_detail_iterations=15,
+    )
+    res = run_ddr_routing_pipeline(in_pcb, out_pcb, cfg, opts)
+
+    assert out_pcb.exists()
+    assert res.escape_plan is not None
+    assert len(res.escape_plan.escaped_pins) == 24
+    assert res.escape_plan.l1_count > 0
+    assert res.escape_plan.l4_count >= 3
+    assert res.escape_plan.unrouted_pins == []
+    assert res.detail_report.unrouted_net_ids == []
+    assert res.audit_report.max_vias_observed <= 2
+    assert res.audit_report.spacing_compliance_pct == 100.0
+    assert res.audit_report.spacing_violations == []
+    assert res.audit_report.neckdown_violations == []
+    assert res.audit_report.return_path_violations == []
+    assert res.audit_report.stub_violations == []
+    assert res.audit_report.passed
+    assert res.drc_report is not None
+    assert res.drc_report.error_count == 0
+    assert res.drc_report.unconnected_count == 0
+    assert res.drc_report.passed
+    assert res.passed
