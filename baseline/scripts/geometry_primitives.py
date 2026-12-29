@@ -73,24 +73,25 @@ class PassiveComponent:
     layer: str = "F.Cu"
 
     def pad_positions(self) -> tuple[tuple[float, float], tuple[float, float]]:
-        # Standard KiCad 0402 pad centers at (-0.48, 0) and (+0.48, 0)
+        # Official KiCad 10 footprints: R_0402_1005Metric (±0.51, 0), C_0402_1005Metric (±0.48, 0)
+        offset = 0.51 if self.footprint.startswith("R_") else 0.48
         r = math.radians(self.rot)
         c, s = math.cos(r), math.sin(r)
-        dx, dy = 0.48 * c, -0.48 * s
+        dx, dy = offset * c, -offset * s
         return (
             (round(self.x - dx, 4), round(self.y - dy, 4)),
             (round(self.x + dx, 4), round(self.y + dy, 4)),
         )
 
 
-# BGA neckdown regions: BGA pad bounds + 0.5 mm collar (matches docs/STACKUP_AND_CONSTRAINTS.md)
-# U1: (55, 66), body 17x17 -> X [46.5, 63.5], Y [57.5, 74.5]; +0.5mm collar -> [46.0, 64.0] x [57.0, 75.0]
-# U2: (34, 32), body 8x14  -> X [30.0, 38.0], Y [25.0, 39.0]; +0.5mm collar -> [29.5, 38.5] x [24.5, 39.5]
-# U3: (76, 32), body 8x14  -> X [72.0, 80.0], Y [25.0, 39.0]; +0.5mm collar -> [71.5, 80.5] x [24.5, 39.5]
+# BGA neckdown regions: exact match to official KiCad 10 F.CrtYd + 0.50 mm collar:
+# U1 (Xilinx_CLG400, F.CrtYd ±9.5): [45.00, 56.00]..[65.00, 76.00]
+# U2 (Micron_FBGA-96_7.5x13.5mm, F.CrtYd ±4.75 x ±7.75): [28.75, 23.75]..[39.25, 40.25]
+# U3 (Micron_FBGA-96_7.5x13.5mm, F.CrtYd ±4.75 x ±7.75): [70.75, 23.75]..[81.25, 40.25]
 NECKDOWN_BOXES = [
-    (U1_POS[0] - 9.0, U1_POS[1] - 9.0, U1_POS[0] + 9.0, U1_POS[1] + 9.0),
-    (U2_POS[0] - 4.5, U2_POS[1] - 7.5, U2_POS[0] + 4.5, U2_POS[1] + 7.5),
-    (U3_POS[0] - 4.5, U3_POS[1] - 7.5, U3_POS[0] + 4.5, U3_POS[1] + 7.5),
+    (U1_POS[0] - 10.00, U1_POS[1] - 10.00, U1_POS[0] + 10.00, U1_POS[1] + 10.00),
+    (U2_POS[0] - 5.25,  U2_POS[1] - 8.25,  U2_POS[0] + 5.25,  U2_POS[1] + 8.25),
+    (U3_POS[0] - 5.25,  U3_POS[1] - 8.25,  U3_POS[0] + 5.25,  U3_POS[1] + 8.25),
 ]
 NECKDOWN_SHAPES = [box(*b) for b in NECKDOWN_BOXES]
 
@@ -154,6 +155,41 @@ def clean_points(pts: list[tuple[float, float]], eps: float = 1e-4) -> list[tupl
         if not out or math.hypot(xr - out[-1][0], yr - out[-1][1]) > eps:
             out.append((xr, yr))
     return out
+
+
+def chamfer_ortho_path(
+    pts: list[tuple[float, float]],
+    chamfer: float = 0.25,
+) -> list[tuple[float, float]]:
+    """Replace 90-degree bends with clean 45-degree chamfers (clamped to 40% of adjacent lengths)."""
+    pts = clean_points(pts)
+    if len(pts) < 3:
+        return pts
+    out: list[tuple[float, float]] = [pts[0]]
+    for i in range(1, len(pts) - 1):
+        x0, y0 = pts[i - 1]
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
+        dx1, dy1 = x1 - x0, y1 - y0
+        dx2, dy2 = x2 - x1, y2 - y1
+        l1 = math.hypot(dx1, dy1)
+        l2 = math.hypot(dx2, dy2)
+        if l1 < 1e-4 or l2 < 1e-4:
+            continue
+        ux1, uy1 = dx1 / l1, dy1 / l1
+        ux2, uy2 = dx2 / l2, dy2 / l2
+        dot = ux1 * ux2 + uy1 * uy2
+        if abs(dot) > 0.25:  # already collinear or 45-deg
+            out.append((x1, y1))
+            continue
+        c = min(chamfer, 0.40 * l1, 0.40 * l2)
+        if c < 0.02:
+            out.append((x1, y1))
+            continue
+        out.append((round(x1 - ux1 * c, 4), round(y1 - uy1 * c, 4)))
+        out.append((round(x1 + ux2 * c, 4), round(y1 + uy2 * c, 4)))
+    out.append(pts[-1])
+    return clean_points(out)
 
 
 def polyline_length(pts: list[tuple[float, float]]) -> float:
@@ -409,8 +445,9 @@ def check_clearances(
                     continue
                 dist = g.distance(geoms[j])
                 e2e = dist - r1 - r2
-                if e2e < 0.095:
-                    hard_errors.append(f"[{layer}] HARD {e2e:.4f}mm < 0.095mm: {d1} vs {d2}")
+                hard_lim = 0.0895 if (nk1 or nk2) else 0.095
+                if e2e < hard_lim:
+                    hard_errors.append(f"[{layer}] HARD {e2e:.4f}mm < {hard_lim:.4f}mm: {d1} vs {d2}")
                 elif k1 == "seg" and k2 == "seg" and not (nk1 or nk2):
                     req = required_clearance_e2e(n1, n2, neckdown=False)
                     if e2e < req - 0.008:

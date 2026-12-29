@@ -13,27 +13,31 @@ from dataclasses import dataclass
 
 # ---------------------------------------------------------------------------
 # Board & Stackup Constants (synced 1:1 with docs/STACKUP_AND_CONSTRAINTS.md)
+# Compact 4-layer midpoint layout (#87): 72.0 x 64.0 mm, 26.0 mm DRAM C2C
 # ---------------------------------------------------------------------------
-BOARD_W = 110.0
-BOARD_H = 90.0
+BOARD_W = 72.0
+BOARD_H = 64.0
 
-U1_POS = (55.0, 66.0, 270.0)   # XC7Z020-CLG400, Bank 502 facing UP (-Y)
-U2_POS = (34.0, 32.0, 180.0)   # MT41K256M16TW #1 (Fly-by DRAM1: Bytes 3 & 2, DQ[31:16])
-U3_POS = (76.0, 32.0, 180.0)   # MT41K256M16TW #2 (Fly-by DRAM2: Bytes 1 & 0, DQ[15:0])
+U1_POS = (35.8, 46.8, 270.0)   # XC7Z020-CLG400, Bank 502 facing UP (-Y) [shift (-19.2, -19.2)]
+U2_POS = (22.8, 19.2, 180.0)   # MT41K256M16TW #1 (Fly-by DRAM1: Bytes 3 & 2) [shift (-11.2, -12.8)]
+U3_POS = (48.8, 19.2, 180.0)   # MT41K256M16TW #2 (Fly-by DRAM2: Bytes 1 & 0) [shift (-27.2, -12.8)]
 
 # JLC04161H-3313 (50 ohm SE / 100 ohm Diff)
 W_SE = 0.140
 W_DIFF = 0.120
 GAP_DIFF = 0.180
 W_NECK = 0.100
-CLR_NECK = 0.100
+W_DRAM_NECK = 0.090  # JLCPCB 4-layer 3.5 mil min inside 0.52mm SMD Micron FBGA-96
+CLR_NECK = 0.090
 CLR_3W = 0.280
 CLR_4W = 0.420
 CLR_5W = 0.560
 
 VIA_DRILL = 0.200
 VIA_PAD = 0.400
-BGA_PAD = 0.380
+BGA_PAD = 0.400       # Official KiCad Xilinx_CLG400 NSMD pad diameter
+BGA_PAD_U1 = 0.400    # Package_BGA:Xilinx_CLG400
+BGA_PAD_DRAM = 0.520  # Package_BGA:Micron_FBGA-96_7.5x13.5mm_Layout9x16_P0.8mm (SMD)
 
 TPD_SE = 6.06       # ps/mm on L1/L4 (3313 prepreg)
 TPD_DIFF = 5.90     # ps/mm odd-mode on L1/L4
@@ -272,15 +276,15 @@ U2_BYTE3_MAP: dict[str, str] = {
     "E7": "DDR_DM3",
     "F3": "DDR_DQS3_P",
     "G3": "DDR_DQS3_N",
-    # Legal within-byte DQ[31:24] permutation
-    "F8": "DDR_DQ26",   # DQ3 ball -> DQ26 (left edge of U2)
-    "H8": "DDR_DQ28",   # DQ5 ball -> DQ28
-    "F7": "DDR_DQ24",   # DQ1 ball -> DQ24
-    "H7": "DDR_DQ30",   # DQ7 ball -> DQ30
-    "E3": "DDR_DQ25",   # DQ0 ball -> DQ25 (inner/right)
-    "F2": "DDR_DQ27",   # DQ2 ball -> DQ27
-    "G2": "DDR_DQ29",   # DQ6 ball -> DQ29
-    "H3": "DDR_DQ31",   # DQ4 ball -> DQ31
+    # Legal within-byte DQ[31:24] permutation (100% monotone C-bend planar order!)
+    "F8": "DDR_DQ26",   # DQ3 ball -> DQ26 (F.Cu left edge of U2)
+    "H8": "DDR_DQ28",   # DQ5 ball -> DQ28 (F.Cu left edge of U2)
+    "F7": "DDR_DQ24",   # DQ1 ball -> DQ24 (F.Cu left edge of U2)
+    "H7": "DDR_DQ30",   # DQ7 ball -> DQ30 (F.Cu trunk -> via outside U2 LEFT 32.4)
+    "H3": "DDR_DQ27",   # DQ4 ball -> DQ27 (B.Cu U2 LEFT 34.80)
+    "E3": "DDR_DQ25",   # DQ0 ball -> DQ25 (B.Cu U2 LEFT 35.20)
+    "F2": "DDR_DQ29",   # DQ2 ball -> DQ29 (B.Cu U2 LEFT 35.60)
+    "G2": "DDR_DQ31",   # DQ6 ball -> DQ31 (B.Cu U2 LEFT 36.40)
 }
 
 U3_BYTE1_MAP: dict[str, str] = {
@@ -288,15 +292,15 @@ U3_BYTE1_MAP: dict[str, str] = {
     "D3": "DDR_DM1",
     "C7": "DDR_DQS1_P",
     "B7": "DDR_DQS1_N",
-    # Legal within-byte DQ[15:8] permutation
-    "A7": "DDR_DQ15",   # DQ12 ball -> DQ15 (U3 bottom-left, facing U1 mid-right)
-    "B8": "DDR_DQ14",   # DQ14 ball -> DQ14
-    "C8": "DDR_DQ13",   # DQ10 ball -> DQ13
-    "D7": "DDR_DQ12",   # DQ8  ball -> DQ12
-    "A3": "DDR_DQ11",   # DQ15 ball -> DQ11 (U3 bottom-right)
-    "A2": "DDR_DQ8",    # DQ13 ball -> DQ8
-    "C3": "DDR_DQ10",   # DQ9  ball -> DQ10
-    "C2": "DDR_DQ9",    # DQ11 ball -> DQ9
+    # Legal within-byte DQ[15:8] permutation (100% monotone planar order with U1!)
+    "C8": "DDR_DQ15",   # DQ10 ball -> DQ15 (U3 LEFT 36.0, matches U1 56.2)
+    "B8": "DDR_DQ13",   # DQ14 ball -> DQ13 (U3 LEFT 37.6, matches U1 56.6)
+    "A7": "DDR_DQ14",   # DQ12 ball -> DQ14 (U3 BOT 74.4, matches U1 57.0)
+    "D7": "DDR_DQ12",   # DQ8  ball -> DQ12 (U3 B.Cu BOT 74.8, matches U1 57.0)
+    "C3": "DDR_DQ11",   # DQ9  ball -> DQ11 (U3 B.Cu BOT 76.6, matches U1 57.4)
+    "A3": "DDR_DQ10",   # DQ15 ball -> DQ10 (U3 B.Cu BOT 77.2, matches U1 58.6)
+    "C2": "DDR_DQ9",    # DQ11 ball -> DQ9  (U3 B.Cu BOT 78.8, matches U1 59.0)
+    "A2": "DDR_DQ8",    # DQ13 ball -> DQ8  (U3 F.Cu BOT 78.4, matches U1 59.0)
 }
 
 U3_BYTE0_MAP: dict[str, str] = {
@@ -307,14 +311,14 @@ U3_BYTE0_MAP: dict[str, str] = {
     # Legal within-byte DQ[7:0] permutation:
     #   Rows H/G (Y=32.4..33.2) hold the 4 F.Cu DQs (DQ7, DQ6, DQ5, DQ2) so U3 B.Cu
     #   Y=32.0..33.6 is 100% open for A5/A3/CS_B; Rows F/E (Y=34.0..34.8) hold B.Cu DQs.
-    "H8": "DDR_DQ7",    # DQ5 ball -> DQ7 (F.Cu, LEFT)
-    "H7": "DDR_DQ6",    # DQ7 ball -> DQ6 (F.Cu, LEFT)
-    "H3": "DDR_DQ5",    # DQ4 ball -> DQ5 (F.Cu, RIGHT)
+    "H8": "DDR_DQ7",    # DQ5 ball -> DQ7 (F.Cu, BOT 75.20)
+    "H7": "DDR_DQ5",    # DQ7 ball -> DQ5 (F.Cu, BOT 75.56)
+    "H3": "DDR_DQ6",    # DQ4 ball -> DQ6 (F.Cu, BOT 75.80)
     "G2": "DDR_DQ2",    # DQ6 ball -> DQ2 (F.Cu, RIGHT)
-    "F8": "DDR_DQ4",    # DQ3 ball -> DQ4 (B.Cu, LEFT/BOT)
-    "F7": "DDR_DQ1",    # DQ1 ball -> DQ1 (B.Cu, BOT)
-    "F2": "DDR_DQ3",    # DQ2 ball -> DQ3 (B.Cu, RIGHT/BOT)
-    "E3": "DDR_DQ0",    # DQ0 ball -> DQ0 (B.Cu, BOT)
+    "F8": "DDR_DQ4",    # DQ3 ball -> DQ4 (B.Cu, RIGHT 34.0)
+    "F7": "DDR_DQ0",    # DQ1 ball -> DQ0 (B.Cu, RIGHT 34.8)
+    "F2": "DDR_DQ3",    # DQ2 ball -> DQ3 (B.Cu, RIGHT 33.2)
+    "E3": "DDR_DQ1",    # DQ0 ball -> DQ1 (B.Cu, RIGHT 35.0)
 }
 
 
