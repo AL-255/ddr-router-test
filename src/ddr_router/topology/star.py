@@ -12,7 +12,7 @@ from ..config.schema import RouterConfig
 from ..model.board import BoardModel
 from ..model.geometry import Point2D
 from ..model.solution import TopologyEdge, TopologyNode, TopologyTree
-from .base import NetTerminals, bus_stagger_pitch_mm, project_point_outside_courtyards
+from .base import NetTerminals, attach_other_pads, bus_stagger_pitch_mm, project_point_outside_courtyards
 
 
 def synthesize_star(
@@ -147,6 +147,7 @@ def synthesize_star(
                     )
                 )
 
+    attach_other_pads(nodes, edges, terminals.other_pads)
     return TopologyTree(
         net_id=net_id,
         net_name=net_name,

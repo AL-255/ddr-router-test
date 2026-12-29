@@ -512,3 +512,53 @@ def test_e2e_08mm_bga_escape_and_route(tmp_path: Path) -> None:
     assert res.drc_report.unconnected_count == 0
     assert res.drc_report.passed
     assert res.passed
+
+
+def test_multidrop_without_ck_vtt_and_t_topology_fine_grid(tmp_path: Path) -> None:
+    """Regression test for #26 edge cases: multidrop without CK VTT and t_topology at 0.10mm grid."""
+    # 1. Multidrop when ACC has VTT resistors but CK omits R_VTT3/R_VTT4
+    pcb_txt = _build_e2e_ddr_board()
+    cut = pcb_txt.index('\t(footprint "Resistor_SMD:R_0402"\n\t\t(layer "F.Cu")\n\t\t(at 73')
+    end = pcb_txt.index('\t(segment (start 64 15)')
+    pcb_no_ck_vtt = pcb_txt[:cut] + pcb_txt[end:]
+
+    in_md = tmp_path / "in_md_nockvtt.kicad_pcb"
+    out_md = tmp_path / "out_md_nockvtt.kicad_pcb"
+    _write_e2e_board_with_jlc_pro(in_md)
+    in_md.write_text(pcb_no_ck_vtt, encoding="utf-8")
+
+    cfg_md = build_preset_config("JLC04161H-3313", "50_100", "multidrop")
+    opts_md = PipelineOptions(
+        enable_pin_swap=True,
+        enable_bga_escape_plan=False,
+        enable_length_tuning=True,
+        run_drc=True,
+        grid_step_mm=0.25,
+        max_detail_iterations=15,
+    )
+    res_md = run_ddr_routing_pipeline(in_md, out_md, cfg_md, opts_md)
+    assert res_md.detail_report.unrouted_net_ids == []
+    assert res_md.audit_report.passed
+    assert res_md.drc_report is not None and res_md.drc_report.passed
+    assert res_md.passed
+
+    # 2. T-topology at default 0.10mm fine grid closes SK-3 (<=10ps) and SK-9 (<=0.5mm)
+    in_tt = tmp_path / "in_tt_010.kicad_pcb"
+    out_tt = tmp_path / "out_tt_010.kicad_pcb"
+    _write_e2e_board_with_jlc_pro(in_tt)
+
+    cfg_tt = build_preset_config("JLC04161H-3313", "50_100", "t_topology")
+    opts_tt = PipelineOptions(
+        enable_pin_swap=True,
+        enable_bga_escape_plan=False,
+        enable_length_tuning=True,
+        run_drc=True,
+        grid_step_mm=0.10,
+        max_detail_iterations=15,
+    )
+    res_tt = run_ddr_routing_pipeline(in_tt, out_tt, cfg_tt, opts_tt)
+    assert res_tt.detail_report.unrouted_net_ids == []
+    assert res_tt.audit_report.stub_violations == []
+    assert res_tt.audit_report.passed
+    assert res_tt.drc_report is not None and res_tt.drc_report.passed
+    assert res_tt.passed

@@ -9,7 +9,7 @@ from ..config.schema import RouterConfig
 from ..model.board import BoardModel, Pad
 from ..model.geometry import Point2D
 from ..model.solution import TopologyEdge, TopologyNode, TopologyTree
-from .base import NetTerminals, bus_stagger_pitch_mm, project_point_outside_courtyards
+from .base import NetTerminals, attach_other_pads, bus_stagger_pitch_mm, project_point_outside_courtyards
 
 
 def synthesize_t_topology(
@@ -107,7 +107,10 @@ def synthesize_t_topology(
         )
         # Stagger high-index nets (e.g. rightmost CK) closest to DRAMs so their F.Cu left
         # branch sits above lower-index ACC trunks instead of slicing across them.
-        m_along = proj_dist - (bus_index - 0.5 * (bus_count - 1)) * pitch
+        # Add extra 5W guard separation for DDR_CK so adjacent ACC split nodes sit cleanly outside CK's 5W halo.
+        spec = board.ddr_groups.get(net_id)
+        ck_extra = 0.70 if spec.signal_class.value == "DDR_CK" else 0.0
+        m_along = proj_dist - (bus_index - 0.5 * (bus_count - 1)) * pitch - ck_extra
         raw_m = Point2D(mid_x + bx * m_along, mid_y + by * m_along)
         m_pos = project_point_outside_courtyards(raw_m, board, margin_mm=0.60, prefer_dir=(bx, by))
 
@@ -177,6 +180,7 @@ def synthesize_t_topology(
                     )
                 )
 
+    attach_other_pads(nodes, edges, terminals.other_pads)
     return TopologyTree(
         net_id=net_id,
         net_name=net_name,

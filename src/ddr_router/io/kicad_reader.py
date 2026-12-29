@@ -432,10 +432,26 @@ def detect_bgas(
 def classify_ddr_nets(
     nets: Dict[int, NetInfo],
     config: RouterConfig,
+    footprints: Optional[Dict[str, Footprint]] = None,
 ) -> DDRNetGroups:
     """Classify all PCB nets into DDR byte lanes, ACC, CK, RST, and power/GND groups."""
     groups = DDRNetGroups()
     name_to_id = {info.name: nid for nid, info in nets.items()}
+    src_ref = config.topology.addr_cmd_ctrl_clock.source_ref
+    dram_order_set = set(config.topology.addr_cmd_ctrl_clock.dram_order)
+
+    # Pre-index net_id -> non-source footprint references for auto-resolving ByteLaneSpec.dram_ref
+    net_to_dram_refs: Dict[int, List[str]] = {}
+    if footprints:
+        for ref, fp in footprints.items():
+            if ref == src_ref:
+                continue
+            is_dram_candidate = ref in dram_order_set or len(fp.pads) >= 16
+            if not is_dram_candidate:
+                continue
+            for pad in fp.pads:
+                if pad.net_id > 0:
+                    net_to_dram_refs.setdefault(pad.net_id, []).append(ref)
 
     # 1. Clock pairs
     clock_assigned: Dict[int, Tuple[str, str, int]] = {}
@@ -488,9 +504,24 @@ def classify_ddr_nets(
                 lane_assigned[nid] = (SignalClass.DDR_DQ, bl.id, None)
 
         if dqs_spec is not None or dm_id is not None or dq_ids:
+            # Auto-resolve actual DRAM footprint ref from board pads (supports any legal
+            # byte-lane-to-DRAM assignment, e.g. Bytes 2/3 on U2 and Bytes 0/1 on U3)
+            resolved_dram = bl.dram
+            if net_to_dram_refs:
+                lane_nids = list(dq_ids)
+                if dm_id is not None:
+                    lane_nids.append(dm_id)
+                if dqs_spec is not None:
+                    lane_nids.extend([dqs_spec.pos_net_id, dqs_spec.neg_net_id])
+                counts: Dict[str, int] = {}
+                for lnid in lane_nids:
+                    for dref in net_to_dram_refs.get(lnid, ()):
+                        counts[dref] = counts.get(dref, 0) + 1
+                if counts:
+                    resolved_dram = max(counts.items(), key=lambda kv: (kv[1], kv[0] == bl.dram))[0]
             groups.byte_lanes[bl.id] = ByteLaneSpec(
                 lane_id=bl.id,
-                dram_ref=bl.dram,
+                dram_ref=resolved_dram,
                 dqs_pair=dqs_spec,
                 dm_net_id=dm_id,
                 dq_net_ids=dq_ids,
@@ -672,5 +703,5 @@ def read_kicad_pcb(
         board.footprints,
         collar_margin_mm=cfg.impedance.neckdown.bga_collar_margin_mm,
     )
-    board.ddr_groups = classify_ddr_nets(board.nets, cfg)
+    board.ddr_groups = classify_ddr_nets(board.nets, cfg, footprints=board.footprints)
     return board

@@ -170,3 +170,31 @@ def synthesize_point_to_point(
         nodes=nodes,
         edges=edges,
     )
+
+
+def attach_other_pads(
+    nodes: dict[str, TopologyNode],
+    edges: List[TopologyEdge],
+    other_pads: List[Pad],
+) -> None:
+    """Attach auxiliary non-DRAM/non-VTT pads (e.g. R_RST pull-down on DDR_DRST_B) to nearest node."""
+    if not other_pads or not nodes:
+        return
+    pin_candidates = [
+        n for n in nodes.values() if n.kind in {"source_pin", "dram_pin", "steiner_branch"}
+    ]
+    if not pin_candidates:
+        pin_candidates = list(nodes.values())
+    for pad in other_pads:
+        pid = f"{pad.footprint_ref}.{pad.number}"
+        if pid in nodes:
+            continue
+        nearest = min(pin_candidates, key=lambda n: n.pos.distance_to(pad.pos))
+        nodes[pid] = TopologyNode(
+            node_id=pid,
+            kind="passive_pin",
+            pos=pad.pos,
+            footprint_ref=pad.footprint_ref,
+            pad_number=pad.number,
+        )
+        edges.append(TopologyEdge(parent_id=nearest.node_id, child_id=pid, layer_hint="F.Cu"))

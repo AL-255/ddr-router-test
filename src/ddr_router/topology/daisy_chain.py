@@ -7,7 +7,7 @@ from typing import Dict, List
 from ..config.schema import RouterConfig
 from ..model.board import BoardModel
 from ..model.solution import TopologyEdge, TopologyNode, TopologyTree
-from .base import NetTerminals
+from .base import NetTerminals, attach_other_pads
 
 
 def synthesize_daisy_chain(
@@ -78,6 +78,7 @@ def synthesize_daisy_chain(
             )
         )
 
+    attach_other_pads(nodes, edges, terminals.other_pads)
     return TopologyTree(
         net_id=net_id,
         net_name=net_name,

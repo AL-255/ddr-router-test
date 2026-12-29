@@ -573,7 +573,16 @@ def _route_fallback_paired_legs(
     prev_n_segs = kernel.get_net_segments(pair.neg_net_id)
     prev_n_vias = kernel.get_net_vias(pair.neg_net_id)
 
-    for via_budget in (0, max_vias):
+    man_dist = (
+        abs(pos_end.x - pos_start.x) + abs(pos_end.y - pos_start.y)
+    )
+    best_cand: Optional[Tuple[float, DiffPairRouteResult]] = None
+
+    via_budgets: List[int] = [0]
+    if max_vias > 0:
+        via_budgets.append(max_vias)
+
+    for via_budget in via_budgets:
         if via_budget < initial_vias:
             continue
         # Temporarily place existing N tree legs so P cannot cross them
@@ -676,7 +685,8 @@ def _route_fallback_paired_legs(
             ):
                 p_len = sum(s.length_mm for s in p_segs_out)
                 n_len = sum(s.length_mm for s in n_segs_out)
-                return DiffPairRouteResult(
+                skew_mm = abs(p_len - n_len)
+                cand_res = DiffPairRouteResult(
                     pair_name=pair.name,
                     pos_net_id=pair.pos_net_id,
                     neg_net_id=pair.neg_net_id,
@@ -688,9 +698,23 @@ def _route_fallback_paired_legs(
                     centerline=p_res.waypoints,
                     pos_length_mm=round(p_len, 4),
                     neg_length_mm=round(n_len, 4),
-                    skew_mm=round(abs(p_len - n_len), 4),
+                    skew_mm=round(skew_mm, 4),
                     vias_per_leg=len(p_vias_out),
                 )
+                # Accept 0-via immediately only if it is compact & low-skew; otherwise
+                # also evaluate via_budget=max_vias so we never accept a 45mm skewed detour.
+                if (
+                    via_budget == 0
+                    and skew_mm <= 3.0
+                    and max(p_len, n_len) <= 2.2 * man_dist + 12.0
+                ):
+                    return cand_res
+                score = max(p_len, n_len) + 5.0 * skew_mm + 2.0 * len(p_vias_out)
+                if best_cand is None or score < best_cand[0]:
+                    best_cand = (score, cand_res)
+
+    if best_cand is not None:
+        return best_cand[1]
 
     return DiffPairRouteResult(
         pair_name=pair.name,
@@ -1116,57 +1140,69 @@ def route_diff_pair_tree(
                 branch_start_lyr = alt_layer if use_split_via else u_lyr
                 branch_init_vias = vias_used + (1 if use_split_via else 0)
 
-                # If v_id has a downstream VTT resistor child, keep the VTT-facing side of v_id open
+                # If v_id has a downstream VTT resistor child, keep the VTT-facing side of v_id open.
+                # For a split branch targeting a DRAM without VTT, also avoid landing from behind
+                # the DRAM away from u_id when u_id and v_id are nearly collinear horizontally.
                 avoid_vec: Optional[Tuple[float, float]] = None
                 for child_e in eff_children.get(v_id, ()):
                     cnd = pos_tree.nodes[child_e.child_id]
                     if cnd.kind == "vtt_pin":
                         avoid_vec = _unit_vec(cnd.pos.x - v_pos.x, cnd.pos.y - v_pos.y)
                         break
+                if avoid_vec is None and is_branch_split and pos_tree.nodes[v_id].kind == "dram_pin":
+                    root_pos = pos_tree.nodes[pos_tree.root_id].pos
+                    avoid_vec = _unit_vec(v_pos.x - root_pos.x, v_pos.y - root_pos.y)
 
-                leg = route_diff_pair(
-                    kernel,
-                    pair,
-                    u_pos,
-                    u_neg,
-                    v_pos,
-                    v_neg,
-                    start_layer=branch_start_lyr,
-                    end_layer=v_lyr,
-                    max_vias=max_vias,
-                    initial_vias=branch_init_vias,
-                    grid_step_mm=grid_step_mm,
-                    corridor_polygon=corridor_polygon,
-                    allow_sharing=allow_sharing,
-                    present_factor=present_factor,
-                    history_grid=history_grid,
-                    existing_pos_segs=esc_pos_segs + all_pos_segs,
-                    existing_neg_segs=esc_neg_segs + all_neg_segs,
-                    avoid_land_dir_vec=avoid_vec,
-                )
-                if not leg.success and use_split_via:
-                    # Retry without split via if planar routing happens to succeed
-                    use_split_via = False
-                    leg = route_diff_pair(
+                def _try_leg(
+                    s_lyr: str,
+                    init_v: int,
+                    max_v: int,
+                    corr: Optional[Polygon],
+                    av: Optional[Tuple[float, float]],
+                ) -> DiffPairRouteResult:
+                    return route_diff_pair(
                         kernel,
                         pair,
                         u_pos,
                         u_neg,
                         v_pos,
                         v_neg,
-                        start_layer=u_lyr,
+                        start_layer=s_lyr,
                         end_layer=v_lyr,
-                        max_vias=max_vias,
-                        initial_vias=vias_used,
+                        max_vias=max_v,
+                        initial_vias=init_v,
                         grid_step_mm=grid_step_mm,
-                        corridor_polygon=corridor_polygon,
+                        corridor_polygon=corr,
                         allow_sharing=allow_sharing,
                         present_factor=present_factor,
                         history_grid=history_grid,
                         existing_pos_segs=esc_pos_segs + all_pos_segs,
                         existing_neg_segs=esc_neg_segs + all_neg_segs,
-                        avoid_land_dir_vec=avoid_vec,
+                        avoid_land_dir_vec=av,
                     )
+
+                if is_branch_split and e_idx == 0 and u_lyr == v_lyr and vias_used < max_vias:
+                    # Keep branch 0 (M -> U2) 0-via coupled on u_lyr so the 2-via budget stays
+                    # reserved for branch 1 (M -> U3) split via pair at any grid resolution!
+                    leg = _try_leg(u_lyr, vias_used, vias_used, corridor_polygon, avoid_vec)
+                    if not leg.success and corridor_polygon is not None:
+                        leg = _try_leg(u_lyr, vias_used, vias_used, None, avoid_vec)
+                    if not leg.success:
+                        leg = _try_leg(u_lyr, vias_used, max_vias, corridor_polygon, avoid_vec)
+                elif use_split_via:
+                    leg = _try_leg(branch_start_lyr, branch_init_vias, max_vias, corridor_polygon, avoid_vec)
+                    if not leg.success and corridor_polygon is not None:
+                        leg = _try_leg(branch_start_lyr, branch_init_vias, max_vias, None, avoid_vec)
+                    if not leg.success:
+                        # Retry without split via if planar routing succeeds cleanly
+                        use_split_via = False
+                        leg = _try_leg(u_lyr, vias_used, max_vias, corridor_polygon, avoid_vec)
+                        if not leg.success and corridor_polygon is not None:
+                            leg = _try_leg(u_lyr, vias_used, max_vias, None, avoid_vec)
+                else:
+                    leg = _try_leg(u_lyr, vias_used, max_vias, corridor_polygon, avoid_vec)
+                    if not leg.success and corridor_polygon is not None:
+                        leg = _try_leg(u_lyr, vias_used, max_vias, None, avoid_vec)
                 if not leg.success:
                     return DiffPairRouteResult(
                         pair_name=pair.name,

@@ -356,6 +356,8 @@ class PathFinderRouter:
             # branch orderings (trying 0 extra vias on one branch and full budget on the
             # other, plus unconstrained fallback) and pick the shortest valid pair so a
             # planar detour never explodes to 80-140mm just to avoid using 2 vias.
+            # For ACC nets on T-topology/Star, also match DDR_CK's per-DRAM via parity so
+            # CK and ACC share the same +21ps via z-delay branch and close SK-3 (<=10ps).
             if (
                 tree.nodes[u_id].kind == "steiner_branch"
                 and len(out_edges) == 2
@@ -369,6 +371,32 @@ class PathFinderRouter:
                 max_len0 = 1.65 * man0 + 8.0
                 max_len1 = 1.65 * man1 + 8.0
 
+                # Determine which DRAM branch DDR_CK placed vias on (if CK is already routed)
+                ck_via_dram: Optional[str] = None
+                if (
+                    spec.signal_class == SignalClass.DDR_ACC
+                    and tree.topology_mode in {"t_topology", "star"}
+                    and self.board.ddr_groups.clock_pairs
+                ):
+                    ck_pid = self.board.ddr_groups.clock_pairs[0].pos_net_id
+                    ck_segs = kernel.get_net_segments(ck_pid)
+                    ck_vias = kernel.get_net_vias(ck_pid)
+                    if ck_segs and ck_vias:
+                        from ..length_tune.delay_model import DelayModel
+
+                        ck_ft = DelayModel(self.config).compute_net_flight_time(
+                            self.board, ck_pid, ck_segs, (), ck_vias
+                        )
+                        ref0 = tree.nodes[e0.child_id].footprint_ref
+                        ref1 = tree.nodes[e1.child_id].footprint_ref
+                        if ref0 in ck_ft.branches and ref1 in ck_ft.branches:
+                            v0 = ck_ft.branches[ref0].via_count
+                            v1 = ck_ft.branches[ref1].via_count
+                            if v0 > v1:
+                                ck_via_dram = ref0
+                            elif v1 > v0:
+                                ck_via_dram = ref1
+
                 best_pair = None  # (score, segs_list, vias_list, new_vias_used, child_order)
                 for (ea, pa, la, lim_a, eb, pb, lb, lim_b) in (
                     (e0, p0, l0, max_len0, e1, p1, l1, max_len1),
@@ -380,7 +408,18 @@ class PathFinderRouter:
                     rb = _route_one_edge(u_pos, u_lyr, pb, lb, ra.vias_used, max_vias)
                     if not rb.success:
                         continue
-                    score = ra.length_mm + rb.length_mm + 2.0 * abs(ra.length_mm - rb.length_mm)
+                    via_parity_pen = 0.0
+                    if ck_via_dram is not None:
+                        eb_ref = tree.nodes[eb.child_id].footprint_ref
+                        rb_used_vias = len(rb.vias) > 0
+                        if rb_used_vias and eb_ref != ck_via_dram:
+                            via_parity_pen = 35.0
+                    score = (
+                        ra.length_mm
+                        + rb.length_mm
+                        + 2.0 * abs(ra.length_mm - rb.length_mm)
+                        + via_parity_pen
+                    )
                     if best_pair is None or score < best_pair[0]:
                         best_pair = (
                             score,
@@ -587,13 +626,30 @@ class PathFinderRouter:
             self._bump_history(history_grid, violations)
             present_factor = 1.0 + 0.5 * (1.35**it)
 
-            # Identify units involved in violations or currently unrouted
+            # Identify units involved in violations or currently unrouted.
+            # Protect the highest-priority DDR_CK pair from being ripped up by lower-priority
+            # SE collisions on early iterations so CK keeps its clean, coupled 0/2-via geometry.
+            ck_unit_indices = {
+                idx
+                for idx, (_, knd, dp) in enumerate(units)
+                if knd == "diff_pair" and dp is not None and dp.signal_class == SignalClass.DDR_CK
+            }
             rip_unit_indices: Set[int] = set()
             for v in violations:
-                if v.net_a in net_to_unit:
-                    rip_unit_indices.add(net_to_unit[v.net_a])
-                if v.net_b in net_to_unit:
-                    rip_unit_indices.add(net_to_unit[v.net_b])
+                ua = net_to_unit.get(v.net_a)
+                ub = net_to_unit.get(v.net_b)
+                if (
+                    it < max(3, self.max_iterations // 2)
+                    and ua is not None
+                    and ub is not None
+                    and (ua in ck_unit_indices) != (ub in ck_unit_indices)
+                ):
+                    rip_unit_indices.add(ub if ua in ck_unit_indices else ua)
+                    continue
+                if ua is not None:
+                    rip_unit_indices.add(ua)
+                if ub is not None:
+                    rip_unit_indices.add(ub)
             for nid in unrouted:
                 if nid in net_to_unit:
                     rip_unit_indices.add(net_to_unit[nid])
@@ -614,6 +670,11 @@ class PathFinderRouter:
                         t_pts.append(pt)
                     for other_nid, segs in list(kernel._net_segments.items()):
                         if other_nid == nid or other_nid not in net_to_unit:
+                            continue
+                        if (
+                            it < max(3, self.max_iterations // 2)
+                            and net_to_unit[other_nid] in ck_unit_indices
+                        ):
                             continue
                         if any(
                             min(s.start.distance_to(tp), s.end.distance_to(tp), s.midpoint.distance_to(tp)) <= 2.5
