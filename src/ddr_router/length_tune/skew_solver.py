@@ -637,6 +637,48 @@ class SkewSolver:
                             delta_ck,
                             f"hop:{dref}",
                         )
+                        # If exclusive hop couldn't absorb the CK shortfall (e.g. decoupled B.Cu
+                        # bridge on U3 branch), raise CK's shared trunk and re-match earlier hops.
+                        ck_after = _ck_delay(dref)
+                        if (
+                            hop_idx > 0
+                            and ck_after is not None
+                            and (t_target - ck_after) > 3.0 * se_tol_ps
+                        ):
+                            trunk_p = hops_p.get(present_drams[0], [])
+                            trunk_n = hops_n.get(present_drams[0], [])
+                            rem_ck = t_target - ck_after
+                            _tune_diff_pair(
+                                ck_pair,
+                                trunk_p,
+                                trunk_n,
+                                rem_ck,
+                                f"hop_trunk:{dref}",
+                            )
+                            # Re-tune ACC nets on earlier DRAM hops using EXCLUSIVE branch segments
+                            # so we don't also lengthen their shared trunk into `dref`!
+                            for prev_dref in present_drams[:hop_idx]:
+                                prev_ck = _ck_delay(prev_dref)
+                                if prev_ck is None:
+                                    continue
+                                for nid in acc_ids:
+                                    ft = _net_ft(nid)
+                                    ad_prev = ft.delay_to(prev_dref)
+                                    if ad_prev is not None and (prev_ck - ad_prev) > se_tol_ps * 0.5:
+                                        excl_a = ft.exclusive_branch_segment_indices(
+                                            prev_dref, present_drams
+                                        )
+                                        if not excl_a:
+                                            hops_a = ft.flyby_hop_segment_indices(
+                                                present_drams, vtt_refs=_find_vtt_refs(board, ft, cfg)
+                                            )
+                                            excl_a = hops_a.get(prev_dref, [])
+                                        _tune_se_net(
+                                            nid,
+                                            excl_a,
+                                            prev_ck - ad_prev,
+                                            f"hop_rebalance:{prev_dref}",
+                                        )
 
                 ck_actual = _ck_delay(dref)
                 hop_ref_ps = ck_actual if ck_actual is not None else t_target

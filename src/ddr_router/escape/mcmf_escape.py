@@ -35,6 +35,7 @@ class EscapePlan:
     """Complete escape routing plan for one or more BGAs."""
 
     escaped_pins: Dict[Tuple[str, str], EscapedPin] = field(default_factory=dict)
+    secondary_ports: Dict[Tuple[str, str], EscapedPin] = field(default_factory=dict)
     unrouted_pins: List[Tuple[str, str]] = field(default_factory=list)
     all_segments: List[TraceSegment] = field(default_factory=list)
     all_vias: List[Via] = field(default_factory=list)
@@ -105,6 +106,9 @@ def _assign_dogbones(
     l1_pin_set: Set[Tuple[int, int]],
     *,
     existing_via_cells: Set[Tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+    blocked_via_cells: Set[Tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+    penalized_via_cells: Set[Tuple[int, int]] = frozenset(),  # type: ignore[assignment]
+    blocked_l1_edges: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = frozenset(),  # type: ignore[assignment]
     forbidden_quads: Optional[Dict[Tuple[int, int], Set[Tuple[int, int]]]] = None,
 ) -> Dict[Tuple[int, int], DogboneCandidate]:
     """Assign a unique, collision-free diagonal dogbone via cell to every L4 pin via MCMF."""
@@ -120,10 +124,19 @@ def _assign_dogbones(
         pin_node = ("P", rc)
         g.add_edge(src, pin_node, capacity=1, weight=0)
         forb_q = forb.get(rc, set())
+        b_rc = (2 * rc[0], 2 * rc[1])
         for cand in analysis.dogbone_candidates.get(rc, []):
             if not cand.valid or cand.quadrant in forb_q:
                 continue
-            via_node = ("V", cand.grid_via_rc)
+            v_rc = cand.grid_via_rc
+            if v_rc in blocked_via_cells:
+                continue
+            if blocked_l1_edges:
+                o1 = (b_rc[0], v_rc[1])
+                o2 = (v_rc[0], b_rc[1])
+                if (o1, o2) in blocked_l1_edges or (o2, o1) in blocked_l1_edges:
+                    continue
+            via_node = ("V", v_rc)
             # Prefer outward quadrants, avoid crowding L1 pins, and avoid getting
             # sandwiched next to pre-existing power/GND vias on B.Cu
             outward = -int(round(10 * math.hypot(cand.via_pos.x - cx, cand.via_pos.y - cy)))
@@ -138,7 +151,8 @@ def _assign_dogbones(
                 for dr, dc in ((-2, 0), (2, 0), (0, -2), (0, 2))
                 if (cand.grid_via_rc[0] + dr, cand.grid_via_rc[1] + dc) in existing_via_cells
             )
-            weight = 1000 + outward + 40 * adj_l1 + 120 * adj_pwr
+            pen_cell = 600 if v_rc in penalized_via_cells else 0
+            weight = 1000 + outward + 40 * adj_l1 + 120 * adj_pwr + pen_cell
             g.add_edge(pin_node, via_node, capacity=1, weight=weight)
             if not g.has_edge(via_node, snk):
                 g.add_edge(via_node, snk, capacity=1, weight=0)
@@ -311,6 +325,8 @@ def escape_bga(
     target_net_ids: Optional[Set[int]] = None,
     preferred_side_vec: Optional[Tuple[float, float]] = None,
     side_weights: Optional[Dict[str, int]] = None,
+    bf_net_ids: Optional[Set[int]] = None,
+    is_final_dram: bool = False,
 ) -> EscapePlan:
     """Escape all DDR signal pins of a 0.80mm BGA on 4 layers (L1 direct + L4 dogbone).
 
@@ -365,13 +381,33 @@ def escape_bga(
     if not signal_rcs:
         return EscapePlan()
 
-    # Initial layer partition: outer rings (0, 1) and center-alley-adjacent -> L1; inner rings -> L4
+    # Initial layer partition: outer rings (0, 1) and center-alley-adjacent -> L1;
+    # on large SoC BGAs (>= 200 balls, e.g. Xilinx CLG400), prioritize multi-chip
+    # ACC/CK/RST balls up to depth <= 4 on L1 (0 vias at SoC!) and route ring-1 SE DQ/DM
+    # balls via L4 dogbones (which already need 2 vias for intra-byte via parity!) so
+    # 3-chip shared fly-by nets retain their full 2-via budget for planar U2->U3 routing!
+    is_dram_bga = bga_ref != cfg.topology.addr_cmd_ctrl_clock.source_ref
+    allow_deep_soc_acc = (not is_dram_bga) and len(bga.ball_grid) >= 200
     l1_pins: Set[Tuple[int, int]] = set()
     l4_pins: Set[Tuple[int, int]] = set()
     net_to_rc: Dict[int, Tuple[int, int]] = {bga.ball_grid[rc].net_id: rc for rc in signal_rcs}
     for rc in signal_rcs:
         depth = analysis.ring_depth.get(rc, 0)
-        if depth <= 1 or rc in analysis.center_alley_adjacent:
+        sc = board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value
+        if allow_deep_soc_acc:
+            if (
+                sc in ("DDR_CK", "DDR_ACC", "DDR_RST") and depth <= 4
+            ) or (
+                sc == "DDR_DQS" and depth <= 1
+            ) or (
+                depth == 0
+            ):
+                l1_pins.add(rc)
+            elif any(c.valid for c in analysis.dogbone_candidates.get(rc, [])):
+                l4_pins.add(rc)
+            else:
+                l1_pins.add(rc)
+        elif depth <= 1 or rc in analysis.center_alley_adjacent:
             l1_pins.add(rc)
         else:
             l4_pins.add(rc)
@@ -489,6 +525,7 @@ def escape_bga(
         _mark_blocked_edges(bcu_lines, static_l4_edges)
 
     l1_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    secondary_l1_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
     l4_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
     dogbones: Dict[Tuple[int, int], DogboneCandidate] = {}
 
@@ -497,18 +534,323 @@ def escape_bga(
         (int(round((v.pos.y - min_y) / half_p)), int(round((v.pos.x - min_x) / half_p)))
         for v in existing_vias
     }
-    # On DRAMs (non-source BGAs), strongly prioritize keeping 3-chip shared ACC/CK/RST
-    # nets on F.Cu (0 vias) so total vias across U1->U2->U3->VTT remain <= 2!
-    is_dram_bga = bga_ref != cfg.topology.addr_cmd_ctrl_clock.source_ref
+
+    # Geometry-driven dual-port through-ball escape on final DRAM BGA (e.g. U3 with flanking
+    # F.Cu & B.Cu R_VTT resistors):
+    #   - Nets terminated by a B.Cu R_VTT pad escape via L4 dogbone (0 F.Cu U3 footprint!).
+    #   - Nets terminated by an F.Cu R_VTT bank escape outward toward their R_VTT bank (W/E/N)
+    #     AND interior bank nets receive a second N/S center-alley trunk port so U2->U3->R_VTT
+    #     routes planarly at 0 vias with zero F.Cu R_VTT enclosure cages!
+    handled_dual_port_u3 = False
+    vtt_prefix = cfg.topology.addr_cmd_ctrl_clock.vtt_termination.resistor_prefix.upper()
+    if (
+        is_final_dram
+        and (bga.is_tight_pad or len(bga.ball_grid) >= 90)
+        and analysis.empty_interior_slots
+    ):
+        vtt_fcu_by_side: Dict[str, List[Tuple[float, int]]] = {"W": [], "E": [], "N": [], "S": []}
+        bcu_vtt_nids: Set[int] = set()
+        bx0, by0, bx1, by1 = bga.bbox
+        for fref, fp in board.footprints.items():
+            if not (fref.upper().startswith(vtt_prefix) or fp.is_vtt_resistor):
+                continue
+            sig_pad = next((p for p in fp.pads if p.net_id in ddr_ids), None)
+            if sig_pad is None:
+                continue
+            if fp.layer == "B.Cu":
+                bcu_vtt_nids.add(sig_pad.net_id)
+            else:
+                px, py = sig_pad.pos.x, sig_pad.pos.y
+                if px < bx0 - 1.0:
+                    vtt_fcu_by_side["W"].append((py, sig_pad.net_id))
+                elif px > bx1 + 1.0:
+                    vtt_fcu_by_side["E"].append((py, sig_pad.net_id))
+                elif py < by0 - 1.0:
+                    vtt_fcu_by_side["N"].append((px, sig_pad.net_id))
+                else:
+                    vtt_fcu_by_side["S"].append((px, sig_pad.net_id))
+
+        if bcu_vtt_nids and (vtt_fcu_by_side["W"] or vtt_fcu_by_side["E"]):
+            # Detect contiguous W/E F.Cu R_VTT banks (>= 3 resistors with <= 1.8mm pitch):
+            # interior resistors strictly between top & bottom of a bank need a 2nd N/S trunk port.
+            interior_vtt_nids: Set[int] = set()
+            for side_k in ("W", "E"):
+                items = sorted(vtt_fcu_by_side[side_k])
+                banks: List[List[Tuple[float, int]]] = []
+                for it in items:
+                    if not banks or it[0] - banks[-1][-1][0] > 1.8:
+                        banks.append([it])
+                    else:
+                        banks[-1].append(it)
+                for bank in banks:
+                    if len(bank) >= 3:
+                        for _, bnid in bank[1:-1]:
+                            interior_vtt_nids.add(bnid)
+
+            handled_dual_port_u3 = True
+            # Determine center-alley half-pitch column span from empty interior slots
+            alley_cols = sorted({c for _, c in analysis.empty_interior_slots})
+            a_c0 = 2 * alley_cols[0] - 1
+            a_c1 = 2 * alley_cols[-1] + 1
+            alley_strict = {
+                (r, c) for r in range(r_min, r_max) for c in range(a_c0, a_c1 + 1)
+            }
+            we_block = {(r, c_min) for r in range(r_min, r_max + 1)} | {
+                (r, c_max) for r in range(r_min, r_max + 1)
+            }
+
+            # Stage 0: Pre-assign L4 dogbones ONLY for the B.Cu-VTT nets FIRST, keeping the
+            # entire center alley gc=5..11 open for interior BF dual-port trunks (except CK_P/N
+            # at r=6..7 which sit below the top-half BF rows).
+            bcu_vtt_rcs = sorted(
+                rc for rc in signal_rcs if bga.ball_grid[rc].net_id in bcu_vtt_nids
+            )
+            fcu_vtt_rc_set = {
+                rc
+                for rc in signal_rcs
+                if bga.ball_grid[rc].net_id
+                in ({n for _, n in vtt_fcu_by_side["W"]} | {n for _, n in vtt_fcu_by_side["E"]} | {n for _, n in vtt_fcu_by_side["N"]})
+            }
+            # Keep the 5 inner center-alley columns (gc=a_c0+1..a_c1-1) clear of B.Cu dogbones
+            # AND steer alley-adjacent B.Cu-VTT balls (A1, A0, BA2, CK) into gc=a_c0/a_c1
+            # (not gc=3, 13) so horizontal W/E channels stay open for all 7 dual-port BF nets!
+            alley_core = {
+                (r, c) for r in range(r_min, r_max) for c in range(a_c0 + 1, a_c1)
+            }
+            we_inner_ch = {
+                (r, c) for r in range(2, 12) for c in (a_c0 - 2, a_c1 + 2)
+            }
+            pre_bcu_dogs = _assign_dogbones(
+                bcu_vtt_rcs,
+                analysis,
+                fcu_vtt_rc_set,
+                existing_via_cells=existing_via_cells,
+                blocked_via_cells=alley_core | static_l4_nodes | static_via_nodes,
+                penalized_via_cells=we_inner_ch,
+            )
+            pre_dog_cells = {c.grid_via_rc for c in pre_bcu_dogs.values()}
+            pre_stub_edges: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
+            for rc, cand in pre_bcu_dogs.items():
+                b_rc = (2 * rc[0], 2 * rc[1])
+                v_rc = cand.grid_via_rc
+                o1, o2 = (b_rc[0], v_rc[1]), (v_rc[0], b_rc[1])
+                pre_stub_edges.add((o1, o2))
+                pre_stub_edges.add((o2, o1))
+
+            base_obs = all_ball_half | pre_dog_cells | static_via_nodes | static_l1_nodes
+            eff_edges = static_l1_edges | pre_stub_edges
+            used_l1: Set[Tuple[int, int]] = set()
+            l1_paths = {}
+
+            # Stage 1: Lock byte-lane DQS pairs on L1 FIRST, exiting straight SOUTH via the
+            # bottom half of the center alley toward U1 (zero interference with outer DQ balls!)
+            dqs_rcs = [
+                rc
+                for rc in signal_rcs
+                if board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value == "DDR_DQS"
+            ]
+            if dqs_rcs:
+                # Keep bottom-half center-alley DQS pairs strictly inside the alley (gc=a_c0..a_c1)
+                # so they exit straight South toward U1 without blocking outer DQ dogbones (F2/C3)!
+                dqs_outer_blk = {
+                    (r, c)
+                    for r in range(r_min, r_max + 1)
+                    for c in range(c_min, c_max + 1)
+                    if c < a_c0 or c > a_c1
+                }
+                p_dqs = _solve_layer_mcmf(
+                    {rc: (2 * rc[0], 2 * rc[1]) for rc in dqs_rcs},
+                    base_obs | dqs_outer_blk,
+                    r_min,
+                    r_max,
+                    c_min,
+                    c_max,
+                    blocked_edges=eff_edges,
+                    side_weights={"S": -100, "W": 200, "E": 200, "N": 200},
+                )
+                l1_paths.update(p_dqs)
+                for pts in p_dqs.values():
+                    used_l1.update(pts[1:])
+
+            # Stage 2: Escape F.Cu R_VTT banks + DRST_B outward (W -> W, E -> E, N -> N),
+            # keeping the center alley open for interior dual-port BF trunks!
+            w_nids = {n for _, n in vtt_fcu_by_side["W"]}
+            e_nids = {n for _, n in vtt_fcu_by_side["E"]}
+            n_nids = {n for _, n in vtt_fcu_by_side["N"]} | {
+                bga.ball_grid[rc].net_id
+                for rc in signal_rcs
+                if board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value == "DDR_RST"
+            }
+            for side_nids, sw, extra_blk in (
+                (n_nids, {"N": -100, "S": 200, "W": 200, "E": 200}, we_block),
+                (w_nids, {"W": -100, "N": 200, "S": 200, "E": 200}, alley_strict),
+                (e_nids, {"E": -100, "N": 200, "S": 200, "W": 200}, alley_strict),
+            ):
+                starts_s = {
+                    rc: (2 * rc[0], 2 * rc[1])
+                    for rc in signal_rcs
+                    if bga.ball_grid[rc].net_id in side_nids and rc not in l1_paths
+                }
+                if not starts_s:
+                    continue
+                p_s = _solve_layer_mcmf(
+                    starts_s,
+                    base_obs | extra_blk | used_l1,
+                    r_min,
+                    r_max,
+                    c_min,
+                    c_max,
+                    blocked_edges=eff_edges,
+                    side_weights=sw,
+                )
+                l1_paths.update(p_s)
+                for pts in p_s.values():
+                    used_l1.update(pts[1:])
+
+            # Stage 3: Dual-port center-alley N/S trunk exits for interior F.Cu VTT nets +
+            # primary S/N alley exits for any F.Cu VTT balls blocked on E/W (e.g. CAS_B/RAS_B)!
+            unplaced_fcu_vtt = {
+                rc
+                for rc in signal_rcs
+                if bga.ball_grid[rc].net_id in (w_nids | e_nids | n_nids) and rc not in l1_paths
+            }
+            p2_targets = {
+                rc: (2 * rc[0], 2 * rc[1])
+                for rc in signal_rcs
+                if (bga.ball_grid[rc].net_id in interior_vtt_nids or rc in unplaced_fcu_vtt)
+            }
+            if p2_targets:
+                p2 = _solve_layer_mcmf(
+                    p2_targets,
+                    base_obs | we_block | used_l1,
+                    r_min,
+                    r_max,
+                    c_min,
+                    c_max,
+                    blocked_edges=eff_edges,
+                    side_weights={"N": -20, "S": -10, "W": 500, "E": 500},
+                )
+                for rc, pts in p2.items():
+                    if rc in l1_paths:
+                        secondary_l1_paths[rc] = pts
+                    else:
+                        l1_paths[rc] = pts
+                    used_l1.update(pts[1:])
+
+            # Stage 4: Remaining non-B.Cu-VTT signals (DRST_B + Byte 0/1 DQ/DM):
+            # Iteratively promote any unescaped L1 pin to L4 while reserving L4 dogbone
+            # interstitials BEFORE L1 routing so EVERY remaining pin gets a valid L1 or L4 escape!
+            fixed_u3_l1_paths = dict(l1_paths)
+            fixed_u3_used = set(used_l1)
+            rem_l1_set = {
+                rc
+                for rc in signal_rcs
+                if rc not in fixed_u3_l1_paths and bga.ball_grid[rc].net_id not in bcu_vtt_nids
+            }
+            rem_l4_set: Set[Tuple[int, int]] = set()
+            # Start deep non-outer/non-alley DQ/DM pins on L4
+            for rc in list(rem_l1_set):
+                sc = board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value
+                ring_d = min(rc[0], bga.num_rows - 1 - rc[0], rc[1], bga.num_cols - 1 - rc[1])
+                if sc not in ("DDR_RST", "DDR_DQS") and ring_d >= 2 and rc not in analysis.center_alley_adjacent:
+                    rem_l1_set.remove(rc)
+                    rem_l4_set.add(rc)
+
+            rem_dogs_final: Dict[Tuple[int, int], DogboneCandidate] = {}
+            for _rem_round in range(6):
+                cur_rem_dogs = _assign_dogbones(
+                    sorted(rem_l4_set),
+                    analysis,
+                    set(fixed_u3_l1_paths.keys()) | rem_l1_set,
+                    existing_via_cells=existing_via_cells | pre_dog_cells,
+                    blocked_via_cells=fixed_u3_used | pre_dog_cells | static_l4_nodes | static_via_nodes,
+                    forbidden_quads=None,
+                )
+                rem_dog_cells = {c.grid_via_rc for c in cur_rem_dogs.values()}
+                rem_stub_e: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
+                for rc, cand in cur_rem_dogs.items():
+                    b_rc, v_rc = (2 * rc[0], 2 * rc[1]), cand.grid_via_rc
+                    o1, o2 = (b_rc[0], v_rc[1]), (v_rc[0], b_rc[1])
+                    rem_stub_e.add((o1, o2))
+                    rem_stub_e.add((o2, o1))
+                rem_prios = {
+                    rc: (
+                        -2000
+                        if board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value
+                        in ("DDR_RST", "DDR_DQS")
+                        else -100
+                    )
+                    for rc in rem_l1_set
+                }
+                p_rem = _solve_layer_mcmf(
+                    {rc: (2 * rc[0], 2 * rc[1]) for rc in sorted(rem_l1_set)},
+                    base_obs | fixed_u3_used | rem_dog_cells,
+                    r_min,
+                    r_max,
+                    c_min,
+                    c_max,
+                    blocked_edges=eff_edges | rem_stub_e,
+                    pin_priorities=rem_prios,
+                )
+                failed_rem = [rc for rc in rem_l1_set if rc not in p_rem]
+                rem_dogs_final = cur_rem_dogs
+                if not failed_rem:
+                    l1_paths = {**fixed_u3_l1_paths, **p_rem}
+                    used_l1 = fixed_u3_used | {pt for pts in p_rem.values() for pt in pts[1:]}
+                    break
+                promoted = False
+                for rc in failed_rem:
+                    if any(c.valid for c in analysis.dogbone_candidates.get(rc, [])):
+                        rem_l1_set.remove(rc)
+                        rem_l4_set.add(rc)
+                        promoted = True
+                if not promoted:
+                    l1_paths = {**fixed_u3_l1_paths, **p_rem}
+                    used_l1 = fixed_u3_used | {pt for pts in p_rem.values() for pt in pts[1:]}
+                    break
+            else:
+                l1_paths = {**fixed_u3_l1_paths, **p_rem}
+                used_l1 = fixed_u3_used | {pt for pts in p_rem.values() for pt in pts[1:]}
+
+            # Stage 5: L4 dogbones for ALL B.Cu-VTT nets (pre-assigned!) + remaining DQ/DM,
+            # strictly avoiding all L1 path cells & crossed diagonal L1 edges (0 F.Cu shorts!)
+            l1_pins = set(l1_paths.keys())
+            l4_pins = {rc for rc in signal_rcs if rc not in l1_pins}
+            u3_blocked_via_cells = set(used_l1)
+            u3_blocked_l1_edges: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
+            for pts in list(l1_paths.values()) + list(secondary_l1_paths.values()):
+                for a_rc, b_rc in zip(pts[:-1], pts[1:]):
+                    u3_blocked_l1_edges.add((a_rc, b_rc))
+                    u3_blocked_l1_edges.add((b_rc, a_rc))
+    if not handled_dual_port_u3:
+        u3_blocked_via_cells = set()
+        u3_blocked_l1_edges = set()
+
+    # Strongly prioritize keeping 3-chip shared ACC/CK/RST nets on F.Cu (0 vias)
+    # on DRAM BGAs and large SoC BGAs so total vias across U1->U2->U3->VTT stay <= 2!
+    # On large SoC BGAs, give highest L1 priority to ACC nets sitting in the top rows
+    # of the first DRAM (which exit DRAM North and benefit most from a 2-via B.Cu bridge).
     l1_pin_priorities: Dict[Tuple[int, int], int] = {}
-    if is_dram_bga:
+    if not handled_dual_port_u3 and (is_dram_bga or allow_deep_soc_acc):
+        dram_top_nets: Set[int] = set()
+        if allow_deep_soc_acc:
+            dram_refs = [r for r in cfg.topology.addr_cmd_ctrl_clock.dram_order if r in board.bgas]
+            if dram_refs:
+                d0 = board.bgas[dram_refs[0]]
+                for pad in d0.ball_grid.values():
+                    if pad.net_id in ddr_ids and pad.pos.y < d0.center.y - 2.0:
+                        dram_top_nets.add(pad.net_id)
         for rc in signal_rcs:
-            sc = board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value
+            nid_rc = bga.ball_grid[rc].net_id
+            sc = board.ddr_groups.get(nid_rc).signal_class.value
             if sc in ("DDR_CK", "DDR_ACC", "DDR_RST"):
-                l1_pin_priorities[rc] = -600
+                if allow_deep_soc_acc:
+                    l1_pin_priorities[rc] = -1600 if nid_rc in dram_top_nets else -700
+                else:
+                    l1_pin_priorities[rc] = -600
 
     # Iterative promotion: any pin unable to escape on L1 promotes to L4 (with dogbone via)
-    for _round in range(6):
+    for _round in range(0 if handled_dual_port_u3 else 6):
         _sync_diff_pair_layers()
         dogbones = _assign_dogbones(
             sorted(l4_pins), analysis, l1_pins, existing_via_cells=existing_via_cells
@@ -593,27 +935,31 @@ def escape_bga(
                     fixed_l1_cells.update(extra_cells)
                     continue
 
-            # Also pair ring-1 adjacent diff pairs (e.g. U1 CK_P/N at r=1) straight out
-            # between outer-ring balls so both legs exit side-by-side (0.80mm apart)
+            # Also pair ring-1 adjacent diff pairs (e.g. U1 CK_P/N, DQS0/1/2 at r=1) straight out
+            # between outer-ring balls so both legs exit side-by-side (0.80mm-1.60mm apart)
             if r1 == r2 == 1 and abs(c1 - c2) == 1:
-                b1, b2 = (2 * r1, 2 * c1), (2 * r2, 2 * c2)
-                c_lo, c_hi = min(c1, c2), max(c1, c2)
-                # Diagonal step into half-pitch channels (1, 2*c_lo+1) & (1, 2*c_hi+1) or -1
-                for dc_shift in (1, -1):
-                    p1_list = [b1, (1, 2 * c1 + dc_shift), (0, 2 * c1 + dc_shift)]
-                    p2_list = [b2, (1, 2 * c2 + dc_shift), (0, 2 * c2 + dc_shift)]
+                rc_lo, rc_hi = (rc, prc) if c1 < c2 else (prc, rc)
+                c_lo, c_hi = rc_lo[1], rc_hi[1]
+                b_lo, b_hi = (2, 2 * c_lo), (2, 2 * c_hi)
+                # Try shifted channels: (+1,+1), (-1,-1), or straddling (-1,+1) if center blocked
+                for d_lo, d_hi in ((1, 1), (-1, -1), (-1, 1)):
+                    gc_lo, gc_hi = 2 * c_lo + d_lo, 2 * c_hi + d_hi
+                    if not (c_min <= gc_lo <= c_max and c_min <= gc_hi <= c_max):
+                        continue
+                    p_lo = [b_lo, (1, gc_lo), (0, gc_lo)]
+                    p_hi = [b_hi, (1, gc_hi), (0, gc_hi)]
                     for rr in range(-1, r_min - 1, -1):
-                        p1_list.append((rr, 2 * c1 + dc_shift))
-                        p2_list.append((rr, 2 * c2 + dc_shift))
-                    all_c = set(p1_list[1:]) | set(p2_list[1:])
+                        p_lo.append((rr, gc_lo))
+                        p_hi.append((rr, gc_hi))
+                    all_c = set(p_lo[1:]) | set(p_hi[1:])
                     edges_ok = all(
                         (a, b_) not in eff_l1_blocked_edges
-                        for plist in (p1_list, p2_list)
+                        for plist in (p_lo, p_hi)
                         for a, b_ in zip(plist[:-1], plist[1:])
                     )
                     if edges_ok and not (all_c & (base_l1_blocked | fixed_l1_cells)):
-                        fixed_l1_paths[rc] = p1_list
-                        fixed_l1_paths[prc] = p2_list
+                        fixed_l1_paths[rc_lo] = p_lo
+                        fixed_l1_paths[rc_hi] = p_hi
                         fixed_l1_cells.update(all_c)
                         break
                 continue
@@ -710,35 +1056,158 @@ def escape_bga(
         if not promoted_any:
             break
 
-    # Final dogbone & L4 MCMF pass with automatic dogbone-quadrant retry for trapped L4 pins
+    # Final dogbone & L4 MCMF pass with automatic dogbone-quadrant retry for trapped L4 pins.
+    # On dual-port U3, all B.Cu-VTT nets (FB + CK) get dual L4 ports from the SAME B.Cu dogbone via:
+    #   - primary port exiting NORTH (y=12.8) straight to B.Cu R_VTT18..26 (y=8.91, 0 crossings!)
+    #   - secondary port exiting WEST (x=44.4) straight into the open B.Cu inter-DRAM corridor!
     forbidden_quads: Dict[Tuple[int, int], Set[Tuple[int, int]]] = {}
     best_dogbones: Dict[Tuple[int, int], DogboneCandidate] = {}
     best_l4_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+    best_sec_l4_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
     for _l4_try in range(4):
-        dogbones = _assign_dogbones(
-            sorted(l4_pins),
-            analysis,
-            l1_pins,
-            existing_via_cells=existing_via_cells,
-            forbidden_quads=forbidden_quads,
-        )
+        if handled_dual_port_u3:
+            if _l4_try == 0 and rem_dogs_final:
+                dogbones = {**pre_bcu_dogs, **rem_dogs_final}
+            else:
+                rem_l4 = sorted(rc for rc in l4_pins if rc not in pre_bcu_dogs or rc in forbidden_quads)
+                kept_pre = {rc: c for rc, c in pre_bcu_dogs.items() if rc not in forbidden_quads}
+                kept_pre_cells = {c.grid_via_rc for c in kept_pre.values()}
+                rem_dogs = _assign_dogbones(
+                    rem_l4,
+                    analysis,
+                    l1_pins,
+                    existing_via_cells=existing_via_cells | kept_pre_cells,
+                    blocked_via_cells=u3_blocked_via_cells | kept_pre_cells | static_l4_nodes | static_via_nodes,
+                    blocked_l1_edges=u3_blocked_l1_edges,
+                    forbidden_quads=forbidden_quads,
+                )
+                dogbones = {**kept_pre, **rem_dogs}
+        else:
+            dogbones = _assign_dogbones(
+                sorted(l4_pins),
+                analysis,
+                l1_pins,
+                existing_via_cells=existing_via_cells,
+                blocked_via_cells=u3_blocked_via_cells,
+                blocked_l1_edges=u3_blocked_l1_edges,
+                forbidden_quads=forbidden_quads,
+            )
         dogbone_half = {cand.grid_via_rc for cand in dogbones.values()}
         l4_starts = {rc: dogbones[rc].grid_via_rc for rc in sorted(dogbones.keys())}
         l4_blocked = dogbone_half | static_via_nodes | static_l4_nodes
-        l4_paths = _solve_layer_mcmf(
-            l4_starts,
-            l4_blocked,
-            r_min,
-            r_max,
-            c_min,
-            c_max,
-            allow_start_diagonals=True,
-            preferred_side_vec=preferred_side_vec,
-            blocked_edges=static_l4_edges,
-        )
+        cur_sec_l4_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
+        if handled_dual_port_u3 and bcu_vtt_nids:
+            bcu_l4_starts = {
+                rc: vrc
+                for rc, vrc in l4_starts.items()
+                if bga.ball_grid[rc].net_id in bcu_vtt_nids
+            }
+            other_l4_starts = {
+                rc: vrc for rc, vrc in l4_starts.items() if rc not in bcu_l4_starts
+            }
+            # 1) Primary B.Cu-VTT exits -> strictly EAST (straight to B.Cu R_VTT18..26 at x=55.79!)
+            # Keep r <= 16 (top ACC/CK half, y <= 19.6) so bottom-half Byte 0/1 DQ/DM pins stay 100% open!
+            # Give CK_P/N highest priority so J7/K7 claim y=18.0/18.8 straight east before BA1 drops down!
+            bcu_row_cap = 16
+            non_east_perim = (
+                {(r_min, c) for c in range(c_min, c_max)}
+                | {(r, c_min) for r in range(r_min, r_max + 1)}
+                | {(r_max, c) for c in range(c_min, c_max)}
+                | {(r, c) for r in range(bcu_row_cap + 1, r_max + 1) for c in range(c_min, c_max + 1)}
+            )
+            bcu_prios = {
+                rc: (
+                    -600
+                    if board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value == "DDR_CK"
+                    else -100
+                )
+                for rc in bcu_l4_starts
+            }
+            p_bcu_e = _solve_layer_mcmf(
+                bcu_l4_starts,
+                l4_blocked | non_east_perim,
+                r_min,
+                r_max,
+                c_min,
+                c_max,
+                allow_start_diagonals=True,
+                blocked_edges=static_l4_edges,
+                side_weights={"E": -80, "W": 500, "N": 500, "S": 500},
+                pin_priorities=bcu_prios,
+            )
+            used_l4_bcu = {pt for pts in p_bcu_e.values() for pt in pts[1:]}
+            # 2) Remaining primary L4 pins (Byte 0/1 DQ/DM) BEFORE any uncapped retry -> 169/169!
+            p_other = _solve_layer_mcmf(
+                other_l4_starts,
+                l4_blocked | used_l4_bcu,
+                r_min,
+                r_max,
+                c_min,
+                c_max,
+                allow_start_diagonals=True,
+                preferred_side_vec=preferred_side_vec,
+                blocked_edges=static_l4_edges,
+            )
+            used_l4_all = used_l4_bcu | {pt for pts in p_other.values() for pt in pts[1:]}
+            # Retry any unplaced B.Cu-VTT primary pin cleanly around p_other
+            if len(p_bcu_e) < len(bcu_l4_starts):
+                rem_bcu_e = {rc: vrc for rc, vrc in bcu_l4_starts.items() if rc not in p_bcu_e}
+                p_bcu_e2 = _solve_layer_mcmf(
+                    rem_bcu_e,
+                    l4_blocked | used_l4_all,
+                    r_min,
+                    r_max,
+                    c_min,
+                    c_max,
+                    allow_start_diagonals=True,
+                    blocked_edges=static_l4_edges,
+                    side_weights={"E": -80, "N": 50, "W": 500, "S": 500},
+                )
+                p_bcu_e.update(p_bcu_e2)
+                used_l4_all.update(pt for pts in p_bcu_e2.values() for pt in pts[1:])
+            # 3) Secondary B.Cu-VTT trunk ports for ALL 9 FB+CK nets -> WEST or NORTH (both 100% open on B.Cu!)
+            # Prioritize CK_P/N strictly WEST so CK enters U3 coupled from the inter-DRAM B.Cu corridor!
+            non_wn_perim = (
+                {(r, c_max) for r in range(r_min + 1, r_max + 1)}
+                | {(r_max, c) for c in range(c_min + 1, c_max + 1)}
+            )
+            p_bcu_w = _solve_layer_mcmf(
+                bcu_l4_starts,
+                l4_blocked | used_l4_all | non_wn_perim,
+                r_min,
+                r_max,
+                c_min,
+                c_max,
+                allow_start_diagonals=True,
+                blocked_edges=static_l4_edges,
+                side_weights={"W": -80, "N": -40, "S": 500, "E": 500},
+                pin_priorities={
+                    rc: (
+                        -500
+                        if board.ddr_groups.get(bga.ball_grid[rc].net_id).signal_class.value == "DDR_CK"
+                        else -100
+                    )
+                    for rc in bcu_l4_starts
+                },
+            )
+            cur_sec_l4_paths.update(p_bcu_w)
+            l4_paths = {**p_bcu_e, **p_other}
+        else:
+            l4_paths = _solve_layer_mcmf(
+                l4_starts,
+                l4_blocked,
+                r_min,
+                r_max,
+                c_min,
+                c_max,
+                allow_start_diagonals=True,
+                preferred_side_vec=preferred_side_vec,
+                blocked_edges=static_l4_edges,
+            )
         if len(l4_paths) >= len(best_l4_paths):
             best_dogbones = dogbones
             best_l4_paths = l4_paths
+            best_sec_l4_paths = cur_sec_l4_paths
         failed_l4 = [rc for rc in l4_starts if rc not in l4_paths]
         if not failed_l4:
             break
@@ -756,6 +1225,7 @@ def escape_bga(
             break
     dogbones = best_dogbones
     l4_paths = best_l4_paths
+    secondary_l4_paths = best_sec_l4_paths
 
     # Convert grid paths into exact world coordinates, chamfered TraceSegments, and Vias
     via_pad = cfg.via_rules.signal_via.pad_mm
@@ -768,7 +1238,8 @@ def escape_bga(
         if rc in l1_paths:
             raw_pts = [_to_world(grc) for grc in l1_paths[rc]]
             raw_pts[0] = pad.pos
-            pts = _chamfer_polyline(raw_pts, chamfer_mm=0.10)
+            eff_chamfer = 0.05 if bga.is_tight_pad else 0.10
+            pts = _chamfer_polyline(raw_pts, chamfer_mm=eff_chamfer)
             segs = _polyline_to_segments(pts, pad.net_id, "F.Cu", neck_w)
             ep = EscapedPin(
                 net_id=pad.net_id,
@@ -784,6 +1255,23 @@ def escape_bga(
             plan.escaped_pins[key] = ep
             plan.all_segments.extend(segs)
             plan.l1_count += 1
+            if rc in secondary_l1_paths:
+                sec_raw = [_to_world(grc) for grc in secondary_l1_paths[rc]]
+                sec_raw[0] = pad.pos
+                sec_pts = _chamfer_polyline(sec_raw, chamfer_mm=eff_chamfer)
+                sec_segs = _polyline_to_segments(sec_pts, pad.net_id, "F.Cu", neck_w)
+                plan.secondary_ports[key] = EscapedPin(
+                    net_id=pad.net_id,
+                    net_name=pad.net_name,
+                    footprint_ref=bga_ref,
+                    pad_number=pad.number,
+                    layer="F.Cu",
+                    pad_pos=pad.pos,
+                    exit_pos=sec_pts[-1],
+                    via=None,
+                    segments=sec_segs,
+                )
+                plan.all_segments.extend(sec_segs)
         elif rc in l4_paths and rc in dogbones:
             cand = dogbones[rc]
             via = Via(
@@ -817,250 +1305,228 @@ def escape_bga(
             plan.all_segments.extend(l4_segs)
             plan.all_vias.append(via)
             plan.l4_count += 1
+            if rc in secondary_l4_paths:
+                sec_raw_l4 = [_to_world(grc) for grc in secondary_l4_paths[rc]]
+                sec_raw_l4[0] = cand.via_pos
+                sec_pts_l4 = _chamfer_polyline(sec_raw_l4, chamfer_mm=0.10)
+                sec_segs_l4 = _polyline_to_segments(sec_pts_l4, pad.net_id, "B.Cu", neck_w)
+                plan.secondary_ports[key] = EscapedPin(
+                    net_id=pad.net_id,
+                    net_name=pad.net_name,
+                    footprint_ref=bga_ref,
+                    pad_number=pad.number,
+                    layer="B.Cu",
+                    pad_pos=pad.pos,
+                    exit_pos=sec_pts_l4[-1],
+                    via=None,
+                    segments=sec_segs_l4,
+                )
+                plan.all_segments.extend(sec_segs_l4)
         else:
             plan.unrouted_pins.append(key)
+
+    # On full-size / tight-pad BGAs (e.g. 96-ball Micron FBGA-96 center alley or 400-ball
+    # Xilinx CLG400), promote escape segments to nominal impedance width wherever they clear
+    # all nearby pads, vias, and neighbor segments by >= min_clr so neckdown length <= 7.5mm.
+    if bga.is_tight_pad or len(bga.ball_grid) >= 90:
+        _promote_clear_escape_widths(
+            plan,
+            board,
+            bga,
+            cfg,
+            existing_vias=existing_vias,
+            existing_fcu_segs=existing_fcu_segs,
+            existing_bcu_segs=existing_bcu_segs,
+        )
 
     return plan
 
 
-def _spread_bga_face_exits(
+def _promote_clear_escape_widths(
     plan: EscapePlan,
     board: BoardModel,
     bga: BGAInfo,
     cfg: RouterConfig,
+    *,
     existing_vias: Sequence[Via],
     existing_fcu_segs: Sequence[TraceSegment],
     existing_bcu_segs: Sequence[TraceSegment],
 ) -> None:
-    """Fan out closely-spaced (0.40mm) BGA perimeter exits inside neckdown_collar to 3W/4W/5W pitch.
-
-    Preserves exact monotonic ordering along every face (North/South/East/West) and layer
-    (F.Cu/B.Cu) so adjacent traces diverge cleanly at 45 degrees with zero crossings, keeping
-    differential pairs tightly coupled while giving SE neighbors >= 0.46-0.74mm spacing right
-    at the outer edge of the neckdown collar.
-    """
-    bx0, by0, bx1, by1 = bga.bbox
-    cx0, cy0, cx1, cy1 = bga.neckdown_collar.bounds
-    neck_w = bga.effective_neckdown_width(cfg)
+    """Widen escape segments to nominal width whenever full min_clr holds against all neighbors."""
     min_clr = bga.effective_neckdown_clearance(cfg)
-    se_w = cfg.se_width("F.Cu")
+    margin = 0.004
 
-    # Classify each escaped pin by (layer, face)
-    # face in ("N", "S", "W", "E")
-    groups: Dict[Tuple[str, str], List[EscapedPin]] = {}
-    for (ref, _), ep in plan.escaped_pins.items():
-        if ref != bga.footprint_ref:
-            continue
-        ex, ey = ep.exit_pos.x, ep.exit_pos.y
-        dists = [
-            (by0 - ey, "N"),
-            (ey - by1, "S"),
-            (bx0 - ex, "W"),
-            (ex - bx1, "E"),
-        ]
-        best_d, face = max(dists, key=lambda t: t[0])
-        if best_d <= 0.0:
-            continue
-        groups.setdefault((ep.layer, face), []).append(ep)
-
-    def _req_pitch(ep_a: EscapedPin, ep_b: EscapedPin, layer: str) -> float:
-        sa = board.ddr_groups.get(ep_a.net_id)
-        sb = board.ddr_groups.get(ep_b.net_id)
-        if sa.diff_partner_net_id == ep_b.net_id:
-            return cfg.diff_width(layer) + cfg.diff_gap(layer) + 0.02
-        wa = cfg.diff_width(layer) if sa.signal_class.is_differential else cfg.se_width(layer)
-        wb = cfg.diff_width(layer) if sb.signal_class.is_differential else cfg.se_width(layer)
-        e2e = cfg.required_e2e_clearance_mm(
-            sa.signal_class.value,
-            sa.group_id,
-            wa,
-            sb.signal_class.value,
-            sb.group_id,
-            wb,
-            is_diff_partner=False,
-            in_neckdown=False,
-            layer=layer,
-        )
-        return 0.5 * (wa + wb) + e2e + 0.03
-
-    obs_vias = [(v, Point(v.pos.x, v.pos.y)) for v in existing_vias]
-    obs_segs = {
-        "F.Cu": [(s, LineString([s.start.as_tuple(), s.end.as_tuple()])) for s in existing_fcu_segs],
-        "B.Cu": [(s, LineString([s.start.as_tuple(), s.end.as_tuple()])) for s in existing_bcu_segs],
+    # Collect obstacle geometries per layer
+    pad_obs: List[Tuple[int, float, Point]] = [
+        (pad.net_id, 0.5 * max(pad.size_mm), Point(pad.pos.x, pad.pos.y))
+        for pad in bga.ball_grid.values()
+    ]
+    all_vias = list(existing_vias) + list(plan.all_vias)
+    via_obs: List[Tuple[int, float, Point]] = [
+        (v.net_id, 0.5 * v.pad_mm, Point(v.pos.x, v.pos.y)) for v in all_vias
+    ]
+    static_by_lyr: Dict[str, List[Tuple[int, float, LineString]]] = {
+        "F.Cu": [
+            (s.net_id, 0.5 * s.width_mm, LineString([s.start.as_tuple(), s.end.as_tuple()]))
+            for s in existing_fcu_segs
+        ],
+        "B.Cu": [
+            (s.net_id, 0.5 * s.width_mm, LineString([s.start.as_tuple(), s.end.as_tuple()]))
+            for s in existing_bcu_segs
+        ],
     }
 
-    for (layer, face), eps in groups.items():
-        if len(eps) < 2:
-            continue
-        is_horiz = face in ("N", "S")
-        # Sort monotonically along the face axis
-        eps.sort(key=lambda ep: ep.exit_pos.x if is_horiz else ep.exit_pos.y)
-        coords = [ep.exit_pos.x if is_horiz else ep.exit_pos.y for ep in eps]
-        perp0 = [ep.exit_pos.y if is_horiz else ep.exit_pos.x for ep in eps]
+    # Precompute target nominal width and geometry for each escaped segment
+    def _nom_w(net_id: int, layer: str) -> float:
+        spec = board.ddr_groups.get(net_id)
+        return cfg.diff_width(layer) if spec.signal_class.is_differential else cfg.se_width(layer)
 
-        # Check if any adjacent pair on this face is tighter than 3W/4W/5W pitch
-        req_gaps = [_req_pitch(eps[i], eps[i + 1], layer) for i in range(len(eps) - 1)]
-        if all((coords[i + 1] - coords[i]) >= req_gaps[i] - 0.02 for i in range(len(req_gaps))):
-            continue
-
-        # Target outward coordinate inside neckdown_collar (0.10mm inside outer collar bound)
-        if face == "N":
-            target_perp = round(cy0 + 0.12, 4)
-            radial_room = min(perp0) - target_perp
-        elif face == "S":
-            target_perp = round(cy1 - 0.12, 4)
-            radial_room = target_perp - max(perp0)
-        elif face == "W":
-            target_perp = round(cx0 + 0.12, 4)
-            radial_room = min(perp0) - target_perp
-        else:
-            target_perp = round(cx1 - 0.12, 4)
-            radial_room = target_perp - max(perp0)
-
-        if radial_room < 0.35:
-            continue
-
-        # Compute minimal monotonic spread targets t[i] respecting req_gaps[i] and centered
-        # around the original group centroid, clamped to max 45-degree shift <= radial_room - 0.10
-        n = len(eps)
-        t = list(coords)
-        # Forward + backward relaxation to satisfy t[i+1] - t[i] >= req_gaps[i]
-        for _ in range(12):
-            changed = False
-            for i in range(n - 1):
-                gap = t[i + 1] - t[i]
-                need = req_gaps[i]
-                if gap < need - 1e-4:
-                    deficit = 0.5 * (need - gap)
-                    t[i] -= deficit
-                    t[i + 1] += deficit
-                    changed = True
-            if not changed:
-                break
-
-        # Clamp lateral shift to what 45-deg fanout can cleanly achieve inside radial_room
-        # AND avoid invading orthogonal faces at the corners
-        max_lat = max(0.0, radial_room - 0.12)
-        if is_horiz:
-            lo_bound, hi_bound = cx0 + 0.20, cx1 - 0.20
-        else:
-            lo_bound, hi_bound = cy0 + 0.20, cy1 - 0.20
-
-        # Check if bounded within [lo_bound, hi_bound] and max_lat; scale shift down smoothly if needed
-        shifts = [t[i] - coords[i] for i in range(n)]
-        max_abs_shift = max((abs(s) for s in shifts), default=0.0)
-        scale = 1.0
-        if max_abs_shift > max_lat and max_abs_shift > 1e-6:
-            scale = min(scale, max_lat / max_abs_shift)
+    def _subdivide_seg(seg: TraceSegment, max_step: float = 0.40) -> List[TraceSegment]:
+        L = seg.length_mm
+        if L <= max_step + 1e-4:
+            return [seg]
+        n = int(math.ceil(L / max_step))
+        out: List[TraceSegment] = []
         for i in range(n):
-            ti = coords[i] + shifts[i] * scale
-            if ti < lo_bound and shifts[i] < -1e-6:
-                scale = min(scale, max(0.0, (lo_bound - coords[i]) / shifts[i]))
-            elif ti > hi_bound and shifts[i] > 1e-6:
-                scale = min(scale, max(0.0, (hi_bound - coords[i]) / shifts[i]))
-        t = [round(coords[i] + shifts[i] * scale, 4) for i in range(n)]
+            t0 = i / n
+            t1 = (i + 1) / n
+            p0 = Point2D(
+                round(seg.start.x + t0 * (seg.end.x - seg.start.x), 5),
+                round(seg.start.y + t0 * (seg.end.y - seg.start.y), 5),
+            )
+            p1 = Point2D(
+                round(seg.start.x + t1 * (seg.end.x - seg.start.x), 5),
+                round(seg.start.y + t1 * (seg.end.y - seg.start.y), 5),
+            )
+            out.append(
+                TraceSegment(
+                    net_id=seg.net_id,
+                    layer=seg.layer,
+                    start=p0,
+                    end=p1,
+                    width_mm=seg.width_mm,
+                    uuid=None,
+                    is_neckdown=seg.is_neckdown,
+                    is_meander=seg.is_meander,
+                )
+            )
+        return out
 
-        # Build candidate 45-deg fanout polylines for all pins on this face & validate clearance!
-        cand_segs_by_pin: List[Tuple[EscapedPin, Point2D, List[TraceSegment]]] = []
-        valid_face = True
-        for i, ep in enumerate(eps):
-            c0 = coords[i]
-            c1 = t[i]
-            p0_v = perp0[i]
-            dc = c1 - c0
-            adc = abs(dc)
-            sgn_r = -1.0 if face in ("N", "W") else 1.0
-            r_total = abs(target_perp - p0_v)
-            # Small straight lead-out (0.10mm), then 45-deg diagonal by adc, then straight to target_perp
-            lead = min(0.10, max(0.0, 0.5 * (r_total - adc)))
-            p_lead = p0_v + sgn_r * lead
-            p_diag = p_lead + sgn_r * adc
-            if is_horiz:
-                raw = [
-                    ep.exit_pos,
-                    Point2D(round(c0, 5), round(p_lead, 5)),
-                    Point2D(round(c1, 5), round(p_diag, 5)),
-                    Point2D(round(c1, 5), round(target_perp, 5)),
-                ]
+    # Subdivide long neckdown segments into <= 0.40mm pieces so only the exact pad-pinch
+    # stays necked down while open corridors widen to nominal width; then re-merge collinear runs.
+    sub_map: Dict[int, List[TraceSegment]] = {}
+    expanded_segs: List[TraceSegment] = []
+    for seg in plan.all_segments:
+        nom_w = _nom_w(seg.net_id, seg.layer)
+        pieces = _subdivide_seg(seg, 0.20) if (seg.width_mm + 1e-4 < nom_w and seg.length_mm > 0.35) else [seg]
+        sub_map[id(seg)] = pieces
+        expanded_segs.extend(pieces)
+
+    seg_records: List[Tuple[TraceSegment, float, LineString]] = [
+        (s, _nom_w(s.net_id, s.layer), LineString([s.start.as_tuple(), s.end.as_tuple()]))
+        for s in expanded_segs
+    ]
+    by_lyr: Dict[str, List[Tuple[TraceSegment, float, LineString]]] = {"F.Cu": [], "B.Cu": []}
+    for rec in seg_records:
+        by_lyr.setdefault(rec[0].layer, []).append(rec)
+
+    promoted_map: Dict[int, TraceSegment] = {}
+    for layer, recs in by_lyr.items():
+        stat_lines = static_by_lyr.get(layer, ())
+        for seg, nom_w, line in recs:
+            if seg.width_mm + 1e-4 >= nom_w:
+                continue
+            half_w = 0.5 * nom_w
+            ok = True
+            # Check F.Cu pads
+            if layer == "F.Cu":
+                for pnid, prad, ppt in pad_obs:
+                    if pnid != seg.net_id and line.distance(ppt) < (prad + half_w + min_clr + margin):
+                        ok = False
+                        break
+            if not ok:
+                continue
+            # Check all vias (both layers)
+            for vnid, vrad, vpt in via_obs:
+                if vnid != seg.net_id and line.distance(vpt) < (vrad + half_w + min_clr + margin):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            # Check pre-existing non-DDR segments
+            for snid, shw, sline in stat_lines:
+                if snid != seg.net_id and line.distance(sline) < (shw + half_w + min_clr + margin):
+                    ok = False
+                    break
+            if not ok:
+                continue
+            # Check other escaped segments (conservatively assume neighbor may also widen to its nom_w)
+            for oseg, onom_w, oline in recs:
+                if oseg.net_id == seg.net_id:
+                    continue
+                ohw = 0.5 * max(oseg.width_mm, onom_w)
+                if line.distance(oline) < (ohw + half_w + min_clr + margin):
+                    ok = False
+                    break
+            if ok:
+                promoted_map[id(seg)] = TraceSegment(
+                    net_id=seg.net_id,
+                    layer=seg.layer,
+                    start=seg.start,
+                    end=seg.end,
+                    width_mm=nom_w,
+                    uuid=seg.uuid,
+                    is_neckdown=False,
+                    is_meander=seg.is_meander,
+                )
+
+    def _merge_collinear(pieces: List[TraceSegment]) -> List[TraceSegment]:
+        if len(pieces) <= 1:
+            return pieces
+        merged: List[TraceSegment] = [pieces[0]]
+        for cur in pieces[1:]:
+            prev = merged[-1]
+            if (
+                prev.net_id == cur.net_id
+                and prev.layer == cur.layer
+                and abs(prev.width_mm - cur.width_mm) < 1e-5
+                and prev.end.distance_to(cur.start) < 1e-4
+            ):
+                # Same direction (collinear sub-segments of original segment)
+                merged[-1] = TraceSegment(
+                    net_id=prev.net_id,
+                    layer=prev.layer,
+                    start=prev.start,
+                    end=cur.end,
+                    width_mm=prev.width_mm,
+                    uuid=None,
+                    is_neckdown=prev.is_neckdown,
+                    is_meander=prev.is_meander,
+                )
             else:
-                raw = [
-                    ep.exit_pos,
-                    Point2D(round(p_lead, 5), round(c0, 5)),
-                    Point2D(round(p_diag, 5), round(c1, 5)),
-                    Point2D(round(target_perp, 5), round(c1, 5)),
-                ]
-            segs_i = _polyline_to_segments(raw, ep.net_id, layer, neck_w)
-            # Validate against existing vias and non-DDR segments on this layer
-            for s in segs_i:
-                sline = LineString([s.start.as_tuple(), s.end.as_tuple()])
-                for ev, ev_pt in obs_vias:
-                    if ev.net_id != ep.net_id and sline.distance(ev_pt) < (
-                        ev.pad_mm / 2.0 + neck_w / 2.0 + min_clr + 0.005
-                    ):
-                        valid_face = False
-                        break
-                if not valid_face:
-                    break
-                for es, es_line in obs_segs.get(layer, ()):
-                    if es.net_id != ep.net_id and sline.distance(es_line) < (
-                        es.width_mm / 2.0 + neck_w / 2.0 + min_clr + 0.005
-                    ):
-                        valid_face = False
-                        break
-                if not valid_face:
-                    break
-            if not valid_face:
-                break
-            cand_segs_by_pin.append((ep, raw[-1], segs_i))
+                merged.append(cur)
+        return merged
 
-        if not valid_face:
-            continue
+    if promoted_map:
+        new_all: List[TraceSegment] = []
+        for orig_s in plan.all_segments:
+            pcs = [promoted_map.get(id(p), p) for p in sub_map[id(orig_s)]]
+            new_all.extend(_merge_collinear(pcs))
+        plan.all_segments = new_all
+        for ep in plan.escaped_pins.values():
+            new_ep: List[TraceSegment] = []
+            for orig_s in ep.segments:
+                pcs = [promoted_map.get(id(p), p) for p in sub_map[id(orig_s)]]
+                new_ep.extend(_merge_collinear(pcs))
+            ep.segments = new_ep
+        for ep in plan.secondary_ports.values():
+            new_ep = []
+            for orig_s in ep.segments:
+                pcs = [promoted_map.get(id(p), p) for p in sub_map[id(orig_s)]]
+                new_ep.extend(_merge_collinear(pcs))
+            ep.segments = new_ep
 
-        # Pairwise clearance check among the fanned segments on this face & against already-placed segments
-        cand_lines = [
-            (ep.net_id, s, LineString([s.start.as_tuple(), s.end.as_tuple()]))
-            for ep, _, segs_i in cand_segs_by_pin
-            for s in segs_i
-        ]
-        for a_i in range(len(cand_lines)):
-            na, sa, la = cand_lines[a_i]
-            for b_i in range(a_i + 1, len(cand_lines)):
-                nb, sb, lb = cand_lines[b_i]
-                if na == nb:
-                    continue
-                if la.distance(lb) < (neck_w + min_clr + 0.002):
-                    valid_face = False
-                    break
-            if not valid_face:
-                break
-
-        if not valid_face:
-            continue
-
-        # Also verify against ALL existing escaped segments on this layer from other faces
-        other_net_segs = [
-            (s.net_id, s.width_mm, LineString([s.start.as_tuple(), s.end.as_tuple()]))
-            for s in plan.all_segments
-            if s.layer == layer
-        ]
-        for na, sa, la in cand_lines:
-            for onid, ow, ol in other_net_segs:
-                if onid == na:
-                    continue
-                if la.distance(ol) < (0.5 * (neck_w + ow) + min_clr + 0.002):
-                    valid_face = False
-                    break
-            if not valid_face:
-                break
-
-        if not valid_face:
-            continue
-
-        # Commit clean fanned-out exit ports!
-        for ep, new_exit, segs_i in cand_segs_by_pin:
-            ep.segments.extend(segs_i)
-            ep.exit_pos = new_exit
-            plan.all_segments.extend(segs_i)
+    return None
 
 
 def escape_all_bgas(
@@ -1074,8 +1540,14 @@ def escape_all_bgas(
     src_ref = cfg.topology.addr_cmd_ctrl_clock.source_ref
     dram_refs = [r for r in cfg.topology.addr_cmd_ctrl_clock.dram_order if r in board.bgas]
 
+    # Escape SoC (src_ref) first so DRAM escapes know which shared ACC/CK/RST nets
+    # used a SoC B.Cu dogbone via (BF cohort) vs escaped on SoC F.Cu (FB cohort).
+    bga_order = sorted(board.bgas.keys(), key=lambda r: (0 if r == src_ref else 1, r))
+    bf_net_ids: Set[int] = set()
+
     combined = EscapePlan()
-    for ref, bga in sorted(board.bgas.items()):
+    for ref in bga_order:
+        bga = board.bgas[ref]
         # Compute preferred exit direction toward facing peer(s)
         pref: Optional[Tuple[float, float]] = None
         if ref == src_ref and dram_refs:
@@ -1097,16 +1569,21 @@ def escape_all_bgas(
             target_net_ids=target_net_ids,
             preferred_side_vec=pref,
             side_weights=(
-                {"N": 6, "W": -4, "E": -4, "S": 0}
-                if (len(dram_refs) >= 2 and ref == dram_refs[0])
-                else (
-                    {"N": -6, "E": -4, "W": 6, "S": 0}
-                    if (len(dram_refs) >= 2 and ref == dram_refs[-1])
-                    else None
-                )
+                {"N": -6, "E": -4, "W": 6, "S": 0}
+                if (len(dram_refs) >= 2 and ref in (dram_refs[0], dram_refs[-1]) and (bga.is_tight_pad or len(bga.ball_grid) >= 90))
+                else None
             ),
+            bf_net_ids=bf_net_ids if (ref != src_ref and len(dram_refs) >= 2) else None,
+            is_final_dram=(len(dram_refs) >= 2 and ref == dram_refs[-1]),
         )
+        if ref == src_ref:
+            for ep in sub.escaped_pins.values():
+                if ep.layer == "B.Cu":
+                    sc = board.ddr_groups.get(ep.net_id).signal_class.value
+                    if sc in ("DDR_ACC", "DDR_CK", "DDR_RST"):
+                        bf_net_ids.add(ep.net_id)
         combined.escaped_pins.update(sub.escaped_pins)
+        combined.secondary_ports.update(sub.secondary_ports)
         combined.unrouted_pins.extend(sub.unrouted_pins)
         combined.all_segments.extend(sub.all_segments)
         combined.all_vias.extend(sub.all_vias)

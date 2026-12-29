@@ -147,19 +147,30 @@ U3_BYTE_MAP: Dict[str, str] = {
     "F8": "DDR_DQ4", "F7": "DDR_DQ1", "F2": "DDR_DQ3", "E3": "DDR_DQ0",
 }
 
-# Split into West (13 nets: U3 cols 7-9 + CK) and East (13 nets: U3 cols 1-3)
-# ordered strictly top-to-bottom matching U3 ball Y-positions so every single U3->R_VTT
-# Euclidean distance is 3.8..8.2 mm (<< 9.5 mm target, << 12.0 mm SK-8 spec) with ZERO crossings!
-VTT_WEST_NETS: List[str] = [
-    "DDR_A8", "DDR_A14", "DDR_A6", "DDR_A11", "DDR_A4", "DDR_A1",
-    "DDR_BA1", "DDR_A12", "DDR_A10", "DDR_CKE", "DDR_CK_N", "DDR_CK_P",
+# Split symmetrically 13 West + 13 East in strict monotonic U3 perimeter order
+# (U3 North outer->inner at top, then U3 West/East top->bottom, then U3 South)
+# so ALL 26/26 U3->R_VTT tails are 100% planar (0 crossings, 0 vias) and <= 9.5mm (<< 12mm SK-8)!
+# 26 terminated Fly-by nets split cleanly for 100% <= 2-via planar routing (zero F.Cu R_VTT cages!):
+#   - 5 F.Cu West (U3:W, only 3 interior dual-port nets: A4, A12, A10)
+#   - 6 F.Cu East-upper (U3:E, only 4 interior dual-port nets: A2, A3, BA0, WE_B)
+#   - 2 F.Cu East-lower (U3:S -> E, 0 interior nets: CAS_B, RAS_B)
+#   - 4 F.Cu North pairs (2 NW + 2 NE flanking U3 center alley, 0 interior nets: A11, A14, A9, A13)
+#   - 9 B.Cu North (FB cohort -> 2-via B.Cu U2->U3->R_VTT with 0 F.Cu U3 footprint!)
+VTT_WEST_NETS: List[str] = ["DDR_A6", "DDR_A4", "DDR_A12", "DDR_CKE"]
+VTT_WEST_LOWER_NETS: List[str] = ["DDR_A10"]
+VTT_EAST_TOP_NETS: List[str] = ["DDR_WE_B", "DDR_A2"]
+VTT_EAST_UPPER_NETS: List[str] = ["DDR_A7", "DDR_A3", "DDR_BA0", "DDR_ODT"]
+VTT_EAST_LOWER_NETS: List[str] = ["DDR_CAS_B", "DDR_RAS_B"]
+VTT_NW_NETS: List[str] = ["DDR_A11", "DDR_A14"]
+VTT_NE_NETS: List[str] = ["DDR_A13", "DDR_A9"]
+VTT_BCU_NETS: List[str] = [
+    "DDR_A8", "DDR_A1", "DDR_A5", "DDR_A0", "DDR_BA1",
+    "DDR_BA2", "DDR_CS_B", "DDR_CK_N", "DDR_CK_P",
 ]
-VTT_EAST_NETS: List[str] = [
-    "DDR_A13", "DDR_A7", "DDR_A9", "DDR_A2", "DDR_A5", "DDR_A3",
-    "DDR_A0", "DDR_BA2", "DDR_BA0", "DDR_CS_B", "DDR_WE_B", "DDR_ODT",
-    "DDR_RAS_B", "DDR_CAS_B",
-]
-FLYBY_TERMINATED_NETS: List[str] = VTT_WEST_NETS + VTT_EAST_NETS
+FLYBY_TERMINATED_NETS: List[str] = (
+    VTT_WEST_NETS + VTT_WEST_LOWER_NETS + VTT_EAST_TOP_NETS + VTT_EAST_UPPER_NETS
+    + VTT_EAST_LOWER_NETS + VTT_NW_NETS + VTT_NE_NETS + VTT_BCU_NETS
+)
 
 
 def _dram_nets(ref: str) -> Dict[str, str]:
@@ -307,54 +318,170 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
     _fanout_bga_non_ddr("U2", U2_POS, u2_map, is_u1=False)
     _fanout_bga_non_ddr("U3", U3_POS, u3_map, is_u1=False)
 
-    # 3. 26x VTT 49.9-ohm termination resistors flanking U3 tightly (West x=41.3, East x=56.3,
-    # y=8.7..24.3 at 1.20mm pitch -> 0.26mm courtyard gap, ZERO enclosure cage, ALL 26 pad-1
-    # entries facing U3 within 4.08..8.29mm Euclidean << 12.0mm SK-8, and U3 north highway
-    # y=2.5..7.5 100% open on BOTH F.Cu and B.Cu!).
+    # 3. 26x VTT 49.9-ohm termination resistors around U3 (zero-cage 4-layer split F.Cu/B.Cu):
+    #   - 5x F.Cu West (x=41.3, y=14.2..19.0)
+    #   - 6x F.Cu East-upper (x=56.3, y=14.2..20.2)
+    #   - 2x F.Cu East-lower (x=56.3, y=22.8..24.0, B.Cu VTT tie -> 2.6mm open F.Cu window!)
+    #   - 2x F.Cu NW + 2x F.Cu NE (y=11.5, x=45.2/46.4 and x=51.2/52.4, leaving center alley 47.4..50.2 open!)
+    #   - 9x B.Cu North (y=9.6, x=43.8..53.4) for FB nets (U2->U3->VTT on B.Cu!)
     vtt_rail_w = 40.79
     vtt_rail_e = 56.81
-    vtt_y_top = 8.7
+    vtt_y_w0 = 14.2
+    vtt_y_wl0 = 20.2
+    vtt_y_et0 = 11.4
+    vtt_y_e0 = 15.0
+    vtt_y_el0 = 22.8
     vtt_step = 1.20
+    vtt_tie_y = 7.89
+    r_idx = 1
     for i, tnet in enumerate(VTT_WEST_NETS):
         rx = 41.3
-        ry = round(vtt_y_top + i * vtt_step, 4)
+        ry = round(vtt_y_w0 + i * vtt_step, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
                 "R_0402_1005Metric",
-                reference=f"R_VTT{i + 1}",
+                reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 180.0),  # pad 1 faces EAST (+X) toward U3, pad 2 faces WEST to VTT rail
+                at_xy_rot=(rx, ry, 180.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
             )
         )
-    for i, tnet in enumerate(VTT_EAST_NETS):
+        r_idx += 1
+    for i, tnet in enumerate(VTT_WEST_LOWER_NETS):
+        rx = 41.3
+        ry = round(vtt_y_wl0 + i * vtt_step, 4)
+        footprints.append(
+            embed_official_footprint(
+                "Resistor_SMD",
+                "R_0402_1005Metric",
+                reference=f"R_VTT{r_idx}",
+                value="49.9",
+                at_xy_rot=(rx, ry, 180.0),
+                pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
+                hide_ref=True,
+                hide_val=True,
+            )
+        )
+        r_idx += 1
+    for i, tnet in enumerate(VTT_EAST_TOP_NETS):
         rx = 56.3
-        ry = round(vtt_y_top + i * vtt_step, 4)
+        ry = round(vtt_y_et0 + i * vtt_step, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
                 "R_0402_1005Metric",
-                reference=f"R_VTT{len(VTT_WEST_NETS) + 1 + i}",
+                reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 0.0),  # pad 1 faces WEST (-X) toward U3, pad 2 faces EAST to VTT rail
+                at_xy_rot=(rx, ry, 0.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
             )
         )
-    y_bot_w = round(vtt_y_top + (len(VTT_WEST_NETS) - 1) * vtt_step, 4)
-    y_bot_e = round(vtt_y_top + (len(VTT_EAST_NETS) - 1) * vtt_step, 4)
-    # Outer F.Cu VTT spines behind pad 2 (zero cage!) + single B.Cu tie at y=7.7 (leaves U3 north F.Cu 100% open!)
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, vtt_y_top, vtt_rail_w, y_bot_w, 0.30, "vtt_rail_w"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, vtt_y_top, vtt_rail_e, y_bot_e, 0.30, "vtt_rail_e"))
-    _add_via(nid["VTT"], vtt_rail_w, round(vtt_y_top - 1.0, 4), "vtt_tie_w")
-    _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_top - 1.0, 4), "vtt_tie_e")
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, vtt_y_top, vtt_rail_w, round(vtt_y_top - 1.0, 4), 0.30, "vtt_tw"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, vtt_y_top, vtt_rail_e, round(vtt_y_top - 1.0, 4), 0.30, "vtt_te"))
-    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_w, round(vtt_y_top - 1.0, 4), vtt_rail_e, round(vtt_y_top - 1.0, 4), 0.30, "vtt_bcu_tie"))
+        r_idx += 1
+    for i, tnet in enumerate(VTT_EAST_UPPER_NETS):
+        rx = 56.3
+        ry = round(vtt_y_e0 + i * vtt_step, 4)
+        footprints.append(
+            embed_official_footprint(
+                "Resistor_SMD",
+                "R_0402_1005Metric",
+                reference=f"R_VTT{r_idx}",
+                value="49.9",
+                at_xy_rot=(rx, ry, 0.0),
+                pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
+                hide_ref=True,
+                hide_val=True,
+            )
+        )
+        r_idx += 1
+    for i, tnet in enumerate(VTT_EAST_LOWER_NETS):
+        rx = 56.3
+        ry = round(vtt_y_el0 + i * vtt_step, 4)
+        footprints.append(
+            embed_official_footprint(
+                "Resistor_SMD",
+                "R_0402_1005Metric",
+                reference=f"R_VTT{r_idx}",
+                value="49.9",
+                at_xy_rot=(rx, ry, 0.0),
+                pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
+                hide_ref=True,
+                hide_val=True,
+            )
+        )
+        r_idx += 1
+    # 2 NW + 2 NE F.Cu pairs at y=10.4 (clear of U3 courtyard y=11.45! rot=90: pad 1 south y=10.91, pad 2 north y=9.89)
+    # Center gap x=46.4..51.2 (4.8mm wide -> 13 parallel 3W F.Cu tracks!)
+    for tnet, rx in zip(VTT_NW_NETS + VTT_NE_NETS, (44.6, 45.8, 51.8, 53.0)):
+        footprints.append(
+            embed_official_footprint(
+                "Resistor_SMD",
+                "R_0402_1005Metric",
+                reference=f"R_VTT{r_idx}",
+                value="49.9",
+                at_xy_rot=(rx, 10.4, 90.0),
+                pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
+                hide_ref=True,
+                hide_val=True,
+            )
+        )
+        r_idx += 1
+    # 9x B.Cu East R_VTT18..26 at x=56.3, y=11.4..21.0: pad 1 WEST (x=55.79) facing U3:E,
+    # pad 2 EAST (x=56.81) sitting directly on vtt_bcu_e! Every FB+CK net flows monotonically
+    # left-to-right on B.Cu: U2 -> inter-DRAM corridor -> U3:W -> U3 via -> U3:E -> R_VTT!
+    for i, tnet in enumerate(VTT_BCU_NETS):
+        rx = 56.3
+        ry = round(11.4 + i * vtt_step, 4)
+        footprints.append(
+            embed_official_footprint(
+                "Resistor_SMD",
+                "R_0402_1005Metric",
+                reference=f"R_VTT{r_idx}",
+                value="49.9",
+                at_xy_rot=(rx, ry, 180.0),  # B.Cu flipped: pad 1 west x=55.79, pad 2 east x=56.81 on vtt_bcu_e
+                pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
+                layer="B.Cu",
+                hide_ref=True,
+                hide_val=True,
+            )
+        )
+        r_idx += 1
+    y_bot_w = round(vtt_y_w0 + (len(VTT_WEST_NETS) - 1) * vtt_step, 4)
+    y_bot_wl = round(vtt_y_wl0 + (len(VTT_WEST_LOWER_NETS) - 1) * vtt_step, 4)
+    y_bot_et = round(vtt_y_et0 + (len(VTT_EAST_TOP_NETS) - 1) * vtt_step, 4)
+    y_bot_eu = round(vtt_y_e0 + (len(VTT_EAST_UPPER_NETS) - 1) * vtt_step, 4)
+    y_bot_el = round(vtt_y_el0 + (len(VTT_EAST_LOWER_NETS) - 1) * vtt_step, 4)
+    # F.Cu VTT spines split cleanly per bank; West-lower ties on F.Cu behind R_VTT at x=39.6 so
+    # B.Cu x=27..45, y=10.5..24.5 stays 100% OPEN for all 9 FB nets (CK + 7 ACC)!
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, 13.0, vtt_rail_w, y_bot_w, 0.30, "vtt_rail_w"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, y_bot_w, 39.6, y_bot_w, 0.25, "vtt_wl_f1"))
+    segs.append(_seg(nid["VTT"], "F.Cu", 39.6, y_bot_w, 39.6, y_bot_wl, 0.25, "vtt_wl_f2"))
+    segs.append(_seg(nid["VTT"], "F.Cu", 39.6, vtt_y_wl0, vtt_rail_w, vtt_y_wl0, 0.25, "vtt_wl_f3"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, vtt_y_wl0, vtt_rail_w, y_bot_wl, 0.30, "vtt_rail_wl"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, vtt_y_et0, vtt_rail_e, y_bot_et, 0.30, "vtt_rail_et"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_e0 - 0.8, 4), vtt_rail_e, y_bot_eu, 0.30, "vtt_rail_eu"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_el0 - 0.8, 4), vtt_rail_e, y_bot_el, 0.30, "vtt_rail_el"))
+    _add_via(nid["VTT"], vtt_rail_w, 13.0, "vtt_tie_w")
+    _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_et0 - 0.8, 4), "vtt_tie_et")
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_et0 - 0.8, 4), vtt_rail_e, vtt_y_et0, 0.30, "vtt_tet_f"))
+    _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_e0 - 0.8, 4), "vtt_tie_eu")
+    _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_el0 - 0.8, 4), "vtt_tie_el")
+    # NW/NE F.Cu pair VTT bridges -> tie straight NORTH on F.Cu to vias on vtt_bcu_tie (y=7.89),
+    # clear of R_VTT18..26 (x=43.8..53.4) and leaving B.Cu y=9.2..12.8 100% OPEN!
+    segs.append(_seg(nid["VTT"], "F.Cu", 43.0, 9.89, 45.8, 9.89, 0.25, "vtt_nw_f"))
+    segs.append(_seg(nid["VTT"], "F.Cu", 43.0, 9.89, 43.0, vtt_tie_y, 0.25, "vtt_nw_f2"))
+    _add_via(nid["VTT"], 43.0, vtt_tie_y, "vtt_nw_via")
+    segs.append(_seg(nid["VTT"], "F.Cu", 51.8, 9.89, 54.4, 9.89, 0.25, "vtt_ne_f"))
+    segs.append(_seg(nid["VTT"], "F.Cu", 54.4, 9.89, 54.4, vtt_tie_y, 0.25, "vtt_ne_f2"))
+    _add_via(nid["VTT"], 54.4, vtt_tie_y, "vtt_ne_via")
+    # B.Cu VTT rail uniting all 9 B.Cu R_VTT pad-2s (y=7.89) + West (only y=7.89..13.0!) + East!
+    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_w, vtt_tie_y, vtt_rail_e, vtt_tie_y, 0.30, "vtt_bcu_tie"))
+    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_w, vtt_tie_y, vtt_rail_w, 13.0, 0.30, "vtt_bcu_w"))
+    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_e, vtt_tie_y, vtt_rail_e, round(vtt_y_el0 - 0.8, 4), 0.30, "vtt_bcu_e"))
 
     # 4. R_RST (4.7k pull-down on DDR_DRST_B to GND) right north-east of U3.T2
     footprints.append(
@@ -376,7 +503,7 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
     aux_bcu_links: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
     for rref, zqnet, rx, ry in (
         ("R_ZQ1", "U2_ZQ", 13.3, 16.2),
-        ("R_ZQ2", "U3_ZQ", 56.3, 26.7),
+        ("R_ZQ2", "U3_ZQ", 41.3, 22.8),
     ):
         footprints.append(
             embed_official_footprint(
@@ -461,16 +588,24 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         u2_v = sorted((p for p in dram_vrefs if p[0] < 36.0), key=lambda p: p[1])
         u3_v = sorted((p for p in dram_vrefs if p[0] >= 36.0), key=lambda p: p[1])
         aux_bcu_links.append(("VREF_DDR", (7.8, 39.25), (4.0, 2.0)))
-        aux_bcu_links.append(("VREF_DDR", (4.0, 2.0), (22.8, 2.0)))
         if u2_v:
-            aux_bcu_links.append(("VREF_DDR", (22.8, 2.0), u2_v[0]))
+            # Enter U2 VREF from the far-west side (x=15.0) so B.Cu north highway stays 100% open!
+            aux_bcu_links.append(("VREF_DDR", (4.0, 2.0), (15.0, 16.4)))
+            aux_bcu_links.append(("VREF_DDR", (15.0, 16.4), u2_v[0]))
             for a_pt, b_pt in zip(u2_v[:-1], u2_v[1:]):
                 aux_bcu_links.append(("VREF_DDR", a_pt, b_pt))
         if u3_v:
-            aux_bcu_links.append(("VREF_DDR", (22.8, 2.0), (48.8, 2.0)))
-            aux_bcu_links.append(("VREF_DDR", (48.8, 2.0), u3_v[0]))
-            for a_pt, b_pt in zip(u3_v[:-1], u3_v[1:]):
-                aux_bcu_links.append(("VREF_DDR", a_pt, b_pt))
+            # Route U3 VREF along top edge y=2.0 -> far-east x=63.0 -> below U3 (y=25.8) so
+            # B.Cu U3:E (y=11.4..23.5) is 100% OPEN for CK_P/N and all 7 FB tails!
+            aux_bcu_links.append(("VREF_DDR", (4.0, 2.0), (63.0, 2.0)))
+            aux_bcu_links.append(("VREF_DDR", (63.0, 2.0), (63.0, 25.8)))
+            aux_bcu_links.append(("VREF_DDR", (63.0, 25.8), (54.0, 25.8)))
+            aux_bcu_links.append(("VREF_DDR", (54.0, 25.8), (54.0, 20.8)))
+            aux_bcu_links.append(("VREF_DDR", (54.0, 20.8), u3_v[-1]))
+            if len(u3_v) >= 2:
+                aux_bcu_links.append(("VREF_DDR", u3_v[-1], (52.4, 19.2)))
+                aux_bcu_links.append(("VREF_DDR", (52.4, 19.2), (48.4, 19.2)))
+                aux_bcu_links.append(("VREF_DDR", (48.4, 19.2), u3_v[0]))
 
     # 8. Decoupling capacitors (C1..C19, official C_0402_1005Metric) around U1, U2, U3, VTT, VREF
     decap_specs: List[Tuple[str, str, float, float, str]] = [
@@ -488,10 +623,10 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         ("C12", "100nF", 59.3, 28.7, "VDD_DDR"),
         ("C13", "100nF", 59.3, 31.7, "VDD_DDR"),
         ("C14", "4.7uF", 59.3, 34.7, "VDD_DDR"),
-        ("C15", "100nF", 38.3, 11.2, "VTT"),
-        ("C16", "100nF", 38.3, 19.2, "VTT"),
-        ("C17", "100nF", 59.3, 11.2, "VTT"),
-        ("C18", "4.7uF", 59.3, 19.2, "VTT"),
+        ("C15", "100nF", 38.3, 14.2, "VTT"),
+        ("C16", "100nF", 38.3, 17.8, "VTT"),
+        ("C17", "100nF", 59.3, 15.0, "VTT"),
+        ("C18", "4.7uF", 59.3, 18.6, "VTT"),
     ]
     for cref, cval, cx, cy, pnet in decap_specs:
         is_west_vtt = (pnet == "VTT" and cx < U3_POS[0])

@@ -62,6 +62,43 @@ def _update_property(fp_ast: SexpList, prop_name: str, new_val: str) -> None:
             return
 
 
+_LAYER_FLIP = {
+    "F.Cu": "B.Cu",
+    "B.Cu": "F.Cu",
+    "F.Mask": "B.Mask",
+    "B.Mask": "F.Mask",
+    "F.Paste": "B.Paste",
+    "B.Paste": "F.Paste",
+    "F.SilkS": "B.SilkS",
+    "B.SilkS": "F.SilkS",
+    "F.CrtYd": "B.CrtYd",
+    "B.CrtYd": "F.CrtYd",
+    "F.Fab": "B.Fab",
+    "B.Fab": "F.Fab",
+}
+
+
+def _flip_child_to_bcu(node: object) -> None:
+    """Recursively flip an official footprint child AST from F.Cu to B.Cu (layers + X mirror)."""
+    if not isinstance(node, list) or not node:
+        return
+    head = symbol_name(node[0])
+    if head == "layer" and len(node) >= 2 and isinstance(node[1], str):
+        node[1] = _LAYER_FLIP.get(node[1], node[1])
+        return
+    if head == "layers":
+        for i in range(1, len(node)):
+            if isinstance(node[i], str):
+                node[i] = _LAYER_FLIP.get(node[i], node[i])
+        return
+    if head in {"at", "start", "end", "mid", "center", "xy"} and len(node) >= 3:
+        if isinstance(node[1], (int, float)):
+            node[1] = round(-float(node[1]), 6)
+        return
+    for item in node[1:]:
+        _flip_child_to_bcu(item)
+
+
 def embed_official_footprint(
     lib_name: str,
     fp_name: str,
@@ -122,6 +159,10 @@ def embed_official_footprint(
             cleaned.append(at_node)
             inserted_header = True
             continue
+        if layer == "B.Cu" and tag in {
+            "property", "pad", "fp_line", "fp_rect", "fp_poly", "fp_circle", "fp_arc", "fp_text"
+        }:
+            _flip_child_to_bcu(child)
         if tag == "property" and len(child) >= 3:
             pname = str(child[1])
             if pname == "KiLib_Generator":

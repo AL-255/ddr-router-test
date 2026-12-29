@@ -213,14 +213,30 @@ def _pair_has_self_violation(
     pos_segs: Sequence[TraceSegment],
     neg_segs: Sequence[TraceSegment],
     config: RouterConfig,
+    kernel: Optional[ClearanceKernel] = None,
 ) -> bool:
-    """Return True if P and N legs short or pinch closer than Gap_diff - tolerance."""
+    """Return True if P and N legs short or pinch closer than required intra-pair gap."""
     for ps in pos_segs:
-        gap_min = config.diff_gap(ps.layer) - 0.020
+        base_gap = config.diff_gap(ps.layer) - 0.020
+        ps_neck = (
+            kernel is not None
+            and config.impedance.neckdown.enabled
+            and kernel.is_in_neckdown_collar(ps.midpoint)
+        )
         p_poly = ps.to_copper_polygon()
         for ns in neg_segs:
             if ns.layer != ps.layer:
                 continue
+            in_neck = ps_neck or (
+                kernel is not None
+                and config.impedance.neckdown.enabled
+                and kernel.is_in_neckdown_collar(ns.midpoint)
+            )
+            gap_min = (
+                min(base_gap, config.impedance.neckdown.clearance_mm - 0.005)
+                if in_neck
+                else base_gap
+            )
             if p_poly.distance(ns.to_copper_polygon()) < gap_min:
                 return True
     return False
@@ -585,98 +601,145 @@ def _route_fallback_paired_legs(
     for via_budget in via_budgets:
         if via_budget < initial_vias:
             continue
-        # Temporarily place existing N tree legs so P cannot cross them
-        if existing_neg_segs:
-            kernel.set_net_route(pair.neg_net_id, list(prev_n_segs) + list(existing_neg_segs), prev_n_vias)
-        try:
-            p_res = route_octilinear(
-                kernel,
-                pair.pos_net_id,
-                pos_start,
-                start_layer,
-                pos_end,
-                end_layer,
-                copper_width_mm=w_diff,
-                clearance_ref_width_mm=w_diff,
-                max_vias=via_budget,
-                initial_vias=initial_vias,
-                grid_step_mm=grid_step_mm,
-                corridor_polygon=corridor_polygon,
-                corridor_margin_mm=corridor_margin_mm + 2.0,
-                hard_block_net_ids={pair.neg_net_id},
-                allow_sharing=allow_sharing,
-                present_factor=present_factor,
-                history_grid=history_grid,
-                allow_neckdown=True,
-            )
-        finally:
-            if prev_n_segs or prev_n_vias:
-                kernel.set_net_route(pair.neg_net_id, prev_n_segs, prev_n_vias)
+        # Try both P-first and N-first orderings so a straight first leg cannot seal off
+        # its partner's tight BGA exit port on polarity-inverted pairs (e.g. DQS3).
+        for p_first in (True, False):
+            if p_first:
+                first_id, second_id = pair.pos_net_id, pair.neg_net_id
+                f_start, f_end = pos_start, pos_end
+                s_start, s_end = neg_start, neg_end
+                prev_f_segs, prev_f_vias = prev_p_segs, prev_p_vias
+                prev_s_segs, prev_s_vias = prev_n_segs, prev_n_vias
+                ex_f_segs, ex_s_segs = existing_pos_segs, existing_neg_segs
             else:
-                kernel.remove_net_route(pair.neg_net_id)
-        if not p_res.success:
-            continue
+                first_id, second_id = pair.neg_net_id, pair.pos_net_id
+                f_start, f_end = neg_start, neg_end
+                s_start, s_end = pos_start, pos_end
+                prev_f_segs, prev_f_vias = prev_n_segs, prev_n_vias
+                prev_s_segs, prev_s_vias = prev_p_segs, prev_p_vias
+                ex_f_segs, ex_s_segs = existing_neg_segs, existing_pos_segs
 
-        # Temporarily place P (including existing P tree legs) so N maintains exact Gap_diff
-        kernel.set_net_route(
-            pair.pos_net_id,
-            list(prev_p_segs) + list(existing_pos_segs) + list(p_res.segments),
-            list(prev_p_vias) + list(p_res.vias),
-        )
-        try:
-            n_res = route_octilinear(
-                kernel,
-                pair.neg_net_id,
-                neg_start,
-                start_layer,
-                neg_end,
-                end_layer,
-                copper_width_mm=w_diff,
-                clearance_ref_width_mm=w_diff,
-                max_vias=via_budget,
-                initial_vias=initial_vias,
-                grid_step_mm=grid_step_mm,
-                corridor_polygon=corridor_polygon,
-                corridor_margin_mm=corridor_margin_mm + 2.0,
-                hard_block_net_ids={pair.pos_net_id},
-                allow_sharing=allow_sharing,
-                present_factor=present_factor,
-                history_grid=history_grid,
-                allow_neckdown=True,
+            # Temporarily place existing second-leg tree copper so first leg cannot cross it
+            if ex_s_segs:
+                kernel.set_net_route(second_id, list(prev_s_segs) + list(ex_s_segs), prev_s_vias)
+            try:
+                f_res = route_octilinear(
+                    kernel,
+                    first_id,
+                    f_start,
+                    start_layer,
+                    f_end,
+                    end_layer,
+                    copper_width_mm=w_diff,
+                    clearance_ref_width_mm=w_diff,
+                    max_vias=via_budget,
+                    initial_vias=initial_vias,
+                    grid_step_mm=grid_step_mm,
+                    corridor_polygon=corridor_polygon,
+                    corridor_margin_mm=corridor_margin_mm + 2.0,
+                    hard_block_net_ids={second_id},
+                    allow_sharing=allow_sharing,
+                    present_factor=present_factor,
+                    history_grid=history_grid,
+                    allow_neckdown=True,
+                )
+            finally:
+                if prev_s_segs or prev_s_vias:
+                    kernel.set_net_route(second_id, prev_s_segs, prev_s_vias)
+                else:
+                    kernel.remove_net_route(second_id)
+            if not f_res.success:
+                continue
+
+            # Temporarily place first leg so second leg maintains exact Gap_diff
+            kernel.set_net_route(
+                first_id,
+                list(prev_f_segs) + list(ex_f_segs) + list(f_res.segments),
+                list(prev_f_vias) + list(f_res.vias),
             )
-        finally:
-            if prev_p_segs or prev_p_vias:
-                kernel.set_net_route(pair.pos_net_id, prev_p_segs, prev_p_vias)
-            else:
-                kernel.remove_net_route(pair.pos_net_id)
+            try:
+                s_res = route_octilinear(
+                    kernel,
+                    second_id,
+                    s_start,
+                    start_layer,
+                    s_end,
+                    end_layer,
+                    copper_width_mm=w_diff,
+                    clearance_ref_width_mm=w_diff,
+                    max_vias=via_budget,
+                    initial_vias=initial_vias,
+                    grid_step_mm=grid_step_mm,
+                    corridor_polygon=corridor_polygon,
+                    corridor_margin_mm=corridor_margin_mm + 2.0,
+                    hard_block_net_ids={first_id},
+                    allow_sharing=allow_sharing,
+                    present_factor=present_factor,
+                    history_grid=history_grid,
+                    allow_neckdown=True,
+                )
+            finally:
+                if prev_f_segs or prev_f_vias:
+                    kernel.set_net_route(first_id, prev_f_segs, prev_f_vias)
+                else:
+                    kernel.remove_net_route(first_id)
 
-        if n_res.success:
+            if not s_res.success:
+                continue
+
+            if p_first:
+                p_res, n_res = f_res, s_res
+            else:
+                p_res, n_res = s_res, f_res
+
             p_segs_out = list(p_res.segments)
             p_vias_out = list(p_res.vias)
             n_segs_out = list(n_res.segments)
             n_vias_out = list(n_res.vias)
 
-            # Match via counts symmetrically when a polarity-inverted twist forced 2 vias on one leg
+            # Match via counts symmetrically while keeping partner leg in kernel to prevent overlaps
             if len(p_vias_out) + 2 == len(n_vias_out) and len(n_vias_out) <= max_vias:
-                bridged = _insert_symmetry_via_pair(
-                    kernel,
-                    pair.pos_net_id,
-                    p_segs_out,
-                    p_vias_out,
-                    config,
-                    ignore_net_ids={pair.pos_net_id},
+                kernel.set_net_route(
+                    pair.neg_net_id,
+                    list(prev_n_segs) + list(existing_neg_segs) + n_segs_out,
+                    list(prev_n_vias) + n_vias_out,
                 )
+                try:
+                    bridged = _insert_symmetry_via_pair(
+                        kernel,
+                        pair.pos_net_id,
+                        p_segs_out,
+                        p_vias_out,
+                        config,
+                        ignore_net_ids={pair.pos_net_id},
+                    )
+                finally:
+                    if prev_n_segs or prev_n_vias:
+                        kernel.set_net_route(pair.neg_net_id, prev_n_segs, prev_n_vias)
+                    else:
+                        kernel.remove_net_route(pair.neg_net_id)
                 if bridged is not None:
                     p_segs_out, p_vias_out = bridged
             elif len(n_vias_out) + 2 == len(p_vias_out) and len(p_vias_out) <= max_vias:
-                bridged = _insert_symmetry_via_pair(
-                    kernel,
-                    pair.neg_net_id,
-                    n_segs_out,
-                    n_vias_out,
-                    config,
-                    ignore_net_ids={pair.neg_net_id},
+                kernel.set_net_route(
+                    pair.pos_net_id,
+                    list(prev_p_segs) + list(existing_pos_segs) + p_segs_out,
+                    list(prev_p_vias) + p_vias_out,
                 )
+                try:
+                    bridged = _insert_symmetry_via_pair(
+                        kernel,
+                        pair.neg_net_id,
+                        n_segs_out,
+                        n_vias_out,
+                        config,
+                        ignore_net_ids={pair.neg_net_id},
+                    )
+                finally:
+                    if prev_p_segs or prev_p_vias:
+                        kernel.set_net_route(pair.pos_net_id, prev_p_segs, prev_p_vias)
+                    else:
+                        kernel.remove_net_route(pair.pos_net_id)
                 if bridged is not None:
                     n_segs_out, n_vias_out = bridged
 
@@ -684,6 +747,7 @@ def _route_fallback_paired_legs(
                 list(existing_pos_segs) + p_segs_out,
                 list(existing_neg_segs) + n_segs_out,
                 config,
+                kernel=kernel,
             ):
                 p_len = sum(s.length_mm for s in p_segs_out)
                 n_len = sum(s.length_mm for s in n_segs_out)
@@ -703,8 +767,6 @@ def _route_fallback_paired_legs(
                     skew_mm=round(skew_mm, 4),
                     vias_per_leg=len(p_vias_out),
                 )
-                # Accept 0-via immediately only if it is compact & low-skew; otherwise
-                # also evaluate via_budget=max_vias so we never accept a 45mm skewed detour.
                 if (
                     via_budget == 0
                     and skew_mm <= 3.0
@@ -714,6 +776,7 @@ def _route_fallback_paired_legs(
                 score = max(p_len, n_len) + 5.0 * skew_mm + 2.0 * len(p_vias_out)
                 if best_cand is None or score < best_cand[0]:
                     best_cand = (score, cand_res)
+                break
 
     if best_cand is not None:
         return best_cand[1]
@@ -812,6 +875,7 @@ def route_diff_pair(
                 list(existing_pos_segs) + cand_p_ends,
                 list(existing_neg_segs) + cand_n_ends,
                 config,
+                kernel=kernel,
             ):
                 continue
         land_approach_dir = (land_out_dir + 4) & 7
@@ -922,6 +986,7 @@ def route_diff_pair(
             list(existing_pos_segs) + p_segs,
             list(existing_neg_segs) + n_segs,
             config,
+            kernel=kernel,
         ):
             continue
 
@@ -1225,6 +1290,10 @@ def route_diff_pair_tree(
                         leg = _try_leg(u_lyr, vias_used, vias_used, None, avoid_vec)
                     if not leg.success:
                         leg = _try_leg(u_lyr, vias_used, max_vias, corridor_polygon, avoid_vec)
+                    if not leg.success and corridor_polygon is not None:
+                        leg = _try_leg(u_lyr, vias_used, max_vias, None, avoid_vec)
+                    if not leg.success and avoid_vec is not None and not is_branch_split:
+                        leg = _try_leg(u_lyr, vias_used, max_vias, None, None)
                 elif use_split_via:
                     leg = _try_leg(branch_start_lyr, branch_init_vias, max_vias, corridor_polygon, avoid_vec)
                     if not leg.success and corridor_polygon is not None:

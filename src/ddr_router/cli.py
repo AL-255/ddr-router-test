@@ -46,6 +46,45 @@ def _resolve_config(
 
 
 def _cmd_route(args: argparse.Namespace) -> int:
+    if getattr(args, "engine", "legacy") == "grid_pf":
+        from .detail_route.drc_repair import repair_kicad_pcb_drc
+        from .detail_route.grid_pathfinder import route_grid_pathfinder
+
+        res = route_grid_pathfinder(
+            Path(args.input),
+            Path(args.output),
+            args.topology,
+            args.stackup,
+            grid_step_mm=args.grid_step,
+            max_iters=args.max_iterations,
+            verbose=True,
+        )
+        if (res.get("drc_errors", 0) > 0 or res.get("drc_unconnected", 0) > 0) and not args.skip_drc:
+            rep = repair_kicad_pcb_drc(
+                Path(args.output),
+                Path(args.output),
+                args.topology,
+                args.stackup,
+                verbose=True,
+            )
+            res["repair"] = rep
+            res["drc_errors"] = rep["errors"]
+            res["drc_unconnected"] = rep["unconnected"]
+            res["drc_passed"] = (rep["errors"] == 0 and rep["unconnected"] == 0)
+        if args.render_dir:
+            render_board_views(
+                args.output,
+                args.render_dir,
+                prefix=f"{Path(args.output).stem}",
+                zoom=4.0,
+            )
+        if args.report_json:
+            out_j = Path(args.report_json)
+            out_j.parent.mkdir(parents=True, exist_ok=True)
+            out_j.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("drc_passed") else 1
+
     cfg = _resolve_config(
         config_path=args.config,
         stackup=args.stackup,
@@ -151,6 +190,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--output", required=True, help="Output routed .kicad_pcb path")
     p_route.add_argument("--topology", choices=_TOPOLOGIES, default="fly_by")
     p_route.add_argument("--stackup", choices=_STACKUPS, default="JLC04161H-3313")
+    p_route.add_argument(
+        "--engine",
+        choices=("grid_pf", "legacy"),
+        default="legacy",
+        help="Routing engine (grid_pf runs exact-EDT PathFinder + surgical DRC repair)",
+    )
     p_route.add_argument("--config", default=None, help="Optional YAML constraint config")
     p_route.add_argument("--max-vias", type=int, default=None, help="Override max vias/net")
     p_route.add_argument("--spacing-mult", type=float, default=None, help="Override intra-group kW")

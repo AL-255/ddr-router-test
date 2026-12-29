@@ -366,6 +366,8 @@ class RouterConfig(BaseModel):
         Implements the kW center-to-center convention: E2E = (k - 1) * max(W_a, W_b).
         """
         if is_diff_partner:
+            if in_neckdown and self.impedance.neckdown.enabled:
+                return min(self.diff_gap(layer), self.impedance.neckdown.clearance_mm)
             return self.diff_gap(layer)
         if in_neckdown and self.impedance.neckdown.enabled:
             return self.impedance.neckdown.clearance_mm

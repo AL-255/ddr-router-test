@@ -24,6 +24,7 @@ from ..model.solution import RoutingSolution, TopologyEdge, TopologyTree
 from .clearance_kernel import ClearanceKernel, ClearanceViolation
 from .diff_pair_router import route_diff_pair_tree
 from .octilinear_astar import route_octilinear
+from .planar_bus_router import route_planar_ddr_bus
 
 if TYPE_CHECKING:
     from ..escape.mcmf_escape import EscapePlan
@@ -140,11 +141,27 @@ class PathFinderRouter:
                     units.append((nid, "single", None))
                     claimed.add(nid)
 
-        # 4. ACC bus
-        for nid in sorted(groups.acc_net_ids):
-            if nid in target_net_ids and nid not in claimed:
-                units.append((nid, "single", None))
-                claimed.add(nid)
+        # 4. ACC bus (in multidrop mode, route nets nearest to CK first so outer ACC
+        # trunks never trap inner ACC nets against the already-routed CK trunk)
+        acc_ids = [nid for nid in sorted(groups.acc_net_ids) if nid in target_net_ids and nid not in claimed]
+        if (
+            self.config.topology.addr_cmd_ctrl_clock.mode == "multidrop"
+            and groups.clock_pairs
+            and len(acc_ids) > 1
+        ):
+            src_ref = self.config.topology.addr_cmd_ctrl_clock.source_ref
+            ck_pads = [p for p in self.board.get_pads_by_net(groups.clock_pairs[0].pos_net_id) if p.footprint_ref == src_ref]
+            if ck_pads:
+                ck_pt = ck_pads[0].pos
+
+                def _dist_to_ck(nid: int) -> Tuple[float, int]:
+                    ps = [p for p in self.board.get_pads_by_net(nid) if p.footprint_ref == src_ref]
+                    return (ps[0].pos.distance_to(ck_pt) if ps else 1e9, nid)
+
+                acc_ids.sort(key=_dist_to_ck)
+        for nid in acc_ids:
+            units.append((nid, "single", None))
+            claimed.add(nid)
 
         # 5. Async reset & remaining target nets
         for nid in sorted(groups.reset_net_ids):
