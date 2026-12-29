@@ -2060,6 +2060,7 @@ def build_full_board(tune: bool = True) -> dict:
     segs, pruned_stubs = _prune_unused_escape_stubs(segs, vias, pads)
     segs, mitered_cnt, miter_skip = miter_all_corners_45deg(segs, vias, pads)
     segs = auto_widen_safe_segments(segs, vias, pads)
+    segs, _ = _split_same_net_tjunctions(segs)
     stitch_cnt = place_gnd_stitching_vias(segs, vias, pads)
     final_delays = _measure_net_delays(segs, vias)
 
@@ -2074,6 +2075,57 @@ def build_full_board(tune: bool = True) -> dict:
         "mitered_corners": mitered_cnt,
         "miter_skipped": miter_skip,
     }
+
+
+def _split_same_net_tjunctions(segs: list[Segment], tol: float = 0.008) -> tuple[list[Segment], int]:
+    """Split same-net, same-layer segments wherever another segment's endpoint lands in their interior."""
+    from collections import defaultdict
+    import math
+
+    by_nl: dict[tuple[str, str], list[Segment]] = defaultdict(list)
+    for s in segs:
+        by_nl[(s.net, s.layer)].append(s)
+
+    out: list[Segment] = []
+    splits = 0
+    for (net, lay), nsegs in by_nl.items():
+        pts = set()
+        for s in nsegs:
+            pts.add((round(s.x1, 4), round(s.y1, 4)))
+            pts.add((round(s.x2, 4), round(s.y2, 4)))
+        for s in nsegs:
+            dx = s.x2 - s.x1
+            dy = s.y2 - s.y1
+            L2 = dx * dx + dy * dy
+            if L2 < 1e-8:
+                out.append(s)
+                continue
+            L = math.sqrt(L2)
+            ts: list[float] = []
+            for px, py in pts:
+                t = ((px - s.x1) * dx + (py - s.y1) * dy) / L2
+                if t * L <= tol or (1.0 - t) * L <= tol:
+                    continue
+                proj_x = s.x1 + t * dx
+                proj_y = s.y1 + t * dy
+                if math.hypot(px - proj_x, py - proj_y) <= tol:
+                    ts.append(t)
+            if not ts:
+                out.append(s)
+                continue
+            ts_sorted: list[float] = []
+            for t in sorted(ts):
+                if not ts_sorted or (t - ts_sorted[-1]) * L > tol:
+                    ts_sorted.append(t)
+            prev_x, prev_y = s.x1, s.y1
+            for t in ts_sorted:
+                nx = round(s.x1 + t * dx, 4)
+                ny = round(s.y1 + t * dy, 4)
+                out.append(Segment(s.net, s.layer, prev_x, prev_y, nx, ny, s.width, s.tag))
+                prev_x, prev_y = nx, ny
+                splits += 1
+            out.append(Segment(s.net, s.layer, prev_x, prev_y, s.x2, s.y2, s.width, s.tag))
+    return out, splits
 
 
 def _check_in2_clearances(segs: list[Segment], vias: list[Via], min_clr: float = 0.150) -> list[str]:

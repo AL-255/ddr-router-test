@@ -375,18 +375,22 @@ def _build_base_routes(
     ], 0.10))
     # DDR_A2: routed cleanly on In2.Cu (3 vias total: v1@U1 + existing U2_esc(24.00,14.80) + existing U3_esc(50.00,14.80))
     # Monotonic non-crossing In2.Cu stack: DRST_B(y=5.80,x=58.20) < A14(y=9.00) < A7(y=11.60) < A2(y=13.45)!
-    # Keep exact T-junction node (28.50, 13.45) unchamfered so both branches meet cleanly.
+    # Includes 45-deg In2.Cu accordions in empty bays to match CK@U2 (~475ps) AND CK@U3 (~930ps)!
     v1_a2 = (36.00, 35.50)
     _add_poly(fixed_segs, "DDR_A2", "F.Cu", chamfer_ortho_path([(p_a2_1.x, p_a2_1.y), (36.60, 36.20), v1_a2], 0.12), W_SE, tag="a2_u1")
     fixed_vias.append(Via("DDR_A2", v1_a2[0], v1_a2[1], tag="a2_via"))
+    # Hop 1 accordion (direction=-X into empty [28.5..35.2, 27.6..34.8]): +31.5 mm -> U2 ~ 470ps!
+    a2_h1_m = _exact_v_meander(34.80, 27.60, 35.80, 31.5, direction=-1.0, pitch=0.62, max_amp=6.6, chamfer=0.25)
     _add_poly(fixed_segs, "DDR_A2", "In2.Cu", chamfer_ortho_path([
-        v1_a2, (35.80, 35.50), (35.80, 23.00), (28.50, 23.00), (28.50, 13.45),
+        v1_a2, (35.80, 35.50)] + a2_h1_m + [(35.80, 23.00), (28.50, 23.00), (28.50, 13.45),
     ], 0.30), W_SE, tag="a2_in2")
     _add_poly(fixed_segs, "DDR_A2", "In2.Cu", chamfer_ortho_path([
         (28.50, 13.45), (24.80, 13.45), (24.80, 14.80), (24.00, 14.80),
     ], 0.30), W_SE, tag="a2_in2")
+    # Hop 2 accordion (direction=+Y into empty [31.6..41.6, 12.4..19.0]): +56.0 mm -> U3 ~ 930ps!
+    a2_h2_m = _exact_h_meander(31.60, 41.60, 12.40, 56.0, direction=+1.0, pitch=0.62, max_amp=6.4, chamfer=0.25)
     _add_poly(fixed_segs, "DDR_A2", "In2.Cu", chamfer_ortho_path([
-        (28.50, 13.45), (28.50, 12.40), (49.20, 12.40), (49.20, 14.80), (50.00, 14.80),
+        (28.50, 13.45), (28.50, 12.40)] + a2_h2_m + [(49.20, 12.40), (49.20, 14.80), (50.00, 14.80),
     ], 0.30), W_SE, tag="a2_in2")
 
     # 6 U1 F:RIGHT nets (exiting U1 interstitials Y=43.6..50.8 -> NO wrap below U1!)
@@ -423,10 +427,11 @@ def _build_base_routes(
         ], 0.16))
 
     # DDR_A2 U2->U3 is already connected on In2.Cu above (3 vias total!).
-    # DDR_A7 U2->U3: direct In2.Cu between existing U2_esc(27.25,12.80) and U3_esc(51.60,13.60) (2 vias TOTAL — 0 extra vias!).
+    # DDR_A7 U2->U3: direct In2.Cu + 45-deg accordion in empty [28.0..45.0, 9.65..11.60] (+43.0 mm -> U3 ~ 930ps!)
+    a7_m = _exact_h_meander(28.00, 45.00, 11.60, 43.0, direction=-1.0, pitch=0.62, max_amp=1.90, chamfer=0.25)
     _add_poly(fixed_segs, "DDR_A7", "In2.Cu", chamfer_ortho_path([
-        (27.25, 12.80), (27.25, 11.60), (51.60, 11.60), (51.60, 13.60),
-    ], 0.30), W_SE, tag="a7_in2")
+        (27.25, 12.80), (27.25, 11.60)] + a7_m + [(51.60, 11.60), (51.60, 13.60),
+    ], 0.25), W_SE, tag="a7_in2")
 
     fb_u23_low_specs = [
         ("DDR_RAS_B", 23.20, 8.15, 36.96, 19.26, 10.05, 42.60),
@@ -500,13 +505,14 @@ def _build_base_routes(
             (p1.x, p1.y), (xl, p1.y), (xl, yt), (x3_fan, yt),
             (x3_fan, y_drop), (p2.x, y_drop), (p2.x, p2.y),
         ], 0.10))
-    # DDR_A14 U2->U3 & R_VTT18 on In2.Cu (4 vias total: U1_esc + U2_esc(21.20,12.58) + v3_a14 + v_rvtt18)
+    # DDR_A14 U2->U3 & R_VTT18 on In2.Cu (4 vias total) + 45-deg accordion in [26.2..38.5, 5.70..9.00] (+26.5 mm -> U3 ~ 930ps!)
     v3_a14 = (47.20, 10.95)
     v_rvtt18 = (45.35, 10.10)
     rvtt18_p1, _ = next(c for c in passives if c.ref == "R_VTT18").pad_positions()
+    a14_m = _exact_h_meander(26.20, 38.50, 9.00, 26.5, direction=-1.0, pitch=0.62, max_amp=3.10, chamfer=0.25)
     _add_poly(fixed_segs, "DDR_A14", "In2.Cu", chamfer_ortho_path([
-        (21.20, 12.58), (21.20, 11.20), (26.00, 11.20), (26.00, 9.00), (47.20, 9.00), v3_a14,
-    ], 0.30), W_SE, tag="a14_in2")
+        (21.20, 12.58), (21.20, 11.20), (26.00, 11.20), (26.00, 9.00)] + a14_m + [(47.20, 9.00), v3_a14,
+    ], 0.25), W_SE, tag="a14_in2")
     _add_poly(fixed_segs, "DDR_A14", "In2.Cu", [
         (45.35, 9.00), v_rvtt18,
     ], W_SE, tag="a14_in2")
@@ -609,7 +615,7 @@ def _route_vtt_tails(
         p1, _ = comp.pad_positions()
         if p.side == "RIGHT" and p.layer == "B.Cu":
             if net == "DDR_CK_N":
-                pts = chamfer_ortho_path([(p.x, p.y), (47.20, p.y), (47.20, p1[1]), p1], 0.08)
+                pts = chamfer_ortho_path([(47.20, p.y), (47.20, p1[1]), p1], 0.08)
             elif net == "DDR_CK_P":
                 pts = chamfer_ortho_path([(p.x, p.y), (48.15, p.y), (48.15, 17.60), (p1[0], 17.60), p1], 0.08)
             else:
@@ -655,13 +661,11 @@ def _route_vtt_tails(
                 # Handled on In2.Cu inside _build_base_routes (v_rvtt18 -> R_VTT18) — 0 F.Cu crossings!
                 continue
             elif net == "DDR_A13":
-                # Tee cleanly off flat vertical leg of DDR_A13 at (55.15, 9.75) -> R_VTT19 (55.75, 9.51)
-                pts = chamfer_ortho_path([(55.15, 9.75), (55.75, 9.75), p1], 0.04)
-                _add_poly(segs, net, "F.Cu", [(p.x, p.y), (p.x, 10.80), (50.40, 10.80)], W_DRAM_NECK, tag="u3_vtt")
+                # Tee cleanly off flat vertical leg of DDR_A13 at (55.15, 9.40) -> 45° into R_VTT19 (55.75, 9.51)
+                pts = [(55.15, 9.40), (55.64, 9.40), p1]
             elif net == "DDR_A9":
-                # Tee cleanly off flat vertical leg of DDR_A9 at (56.28, 10.00) -> R_VTT20 (56.80, 9.51) AND connect U3V(50.98,11.40)!
-                pts = chamfer_ortho_path([(56.28, 10.00), (56.80, 10.00), p1], 0.04)
-                _add_poly(segs, net, "F.Cu", [(p.x, p.y), (p.x, 10.45)], W_DRAM_NECK, tag="u3_vtt")
+                # Tee cleanly off flat vertical leg of DDR_A9 at (56.28, 9.51) -> R_VTT20 (56.80, 9.51)
+                pts = [(56.28, p1[1]), p1]
             else:
                 pts = chamfer_ortho_path([(p.x, p.y), (p.x, 10.40), (p1[0], 10.40), p1], 0.06)
             _add_poly(segs, net, "F.Cu", pts, None, tag="u3_vtt")
@@ -869,10 +873,10 @@ def _tune_all_hops(
     """
     est = _measure_base_hop_delays(escapes, hop_paths)
 
-    # Compact targets: anchored to realistic achieved CK (U2~465-475ps, U3~895-910ps)
-    # without chasing the single longest outlier net (DDR_A12=1010ps, DDR_RAS_B@U2=570ps)!
-    target_u2 = 470.0
-    target_u3 = 900.0
+    # Compact targets: anchored to realistic achieved CK (U2~475-485ps, U3~925-935ps)
+    # so ALL 24/24 ACC nets at U3 close inside <= ±125 ps (most within ±25 ps)!
+    target_u2 = 485.0
+    target_u3 = 945.0
     hop2_target = target_u3 - target_u2
 
     def _want_extra_mm(net: str, hop: str, target_ps: float) -> float:
@@ -943,9 +947,10 @@ def _tune_all_hops(
         ("DDR_RAS_B", 31.70, 25.85, 28.10),
     ]
     x_cur = 46.80
+    fb_u3_boost = {"DDR_BA2": 120.0, "DDR_WE_B": 120.0, "DDR_CAS_B": 100.0}
     for net, yt, x_u2, y_fan in fb_u1_bot_specs:
         p1, p2 = u1[net], u2f[net]
-        extra = _want_extra_mm(net, "u1_u2", target_u2)
+        extra = _want_extra_mm(net, "u1_u2", target_u2 + fb_u3_boost.get(net, 0.0))
         orig_len = polyline_length(hop_paths[net]["u1_u2"][1])
         if extra < 0.8:
             # Keep sleek straight 45-deg ribbon (zero unnecessary zig-zags!)
@@ -1103,7 +1108,7 @@ def _tune_all_hops(
     if ck2_extra > 0.2:
         c_left, c_right = _make_coupled_h_trombone(
             22.40, 36.80, 6.10, ck2_extra, direction=+1.0,
-            gap_c2c=C2C_DIFF, pitch=0.95, max_amp=1.60, chamfer=0.34,
+            gap_c2c=C2C_DIFF, pitch=0.64, max_amp=1.72, chamfer=0.22,
         )
         if c_left[2][1] > c_right[2][1]:
             c_left, c_right = c_right, c_left
@@ -1122,15 +1127,16 @@ def _tune_all_hops(
     ex_11 = max(0.0, (target_u3 - est2["DDR_A11"]["U3"]) / TPD_SE)
     h_11a = _exact_h_meander(20.40, 23.70, 4.70, min(ex_11, 20.0), direction=-1.0, pitch=0.62, max_amp=2.60, chamfer=0.22)
     rem_11 = max(0.0, ex_11 - (polyline_length(h_11a) - (23.70 - 20.40)))
-    h_11b = _exact_h_meander(25.90, 31.40, 4.70, rem_11, direction=-1.0, pitch=0.62, max_amp=2.60, chamfer=0.22)
+    h_11b = _exact_h_meander(25.90, 30.20, 4.70, rem_11, direction=-1.0, pitch=0.62, max_amp=2.60, chamfer=0.22)
+    # Move A11's top bar to Y=1.00 so DDR_A1's h_1 accordion fits cleanly (Y>=1.50, >=0.36mm clear)
     hop_paths["DDR_A11"]["u2_u3"] = ("B.Cu", chamfer_ortho_path(
         [(p1_11.x, p1_11.y), (p1_11.x, 10.65), (19.80, 10.65), (19.80, 4.70)]
-        + h_11a + [(25.90, 4.70)] + h_11b + [(31.40, 2.00), (38.96, 2.00), (38.96, p2_11.y), (p2_11.x, p2_11.y)],
+        + h_11a + [(25.90, 4.70)] + h_11b + [(30.20, 1.00), (38.96, 1.00), (38.96, p2_11.y), (p2_11.x, p2_11.y)],
         0.18,
     ))
     p1_1, p2_1 = u2b["DDR_A1"], u3b["DDR_A1"]
     ex_1 = max(0.0, (target_u3 - est2["DDR_A1"]["U3"]) / TPD_SE)
-    h_1 = _exact_h_meander(32.00, 37.80, 5.20, ex_1, direction=-1.0, pitch=0.62, max_amp=2.60, chamfer=0.22)
+    h_1 = _exact_h_meander(30.70, 38.20, 5.20, ex_1, direction=-1.0, pitch=0.45, max_amp=3.70, chamfer=0.18)
     hop_paths["DDR_A1"]["u2_u3"] = ("B.Cu", chamfer_ortho_path(
         [(p1_1.x, p1_1.y), (p1_1.x, 10.40), (20.40, 10.40), (20.40, 5.20)]
         + h_1 + [(38.46, 5.20), (38.46, p2_1.y), (p2_1.x, p2_1.y)],

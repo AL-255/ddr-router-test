@@ -717,7 +717,7 @@ def build_dram_escapes(
 
         # 8) U2 F.Cu for GROUP_BF_R (8 nets — 8/8 100% PLANAR with U3 F.Cu TOP!)
         u2_bfr_fcu = [
-            ("DDR_A9",    [(35.6, 26.8), (34.80, 26.80), (34.80, y_top)], "TOP"),
+            ("DDR_A9",    [(35.2, 26.8), (34.80, 26.80), (34.80, y_top)], "TOP"),
             ("DDR_A13",   [(35.2, 26.0), (35.20, y_top)], "TOP"),
             ("DDR_A5",    [(36.8, 27.2), (x_right, 27.20)], "RIGHT"),
             ("DDR_A3",    [(36.8, 28.0), (x_right, 28.00)], "RIGHT"),
@@ -891,7 +891,10 @@ def build_dram_escapes(
             px, py = dram_pad_world(pos, ball)
             segs.extend(poly_to_segments(net, "F.Cu", [(px, py), (vx, vy)], WD, WD, tag="u3_dogbone"))
             vias.append(Via(net, vx, vy, tag="u3_acc"))
-            segs.extend(poly_to_segments(net, "B.Cu", [(x_u3_vtt_l, vy), (vx, vy)], WD, WD, tag="u3_fb_bcu"))
+            if net == "DDR_CK_N":
+                segs.extend(poly_to_segments(net, "B.Cu", [(x_u3_vtt_l, vy), (74.40, vy), (vx, vy)], WD, WD, tag="u3_fb_bcu"))
+            else:
+                segs.extend(poly_to_segments(net, "B.Cu", [(x_u3_vtt_l, vy), (vx, vy)], WD, WD, tag="u3_fb_bcu"))
             bcu_ports[net] = EscapePort(net, "B.Cu", x_u3_vtt_l, vy, "LEFT", True)
             vtt_exit_ports[net] = EscapePort(net, "B.Cu", vx, vy, "RIGHT", True)
 
@@ -967,9 +970,9 @@ def build_dram_escapes(
             ("DDR_A5",     [(c_x[11], y_top), (c_x[11], 27.20), (78.00, 27.20), (78.40, 27.60)],
                            [(78.40, 27.60), (78.80, 27.20), (x_right, 27.20)], "TOP", "RIGHT"),
             ("DDR_A13",    [(77.60, y_top), (77.60, 26.00)],
-                           [(77.60, 26.00), (77.80, 25.80), (77.80, y_top)], "TOP", "TOP"),
+                           [], "TOP", "TOP"),
             ("DDR_A9",     [(78.00, y_top), (78.00, 26.40), (77.60, 26.80)],
-                           [(78.00, 25.40), (78.18, 25.22), (78.18, y_top)], "TOP", "TOP"),
+                           [], "TOP", "TOP"),
             ("DDR_DRST_B", [(78.40, y_top), (78.40, 26.00)],
                            [], "TOP", "TOP"),
         ]
@@ -979,6 +982,9 @@ def build_dram_escapes(
             if out_pts:
                 segs.extend(poly_to_segments(net, "F.Cu", out_pts, WD, WD, tag="u3_gr_vtt"))
                 vtt_exit_ports[net] = EscapePort(net, "F.Cu", out_pts[-1][0], out_pts[-1][1], out_side, False)
+            elif net in ("DDR_A13", "DDR_A9"):
+                # R_VTT19/20 tee off the main F.Cu vertical leg above U3 (no duplicate stub back up to y_top)
+                vtt_exit_ports[net] = EscapePort(net, "F.Cu", in_pts[0][0], in_pts[0][1], out_side, False)
 
         # 3) U3 DQ / DQS / DM (22 nets):
         #    Byte 1 B.Cu (incl DM1 & DQ8!) -> U3 BOT; Byte 0 B.Cu -> U3 RIGHT -> 0 Byte1/Byte0 crossings!
