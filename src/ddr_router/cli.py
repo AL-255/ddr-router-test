@@ -205,6 +205,84 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_evaluate(args: argparse.Namespace) -> int:
+    from .eval.catalog import get_board, list_boards
+    from .eval.evaluator import (
+        evaluate_boards,
+        write_evaluation_csv,
+        write_evaluation_json,
+    )
+
+    if args.board:
+        tokens = [tok.strip() for raw in args.board for tok in raw.split(",") if tok.strip()]
+        specs = [get_board(tok) for tok in tokens]
+    else:
+        specs = list_boards(args.task)
+
+    results = evaluate_boards(
+        specs,
+        workers=args.workers,
+        run_drc=not args.no_drc,
+        rank_pareto_by_task=True,
+    )
+
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.board:
+        stem = "evaluation_subset" if len(specs) > 1 else f"eval_{specs[0].board_id}"
+    elif args.task == "zynq7020":
+        stem = "eval_task1_zynq7020"
+    elif args.task == "kintex7":
+        stem = "eval_task2_kintex7"
+    else:
+        stem = "evaluation_results"
+
+    json_path = write_evaluation_json(results, out_dir / f"{stem}.json")
+    csv_path = write_evaluation_csv(results, out_dir / f"{stem}.csv")
+
+    plot_paths: dict[str, str] = {}
+    if args.plots:
+        from .eval.visualizer import generate_evaluation_plots
+
+        plots_dir = out_dir / "eval_plots"
+        generated = generate_evaluation_plots(results, plots_dir)
+        plot_paths = {k: str(v) for k, v in generated.items()}
+
+    summary = {
+        "board_count": len(results),
+        "task": args.task,
+        "run_drc": not args.no_drc,
+        "json_path": str(json_path.resolve()),
+        "csv_path": str(csv_path.resolve()),
+        "pareto_optimal_boards": [r.spec.board_id for r in results if r.pareto_optimal],
+        "plots": plot_paths,
+        "boards": [
+            {
+                "board_id": r.spec.board_id,
+                "task": r.spec.task,
+                "tier": r.spec.tier,
+                "composite_score_100": round(r.composite_score_100, 2),
+                "placement_density_score_100": round(r.placement_density_score_100, 2),
+                "routing_density_score_100": round(r.routing_density_score_100, 2),
+                "routing_quality_score_100": round(r.routing_quality_score_100, 2),
+                "em_si_score_100": round(r.em_si_score_100, 2),
+                "pareto_optimal": r.pareto_optimal,
+                "drc_clean": r.routing_quality.drc_clean,
+                "sk1_worst_diff_pair_mm": round(r.routing_quality.sk1_worst_diff_pair_mm, 3),
+                "sk1_worst_via_diff": r.routing_quality.sk1_worst_via_diff,
+                "sk2_worst_byte_dq_dqs_mm": round(r.routing_quality.sk2_worst_byte_dq_dqs_mm, 3),
+                "acc_ck_worst_mm": round(r.routing_quality.acc_ck_worst_mm, 3),
+                "meets_ug933_ug586_strict_spec": r.routing_quality.meets_ug933_ug586_strict_spec,
+                "meets_jedec_ddr3l_1066_window": r.routing_quality.meets_jedec_ddr3l_1066_window,
+                "runtime_s": round(r.runtime_s, 3),
+            }
+            for r in results
+        ],
+    }
+    print(json.dumps(summary, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``ddr-router`` top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -272,6 +350,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_ben.add_argument("--skip-drc", action="store_true", help="Skip kicad-cli pcb drc")
     p_ben.add_argument("--render", action="store_true", help="Also render PNG views per topology")
     p_ben.set_defaults(func=_cmd_benchmark)
+
+    # evaluate
+    p_eval = sub.add_parser(
+        "evaluate",
+        help="Run comprehensive 4D DDR PCB evaluation (Placement/Routing Density, Quality/Skew, 2D EM)",
+    )
+    p_eval.add_argument(
+        "--task",
+        choices=("all", "zynq7020", "kintex7"),
+        default="all",
+        help="Catalog task filter (default: all 41 routed boards)",
+    )
+    p_eval.add_argument(
+        "--board",
+        action="append",
+        default=None,
+        help="Evaluate specific board_id(s) or .kicad_pcb path(s) (repeatable or comma-separated)",
+    )
+    p_eval.add_argument(
+        "--output-dir",
+        default="benchmarks",
+        help="Output directory for JSON/CSV datasets and optional plots (default: benchmarks)",
+    )
+    p_eval.add_argument(
+        "--workers",
+        type=int,
+        default=8,
+        help="Parallel worker processes (default: 8)",
+    )
+    p_eval.add_argument(
+        "--no-drc",
+        action="store_true",
+        help="Skip read-only cached kicad-cli pcb drc execution",
+    )
+    p_eval.add_argument(
+        "--plots",
+        action="store_true",
+        help="Also generate dark-theme evaluation dashboard PNGs under <output-dir>/eval_plots",
+    )
+    p_eval.set_defaults(func=_cmd_evaluate)
 
     return parser
 

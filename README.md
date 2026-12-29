@@ -34,7 +34,10 @@ See [docs/XP_DDR_ALGORITHMS.md](docs/XP_DDR_ALGORITHMS.md) and [docs/ALGORITHM_P
 ```text
 .
 ├── baseline/                  # Manually engineered KiCad 10 reference PCB, schematic & renders
-├── benchmarks/                # 6-tier 25-board scorecard (MD/JSON) & dual/split-layer renders
+├── benchmarks/                # 41-board 4D evaluation report, JSON/CSV datasets, plots & PCB renders
+│   ├── EVALUATION_REPORT.md   # Full 41-board 4D evaluation report (Placement/Routing Density, Skew/Vias, 2D EM)
+│   ├── evaluation_results.{json,csv} # Unified 41-board evaluation dataset (20 Zynq-7020 + 21 Kintex-7)
+│   └── eval_plots/            # Dark-theme evaluation dashboards, Pareto frontier & 2D EM field plots
 ├── docs/
 │   ├── ENVIRONMENT.md         # Local toolchain paths, versions & invocation guide
 │   ├── STACKUP_AND_CONSTRAINTS.md  # JLCPCB 3313/7628 impedance, pinouts & constraint schema
@@ -46,11 +49,23 @@ See [docs/XP_DDR_ALGORITHMS.md](docs/XP_DDR_ALGORITHMS.md) and [docs/ALGORITHM_P
 │   ├── zynq7020_ddr3_routed_*.kicad_pcb    # 6 routed Zynq-7020 boards (5 topologies + 7628)
 │   ├── kintex7_7k325t_4x_ddr3_routed_*.kicad_pcb # 5 routed Kintex-7 4x DDR3L boards (5 topologies)
 │   └── legacy_v1/             # Archived & length-matched legacy v1 boards + report
-├── src/ddr_router/            # Automated KiCad DDR router Python + C++17 package
+├── src/ddr_router/            # Automated KiCad DDR router & 4D evaluation engine (Python + C++17)
+│   └── eval/                  # 4D evaluation engine (Placement/Routing Density, Skew/Vias, 2D Laplace EM)
 ├── tests/                     # Full automated pytest suite
 ├── pyproject.toml
 └── README.md
 ```
+
+## 4D DDR PCB Evaluation Engine (`ddr-router evaluate`)
+
+The `ddr_router.eval` package (`src/ddr_router/eval/`) benchmarks **all 41 routed DDR3L PCBs** (`20` Task 1 Zynq-7020 + `21` Task 2 Kintex-7 boards, including the `108×80 mm → 58×55 mm` placement compaction sweep) across four independent geometry, DRC, timing, and electromagnetic field engines:
+
+1. **Placement Density (`placement_density.py`, 20%):** Exact `Edge.Cuts` polygon extraction, per-side (`F.Cu`/`B.Cu`) component courtyard utilization, XY projected union, convex-hull/AABB packing ratios, active DDR pin density (`pins/cm²`), controller-to-DRAM courtyard gap, DRAM center-to-center pitch, and per-side STRtree overlap verification (`0.0000 mm²` on all 41 boards; strict monotonicity `58×55 (61.98) > 72×64 (51.37) > 80×68 (46.70) > 108×80 (36.76)`).
+2. **Routing Density & Whole-Routing-Area Outlines (`routing_density.py`, 15%):** Buffered Shapely union of routed HS copper enclosed by **AABB**, **Convex Hull**, and **Concave Alpha-Outline** (`union.buffer(+2.5 mm).buffer(-2.0 mm)`) polygons, wirelength per alpha/hull area (`mm/mm²`), outer copper fill %, `F.Cu`/`B.Cu` layer share, inner-plane HS trace length, and Prim octile-MST detour ratio.
+3. **Routing Quality, Uncontrolled-Via Skew & Memory Specs (`quality_metrics.py`, 35%):** Read-only SHA-256 cached KiCad 10.0.9 DRC (`--refill-zones` + as-saved in `%TEMP%\ddr_eval_drc_cache\`), 4-layer (`F.Cu/In1.Cu/In2.Cu/B.Cu`) copper graph extraction, `G6` length parity, dangling stub detection, octilinear bend purity, `3W` spacing, return-path GND stitching coverage (`<= 1.50 mm`), **uncontrolled-via-length (`via_controlled_length_assumed = False`, `0.0 mm / 0.0 ps` per via)** pure-trace skew `ΔL (mm)` + `Δvias`, and **Xilinx UG933 / UG586 / JEDEC JESD79-3F (`MT41K256M16TW-107`)** `SPEC-1..SPEC-5` memory-spec auditing.
+4. **2D Inhomogeneous Laplace PDE & MTL Modal EM Field Solver (`em_solver.py`, 30%):** Vertex-centered finite-volume quasi-static 2D Laplace PDE (`div(eps * grad(phi)) = 0` for SPD Maxwell capacitance `C` and vacuum `C0 -> L = mu0 * eps0 * inv(C0)`) across `JLC04161H-3313` and `JLC04161H-7628` conformal soldermask/prepreg/core cross-sections (zero closed-form heuristics), 2M-port modal eigendecomposition for single-aggressor and true M-conductor multi-aggressor NEXT/FEXT (`1.35 V` swing, `t_r = 150 ps`), `S31`/`S41` at `800 MHz`, reference-plane macro void/split crossings, and accordion self-coupling delay push-out.
+
+See [benchmarks/EVALUATION_REPORT.md](benchmarks/EVALUATION_REPORT.md) for the complete 41-board scorecard, Pareto frontiers, and dark-theme visual dashboards under `benchmarks/eval_plots/`.
 
 ## Quick Start (Windows PowerShell)
 
@@ -79,8 +94,13 @@ C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe render `
   --input C:\Users\andy1\github\ddr-router-test\examples\kintex7_7k325t_4x_ddr3_routed_flyby.kicad_pcb `
   --out-dir C:\Users\andy1\github\ddr-router-test\benchmarks\renders --prefix kintex7_flyby
 
-# 5. Run the complete automated test suite
+# 5. Run the 4D DDR PCB evaluation engine (Placement/Routing Density, Skew/Vias, 2D Laplace EM)
+C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe evaluate `
+  --task all --workers 8 --plots `
+  --output-dir C:\Users\andy1\github\ddr-router-test\benchmarks
+
+# 6. Run the complete automated test suite
 C:\Users\andy1\github\ddr-router-test\.venv\Scripts\python.exe -m pytest C:\Users\andy1\github\ddr-router-test\tests -v
 ```
 
-See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for local KiCad 10 (`kicad-cli.exe`), MSVC ARM64, and `.venv` environment setup details, and [benchmarks/benchmark_scorecard.md](benchmarks/benchmark_scorecard.md) for the full 6-tier 25-board benchmark comparison.
+See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for local KiCad 10 (`kicad-cli.exe`), MSVC ARM64, and `.venv` environment setup details, [benchmarks/EVALUATION_REPORT.md](benchmarks/EVALUATION_REPORT.md) for the comprehensive 41-board 4D evaluation report & 2D EM dashboards, and [benchmarks/benchmark_scorecard.md](benchmarks/benchmark_scorecard.md) for the 6-tier 25-board routing benchmark scorecard.
