@@ -21,7 +21,19 @@ from ..model.geometry import Point2D, TraceSegment, Via
 
 TopologyMode = Literal["fly_by", "t_topology", "daisy_chain", "star", "multidrop"]
 PortalDirection = Literal["NORTH", "SOUTH", "EAST", "WEST", "NE", "NW", "SE", "SW"]
-BundleKind = Literal["BYTE0", "BYTE1", "BYTE2", "BYTE3", "ACC", "CK", "RST"]
+BundleKind = Literal[
+    "BYTE0",
+    "BYTE1",
+    "BYTE2",
+    "BYTE3",
+    "BYTE4",
+    "BYTE5",
+    "BYTE6",
+    "BYTE7",
+    "ACC",
+    "CK",
+    "RST",
+]
 UntangleStrategy = Literal["planar_direct", "yan_wong_detour", "via_matrix_2layer", "hybrid"]
 BayAxis = Literal["H", "V", "DIAG45", "DIAG135"]
 

@@ -265,7 +265,7 @@ class ByteLaneConfig(BaseModel):
 
 
 class NetGroupsConfig(BaseModel):
-    """Regex and explicit net-group classifiers for XC7Z020 + 2x DDR3L."""
+    """Regex and explicit net-group classifiers for 2x DDR3L (32-bit) and 4x DDR3L (64-bit)."""
 
     clock_pairs: List[ClockPairConfig] = Field(
         default_factory=lambda: [ClockPairConfig(name="CK", pos="DDR_CK_P", neg="DDR_CK_N")]
@@ -283,6 +283,18 @@ class NetGroupsConfig(BaseModel):
             ),
             ByteLaneConfig(
                 id=3, dram="U3", dqs_p="DDR_DQS3_P", dqs_n="DDR_DQS3_N", dm="DDR_DM3", dq_pattern=r"^DDR_DQ(2[4-9]|3[0-1])$"
+            ),
+            ByteLaneConfig(
+                id=4, dram="U4", dqs_p="DDR_DQS4_P", dqs_n="DDR_DQS4_N", dm="DDR_DM4", dq_pattern=r"^DDR_DQ(3[2-9])$"
+            ),
+            ByteLaneConfig(
+                id=5, dram="U4", dqs_p="DDR_DQS5_P", dqs_n="DDR_DQS5_N", dm="DDR_DM5", dq_pattern=r"^DDR_DQ(4[0-7])$"
+            ),
+            ByteLaneConfig(
+                id=6, dram="U5", dqs_p="DDR_DQS6_P", dqs_n="DDR_DQS6_N", dm="DDR_DM6", dq_pattern=r"^DDR_DQ(4[8-9]|5[0-5])$"
+            ),
+            ByteLaneConfig(
+                id=7, dram="U5", dqs_p="DDR_DQS7_P", dqs_n="DDR_DQS7_N", dm="DDR_DM7", dq_pattern=r"^DDR_DQ(5[6-9]|6[0-3])$"
             ),
         ]
     )

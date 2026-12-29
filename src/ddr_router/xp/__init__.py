@@ -9,6 +9,23 @@ Architecture (5 decoupled geometric stages + unified pipeline):
   6. ``pipeline_v2.py``        — End-to-end orchestration across all 5 topologies & KiCad 10 DRC verification
 """
 
+from .acc_ck_connector import AccCkSynthesisResult, synthesize_acc_ck_topology
+from .native_router import NativeRouteResult, route_with_native_octilinear
+from .pipeline_v2 import (
+    XPPipelineOptions,
+    XPPipelineResult,
+    run_xp_pipeline,
+    tune_routed_pcb_inplace,
+)
+from .post_optimize import (
+    DualDrcReport,
+    lp_channel_spread_and_pretune,
+    maximize_safe_trace_widths,
+    prune_and_merge_barrels,
+    require_connected_dual_drc,
+    save_filled_planes,
+)
+from .ribbon_connector import ByteLaneRibbonResult, synthesize_byte_lane_ribbons
 from .types import (
     AccordionBay,
     AccordionNetReport,
@@ -36,13 +53,17 @@ from .types import (
 )
 
 __all__ = [
+    "AccCkSynthesisResult",
     "AccordionBay",
     "AccordionNetReport",
     "AccordionTuningResult",
     "BayAxis",
     "BundleKind",
     "BundleMember",
+    "ByteLaneRibbonResult",
+    "DualDrcReport",
     "EscapePortal",
+    "NativeRouteResult",
     "OrderedEscapeResult",
     "PortalDirection",
     "RibbonPath",
@@ -55,8 +76,20 @@ __all__ = [
     "ViaMatrixEntry",
     "ViaMatrixPlan",
     "XPConfig",
+    "XPPipelineOptions",
+    "XPPipelineResult",
     "bend_angle_deg",
     "count_non_obtuse_bends",
+    "lp_channel_spread_and_pretune",
+    "maximize_safe_trace_widths",
     "polyline_length_mm",
     "polyline_to_segments",
+    "prune_and_merge_barrels",
+    "require_connected_dual_drc",
+    "route_with_native_octilinear",
+    "run_xp_pipeline",
+    "save_filled_planes",
+    "synthesize_acc_ck_topology",
+    "synthesize_byte_lane_ribbons",
+    "tune_routed_pcb_inplace",
 ]

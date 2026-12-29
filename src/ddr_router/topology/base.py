@@ -25,6 +25,28 @@ class NetTerminals:
     other_pads: List[Pad] = field(default_factory=list)
 
 
+def resolve_dram_order(
+    board: BoardModel,
+    config: RouterConfig,
+) -> List[str]:
+    """Resolve ordered DRAM BGA references present on ``board`` (2x or 4x inline DRAMs).
+
+    Starts with ``config.topology.addr_cmd_ctrl_clock.dram_order`` intersected with
+    ``board.bgas`` (excluding ``source_ref``), then appends any additional non-source
+    BGAs present on the board sorted left-to-right by ``(center.x, center.y, ref)``.
+    """
+    src_ref = config.topology.addr_cmd_ctrl_clock.source_ref
+    cfg_order = list(config.topology.addr_cmd_ctrl_clock.dram_order)
+    present_bgas = {ref for ref in board.bgas if ref != src_ref}
+
+    ordered: List[str] = [r for r in cfg_order if r in present_bgas]
+    seen = set(ordered)
+    extras = [r for r in present_bgas if r not in seen]
+    extras.sort(key=lambda r: (board.bgas[r].center.x, board.bgas[r].center.y, r))
+    ordered.extend(extras)
+    return ordered if ordered else cfg_order
+
+
 def resolve_net_terminals(
     board: BoardModel,
     net_id: int,
@@ -32,7 +54,7 @@ def resolve_net_terminals(
 ) -> NetTerminals:
     """Discover source SoC pad, ordered DRAM pads, and VTT termination pads for a net."""
     src_ref = config.topology.addr_cmd_ctrl_clock.source_ref
-    dram_order = list(config.topology.addr_cmd_ctrl_clock.dram_order)
+    dram_order = resolve_dram_order(board, config)
     vtt_prefix = config.topology.addr_cmd_ctrl_clock.vtt_termination.resistor_prefix.upper()
 
     pads = board.get_pads_by_net(net_id)

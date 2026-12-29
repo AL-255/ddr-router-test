@@ -8,13 +8,14 @@ from pathlib import Path
 import pytest
 
 from ddr_router.config.presets import build_preset_config
-from ddr_router.escape.mcmf_escape import escape_all_bgas
 from ddr_router.io.kicad_mod import embed_official_footprint
 from ddr_router.io.kicad_reader import read_kicad_pcb
 from ddr_router.io.kicad_writer import write_kicad_pcb
-from ddr_router.model.solution import RoutingSolution
+from ddr_router.model.solution import PinSwapMap, RoutingSolution
 from ddr_router.verify.channel_capacity import analyze_channel_capacity
 from ddr_router.verify.kicad_drc import find_kicad_cli, run_kicad_drc
+from ddr_router.xp.ordered_escape import run_ordered_escape
+from ddr_router.xp.types import XPConfig, count_non_obtuse_bends
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 UNROUTED_PCB = REPO_ROOT / "examples" / "zynq7020_ddr3_unrouted.kicad_pcb"
@@ -69,10 +70,14 @@ def test_real_72x64_unrouted_board_and_dual_port_escape(tmp_path: Path) -> None:
     assert len(board.footprints["U2"].pads) == 96
     assert len(board.footprints["U3"].pads) == 96
 
-    esc = escape_all_bgas(board, cfg, target_net_ids=set(board.ddr_groups.all_ddr_net_ids))
-    assert len(esc.escaped_pins) == 169
+    xcfg = XPConfig.from_router_config(cfg)
+    esc = run_ordered_escape(board, cfg, xcfg, target_net_ids=set(board.ddr_groups.all_ddr_net_ids))
+    assert len(esc.portals) == 169
     assert len(esc.unrouted_pins) == 0
-    assert len(esc.secondary_ports) >= 8
+    assert esc.inversions_after == 0
+    assert esc.diff_pair_via_parity_ok
+    bad_bends, _tot = count_non_obtuse_bends(esc.segments, min_angle_deg=130.0)
+    assert bad_bends == 0
 
     if find_kicad_cli() is not None:
         drc_unr = run_kicad_drc(UNROUTED_PCB)
@@ -80,7 +85,11 @@ def test_real_72x64_unrouted_board_and_dual_port_escape(tmp_path: Path) -> None:
 
         esc_pcb = tmp_path / "escape_only.kicad_pcb"
         shutil.copy2(UNROUTED_PCB.with_suffix(".kicad_pro"), esc_pcb.with_suffix(".kicad_pro"))
-        sol = RoutingSolution(segments=list(esc.all_segments), vias=list(esc.all_vias))
+        sol = RoutingSolution(
+            segments=list(esc.segments),
+            vias=list(esc.vias),
+            pin_swaps=PinSwapMap(pad_net_swaps=dict(esc.pin_swaps)),
+        )
         write_kicad_pcb(UNROUTED_PCB, esc_pcb, solution=sol)
         drc_esc = run_kicad_drc(esc_pcb)
         assert drc_esc.error_count == 0

@@ -11,6 +11,7 @@ from ..model.solution import TopologyTree
 from .base import (
     NetTerminals,
     project_point_outside_courtyards,
+    resolve_dram_order,
     resolve_net_terminals,
     synthesize_point_to_point,
 )
@@ -129,6 +130,7 @@ def synthesize_topologies(
 __all__ = [
     "NetTerminals",
     "project_point_outside_courtyards",
+    "resolve_dram_order",
     "resolve_net_terminals",
     "synthesize_daisy_chain",
     "synthesize_flyby",

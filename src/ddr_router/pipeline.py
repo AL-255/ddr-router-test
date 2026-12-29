@@ -227,104 +227,37 @@ def run_ddr_routing_pipeline(
     )
     timings["stage_d_global"] = time.perf_counter() - t0
 
-    # Fast exact-EDT 0.10 mm 2-layer grid PathFinder + surgical KiCad-DRC repair
-    # for full-bus multi-DRAM boards (>= 35 DDR nets, >= 2 BGAs).
+    # Default XP-grade 5-stage engine for full-bus multi-DRAM boards
+    # (>= 35 DDR nets, >= 2 BGAs) across ALL 5 topologies (never falls back to grid_pathfinder!).
     if (
         len(target_ids) >= 35
         and len(board.bgas) >= 2
         and opts.enable_bga_escape_plan
         and cfg.topology.addr_cmd_ctrl_clock.mode in ("fly_by", "multidrop", "t_topology", "star", "daisy_chain")
     ):
-        from .detail_route.drc_repair import repair_kicad_pcb_drc
-        from .detail_route.grid_pathfinder import route_grid_pathfinder
+        from .xp.pipeline_v2 import XPPipelineOptions, run_xp_pipeline
 
-        t0 = time.perf_counter()
-        pf_res = route_grid_pathfinder(
-            in_path,
-            out_path,
-            cfg.topology.addr_cmd_ctrl_clock.mode,
-            cfg.stackup.preset,
-            max_iters=max(opts.max_detail_iterations, 22),
+        xopts = XPPipelineOptions(
+            enable_pin_swap=opts.enable_pin_swap,
+            enable_accordions=opts.enable_length_tuning,
+            run_drc=opts.run_drc,
+            grid_step_mm=opts.grid_step_mm,
+            max_pf_iters=max(opts.max_detail_iterations, 20),
+            max_accordion_amplitude_mm=opts.max_meander_amplitude_mm,
+            render_dir=opts.render_dir,
+            render_zoom=opts.render_zoom,
+            kicad_cli=opts.kicad_cli,
             verbose=False,
         )
-        if (
-            opts.run_drc
-            and pf_res.get("routed") == pf_res.get("total")
-            and pf_res.get("drc_unconnected") == 0
-            and int(pf_res.get("drc_errors", 0)) > 0
-        ):
-            repair_kicad_pcb_drc(
-                out_path,
-                out_path,
-                cfg.topology.addr_cmd_ctrl_clock.mode,
-                cfg.stackup.preset,
-                max_rounds=35,
-                verbose=False,
-            )
-        timings["stage_e_detail"] = time.perf_counter() - t0
-
-        routed_board = read_kicad_pcb(out_path, cfg)
-        routed_segs = [s for s in routed_board.segments if s.net_id in target_ids]
-        routed_vias = [v for v in routed_board.vias if v.net_id in target_ids]
-        routed_nids = {s.net_id for s in routed_segs}
-        unrouted_nids = target_ids - routed_nids
-        solution = RoutingSolution(
-            routed_net_ids=routed_nids,
-            segments=routed_segs,
-            vias=routed_vias,
-            topologies=topologies,
-            replace_existing_ddr_copper=True,
-        )
+        xres = run_xp_pipeline(in_path, out_path, cfg, xopts)
+        timings.update(xres.stage_timings_s)
+        unrouted_nids = target_ids - xres.solution.routed_net_ids
         detail_rep = DetailRoutingReport(
-            solution=solution,
-            iterations=max(opts.max_detail_iterations, 22),
+            solution=xres.solution,
+            iterations=xopts.max_pf_iters,
             converged=(len(unrouted_nids) == 0),
             unrouted_net_ids=unrouted_nids,
         )
-        t0 = time.perf_counter()
-        tuning_rep_gp: Optional[TuningReport] = None
-        if opts.enable_length_tuning and len(unrouted_nids) == 0 and solution.segments:
-            cand_sol, cand_tune = tune_routing_solution(
-                routed_board,
-                solution,
-                cfg,
-                package_delays_ps=opts.package_delays_ps,
-                max_meander_amplitude_mm=opts.max_meander_amplitude_mm,
-            )
-            if opts.run_drc:
-                tmp_tune = out_path.with_suffix(".tune_tmp.kicad_pcb")
-                write_kicad_pcb(out_path, tmp_tune, solution=cand_sol)
-                _sync_kicad_project_file(out_path, tmp_tune)
-                cand_drc = run_kicad_drc(tmp_tune, kicad_cli=opts.kicad_cli)
-                if cand_drc.error_count == 0 and cand_drc.unconnected_count == 0:
-                    out_path.write_bytes(tmp_tune.read_bytes())
-                    solution = cand_sol
-                    tuning_rep_gp = cand_tune
-                tmp_tune.unlink(missing_ok=True)
-                tmp_tune.with_suffix(".kicad_pro").unlink(missing_ok=True)
-            else:
-                write_kicad_pcb(out_path, out_path, solution=cand_sol)
-                solution = cand_sol
-                tuning_rep_gp = cand_tune
-        timings["stage_f_length_tune"] = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        audit_rep = audit_kicad_pcb(
-            out_path,
-            cfg,
-            package_delays_ps=opts.package_delays_ps,
-        )
-        drc_rep = run_kicad_drc(out_path, kicad_cli=opts.kicad_cli) if opts.run_drc else None
-        rendered: Dict[str, Path] = {}
-        if opts.render_dir is not None:
-            rendered = render_board_views(
-                out_path,
-                opts.render_dir,
-                prefix=f"{out_path.stem}",
-                zoom=opts.render_zoom,
-                kicad_cli=opts.kicad_cli,
-            )
-        timings["stage_g_verify"] = time.perf_counter() - t0
         return PipelineResult(
             input_pcb=in_path,
             output_pcb=out_path,
@@ -334,13 +267,13 @@ def run_ddr_routing_pipeline(
             topologies=topologies,
             global_result=global_res,
             detail_report=detail_rep,
-            solution=solution,
-            audit_report=audit_rep,
+            solution=xres.solution,
+            audit_report=xres.audit_report,
             pin_swap_result=pin_swap_res,
             escape_plan=escape_plan,
-            tuning_report=tuning_rep_gp,
-            drc_report=drc_rep,
-            rendered_views=rendered,
+            tuning_report=None,
+            drc_report=xres.drc_report,
+            rendered_views=xres.rendered_views,
         )
 
     # Stage (e): 45-deg octilinear PathFinder detailed routing + diff-pair + stitching

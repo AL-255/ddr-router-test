@@ -455,55 +455,58 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
     y_bot_et = round(vtt_y_et0 + (len(VTT_EAST_TOP_NETS) - 1) * vtt_step, 4)
     y_bot_eu = round(vtt_y_e0 + (len(VTT_EAST_UPPER_NETS) - 1) * vtt_step, 4)
     y_bot_el = round(vtt_y_el0 + (len(VTT_EAST_LOWER_NETS) - 1) * vtt_step, 4)
-    # F.Cu VTT spines split cleanly per bank; West-lower ties on F.Cu behind R_VTT at x=39.6 so
-    # B.Cu x=27..45, y=10.5..24.5 stays 100% OPEN for all 9 FB nets (CK + 7 ACC)!
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, 13.0, vtt_rail_w, y_bot_w, 0.30, "vtt_rail_w"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, y_bot_w, 39.6, y_bot_w, 0.25, "vtt_wl_f1"))
-    segs.append(_seg(nid["VTT"], "F.Cu", 39.6, y_bot_w, 39.6, y_bot_wl, 0.25, "vtt_wl_f2"))
-    segs.append(_seg(nid["VTT"], "F.Cu", 39.6, vtt_y_wl0, vtt_rail_w, vtt_y_wl0, 0.25, "vtt_wl_f3"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, vtt_y_wl0, vtt_rail_w, y_bot_wl, 0.30, "vtt_rail_wl"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, vtt_y_et0, vtt_rail_e, y_bot_et, 0.30, "vtt_rail_et"))
+    # Short local bank bus bars on F.Cu + B.Cu East, united cleanly via In2.Cu (ZERO F.Cu VTT walls,
+    # ZERO B.Cu perimeter/north VTT walls blocking high-speed XP ribbons!)
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, 13.2, vtt_rail_w, y_bot_w, 0.30, "vtt_rail_w"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, round(vtt_y_wl0 - 0.8, 4), vtt_rail_w, y_bot_wl, 0.30, "vtt_rail_wl"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_et0 - 0.8, 4), vtt_rail_e, y_bot_et, 0.30, "vtt_rail_et"))
     segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_e0 - 0.8, 4), vtt_rail_e, y_bot_eu, 0.30, "vtt_rail_eu"))
     segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_el0 - 0.8, 4), vtt_rail_e, y_bot_el, 0.30, "vtt_rail_el"))
-    _add_via(nid["VTT"], vtt_rail_w, 13.0, "vtt_tie_w")
+    # Local B.Cu East pad-2 spine uniting R_VTT18..26 (y=11.4..21.0) -> shares East vias on x=56.81
+    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_e, round(vtt_y_et0 - 0.8, 4), vtt_rail_e, round(vtt_y_el0 - 0.8, 4), 0.30, "vtt_bcu_e"))
+    _add_via(nid["VTT"], vtt_rail_w, 13.2, "vtt_tie_w")
+    _add_via(nid["VTT"], vtt_rail_w, round(vtt_y_wl0 - 0.8, 4), "vtt_tie_wl")
     _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_et0 - 0.8, 4), "vtt_tie_et")
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_et0 - 0.8, 4), vtt_rail_e, vtt_y_et0, 0.30, "vtt_tet_f"))
     _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_e0 - 0.8, 4), "vtt_tie_eu")
     _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_el0 - 0.8, 4), "vtt_tie_el")
-    # NW/NE F.Cu pair VTT bridges -> tie straight NORTH on F.Cu to vias on vtt_bcu_tie (y=7.89),
-    # clear of R_VTT18..26 (x=43.8..53.4) and leaving B.Cu y=9.2..12.8 100% OPEN!
-    segs.append(_seg(nid["VTT"], "F.Cu", 43.0, 9.89, 45.8, 9.89, 0.25, "vtt_nw_f"))
-    segs.append(_seg(nid["VTT"], "F.Cu", 43.0, 9.89, 43.0, vtt_tie_y, 0.25, "vtt_nw_f2"))
-    _add_via(nid["VTT"], 43.0, vtt_tie_y, "vtt_nw_via")
-    segs.append(_seg(nid["VTT"], "F.Cu", 51.8, 9.89, 54.4, 9.89, 0.25, "vtt_ne_f"))
-    segs.append(_seg(nid["VTT"], "F.Cu", 54.4, 9.89, 54.4, vtt_tie_y, 0.25, "vtt_ne_f2"))
-    _add_via(nid["VTT"], 54.4, vtt_tie_y, "vtt_ne_via")
-    # B.Cu VTT rail uniting all 9 B.Cu R_VTT pad-2s (y=7.89) + West (only y=7.89..13.0!) + East!
-    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_w, vtt_tie_y, vtt_rail_e, vtt_tie_y, 0.30, "vtt_bcu_tie"))
-    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_w, vtt_tie_y, vtt_rail_w, 13.0, 0.30, "vtt_bcu_w"))
-    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_e, vtt_tie_y, vtt_rail_e, round(vtt_y_el0 - 0.8, 4), 0.30, "vtt_bcu_e"))
+    # NW/NE F.Cu pair VTT bridges -> local vias right north of pad-2s, tied on In2.Cu!
+    segs.append(_seg(nid["VTT"], "F.Cu", 44.6, 9.89, 45.8, 9.89, 0.25, "vtt_nw_f"))
+    segs.append(_seg(nid["VTT"], "F.Cu", 44.6, 9.89, 44.6, 9.1, 0.25, "vtt_nw_f2"))
+    _add_via(nid["VTT"], 44.6, 9.1, "vtt_nw_via")
+    segs.append(_seg(nid["VTT"], "F.Cu", 51.8, 9.89, 53.0, 9.89, 0.25, "vtt_ne_f"))
+    segs.append(_seg(nid["VTT"], "F.Cu", 53.0, 9.89, 53.0, 9.1, 0.25, "vtt_ne_f2"))
+    _add_via(nid["VTT"], 53.0, 9.1, "vtt_ne_via")
+    # Clean DC VTT spine on In2.Cu uniting all VTT banks (KiCad refills VDD_DDR zone cleanly around it!)
+    aux_in2_links: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = [
+        ("VTT", (vtt_rail_w, round(vtt_y_wl0 - 0.8, 4)), (vtt_rail_w, 13.2)),
+        ("VTT", (vtt_rail_w, 13.2), (44.6, 9.1)),
+        ("VTT", (44.6, 9.1), (53.0, 9.1)),
+        ("VTT", (53.0, 9.1), (vtt_rail_e, round(vtt_y_et0 - 0.8, 4))),
+        ("VTT", (vtt_rail_e, round(vtt_y_et0 - 0.8, 4)), (vtt_rail_e, round(vtt_y_e0 - 0.8, 4))),
+        ("VTT", (vtt_rail_e, round(vtt_y_e0 - 0.8, 4)), (vtt_rail_e, round(vtt_y_el0 - 0.8, 4))),
+    ]
 
-    # 4. R_RST (4.7k pull-down on DDR_DRST_B to GND) right north-east of U3.T2
+    # 4. R_RST (4.7k pull-down on DDR_DRST_B to GND) tucked tightly NE of U3 (<=3mm!)
     footprints.append(
         embed_official_footprint(
             "Resistor_SMD",
             "R_0402_1005Metric",
             reference="R_RST",
             value="4.7k",
-            at_xy_rot=(59.6, 6.7, 0.0),
+            at_xy_rot=(56.3, 9.2, 0.0),
             pad_nets={"1": (nid["DDR_DRST_B"], "DDR_DRST_B"), "2": (nid["GND"], "GND")},
             hide_ref=False,
             hide_val=True,
         )
     )
-    _add_via(nid["GND"], 60.8, 6.7, "rst_gnd_via")
-    segs.append(_seg(nid["GND"], "F.Cu", 60.11, 6.7, 60.8, 6.7, 0.20, "rst_gnd_seg"))
+    _add_via(nid["GND"], 57.5, 9.2, "rst_gnd_via")
+    segs.append(_seg(nid["GND"], "F.Cu", 56.81, 9.2, 57.5, 9.2, 0.20, "rst_gnd_seg"))
 
-    # 5. R_ZQ1 (240 ohm on U2_ZQ) & R_ZQ2 (240 ohm on U3_ZQ) -> pad 1 vias ready for B.Cu A* route
+    # 5. R_ZQ1 (240 ohm on U2_ZQ) & R_ZQ2 (240 ohm on U3_ZQ) tucked <= 3.0mm from DRAM courtyards!
     aux_bcu_links: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
-    for rref, zqnet, rx, ry in (
-        ("R_ZQ1", "U2_ZQ", 13.3, 16.2),
-        ("R_ZQ2", "U3_ZQ", 41.3, 22.8),
+    for rref, zqnet, rx, ry, rrot in (
+        ("R_ZQ1", "U2_ZQ", 16.2, 16.2, 180.0),
+        ("R_ZQ2", "U3_ZQ", 41.8, 22.8, 0.0),
     ):
         footprints.append(
             embed_official_footprint(
@@ -511,25 +514,30 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
                 "R_0402_1005Metric",
                 reference=rref,
                 value="240",
-                at_xy_rot=(rx, ry, 0.0),
+                at_xy_rot=(rx, ry, rrot),
                 pad_nets={"1": (nid[zqnet], zqnet), "2": (nid["GND"], "GND")},
                 hide_ref=False,
                 hide_val=True,
             )
         )
-        r1x = round(rx - 0.51, 4)
+        sx = 1.0 if rrot == 180.0 else -1.0
+        r1x = round(rx + sx * 0.51, 4)
         rvx, rvy = round(r1x, 4), round(ry + 1.0, 4)
         _add_via(nid[zqnet], rvx, rvy, f"{rref}_pad_via")
         segs.append(_seg(nid[zqnet], "F.Cu", rvx, rvy, r1x, ry, 0.14, f"{rref}_f1"))
-        aux_bcu_links.append((zqnet, non_ddr_bga_vias[zqnet][0], (rvx, rvy)))
-        gvx = round(rx + 1.2, 4)
+        if zqnet == "U3_ZQ":
+            # Route DC U3_ZQ cleanly on In2.Cu so B.Cu U3:W stays 100% open for all DDR signals!
+            aux_in2_links.append((zqnet, non_ddr_bga_vias[zqnet][0], (rvx, rvy)))
+        else:
+            aux_bcu_links.append((zqnet, non_ddr_bga_vias[zqnet][0], (rvx, rvy)))
+        gvx = round(rx - sx * 1.2, 4)
         _add_via(nid["GND"], gvx, ry, f"{rref}_gnd_via")
-        segs.append(_seg(nid["GND"], "F.Cu", round(rx + 0.51, 4), ry, gvx, ry, 0.20, f"{rref}_gnd"))
+        segs.append(_seg(nid["GND"], "F.Cu", round(rx - sx * 0.51, 4), ry, gvx, ry, 0.20, f"{rref}_gnd"))
 
-    # 6. R_VRN (80.6 ohm to VDD_DDR) & R_VRP (80.6 ohm to GND) below U1
+    # 6. R_VRN (80.6 ohm to VDD_DDR) & R_VRP (80.6 ohm to GND) tucked <= 2mm below U1 south courtyard!
     for rref, vnet, pwr_net, rx, ry in (
-        ("R_VRN", "DDR_VRN", "VDD_DDR", 30.8, 59.8),
-        ("R_VRP", "DDR_VRP", "GND", 36.8, 59.8),
+        ("R_VRN", "DDR_VRN", "VDD_DDR", 33.4, 57.4),
+        ("R_VRP", "DDR_VRP", "GND", 38.2, 57.4),
     ):
         footprints.append(
             embed_official_footprint(
@@ -544,92 +552,90 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
             )
         )
         r1x = round(rx - 0.51, 4)
-        rvx, rvy = r1x, round(ry - 1.0, 4)
+        rvx, rvy = r1x, round(ry - 0.95, 4)
         _add_via(nid[vnet], rvx, rvy, f"{rref}_pad_via")
         segs.append(_seg(nid[vnet], "F.Cu", rvx, rvy, r1x, ry, 0.14, f"{rref}_f1"))
         aux_bcu_links.append((vnet, non_ddr_bga_vias[vnet][0], (rvx, rvy)))
-        pvx = round(rx + 1.2, 4)
-        _add_via(nid[pwr_net], pvx, ry, f"{rref}_pwr_via")
-        segs.append(_seg(nid[pwr_net], "F.Cu", round(rx + 0.51, 4), ry, pvx, ry, 0.20, f"{rref}_pwr"))
+        r2x = round(rx + 0.51, 4)
+        pvx, pvy = r2x, round(ry + 0.95, 4)
+        _add_via(nid[pwr_net], pvx, pvy, f"{rref}_pwr_via")
+        segs.append(_seg(nid[pwr_net], "F.Cu", r2x, ry, pvx, pvy, 0.20, f"{rref}_pwr"))
 
-    # 7. VREF_DDR divider (R_VREF1, R_VREF2) + C19 decoupling cap at far-left edge (x=6.0)
+    # 7. VREF_DDR divider (R_VREF1, R_VREF2) + C19 tucked tightly <= 2.5mm WEST of U1 (x=24.4)!
+    # Routed cleanly as a quiet DC reference trace on In2.Cu (ZERO 60mm B.Cu perimeter antenna loops!)
     footprints.append(
         embed_official_footprint(
             "Resistor_SMD", "R_0402_1005Metric",
-            reference="R_VREF1", value="1k", at_xy_rot=(6.0, 38.0, 0.0),
+            reference="R_VREF1", value="1k", at_xy_rot=(24.4, 44.2, 0.0),
             pad_nets={"1": (nid["VDD_DDR"], "VDD_DDR"), "2": (nid["VREF_DDR"], "VREF_DDR")},
         )
     )
     footprints.append(
         embed_official_footprint(
             "Resistor_SMD", "R_0402_1005Metric",
-            reference="R_VREF2", value="1k", at_xy_rot=(6.0, 40.5, 0.0),
+            reference="R_VREF2", value="1k", at_xy_rot=(24.4, 45.8, 0.0),
             pad_nets={"1": (nid["GND"], "GND"), "2": (nid["VREF_DDR"], "VREF_DDR")},
         )
     )
-    _add_via(nid["VDD_DDR"], 4.5, 38.0, "vref1_vdd")
-    segs.append(_seg(nid["VDD_DDR"], "F.Cu", 4.5, 38.0, 5.49, 38.0, 0.20, "vref1_vdd_s"))
-    _add_via(nid["GND"], 4.5, 40.5, "vref2_gnd")
-    segs.append(_seg(nid["GND"], "F.Cu", 4.5, 40.5, 5.49, 40.5, 0.20, "vref2_gnd_s"))
-    segs.append(_seg(nid["VREF_DDR"], "F.Cu", 6.51, 38.0, 6.51, 43.0, 0.20, "vref_join"))
-    _add_via(nid["VREF_DDR"], 7.8, 39.25, "vref_src_via")
-    segs.append(_seg(nid["VREF_DDR"], "F.Cu", 6.51, 39.25, 7.8, 39.25, 0.20, "vref_src_s"))
-    # Route VREF_DDR on B.Cu cleanly in two branches so it NEVER enters U1 Bank 502 (y=39.2..42.8):
-    # - South branch: divider (7.8, 39.25) -> U1 VREF vias (south of Bank 502 at y>=43.6)
-    # - North branch: divider (7.8, 39.25) -> far-left/top perimeter (x=4.0, y=2.0) -> U2/U3 VREF vias
+    _add_via(nid["VDD_DDR"], 23.1, 44.2, "vref1_vdd")
+    segs.append(_seg(nid["VDD_DDR"], "F.Cu", 23.1, 44.2, 23.89, 44.2, 0.20, "vref1_vdd_s"))
+    _add_via(nid["GND"], 23.1, 45.8, "vref2_gnd")
+    segs.append(_seg(nid["GND"], "F.Cu", 23.1, 45.8, 23.89, 45.8, 0.20, "vref2_gnd_s"))
+    segs.append(_seg(nid["VREF_DDR"], "F.Cu", 24.91, 44.2, 24.91, 47.4, 0.20, "vref_join"))
+    _add_via(nid["VREF_DDR"], 25.8, 45.8, "vref_src_via")
+    segs.append(_seg(nid["VREF_DDR"], "F.Cu", 24.91, 45.8, 25.8, 45.8, 0.20, "vref_src_s"))
+
     u1_vrefs = sorted((p for p in non_ddr_bga_vias["VREF_DDR"] if p[1] > 35.0), key=lambda p: p[0])
     dram_vrefs = sorted((p for p in non_ddr_bga_vias["VREF_DDR"] if p[1] <= 35.0), key=lambda p: (p[0], p[1]))
     if u1_vrefs:
-        aux_bcu_links.append(("VREF_DDR", (7.8, 39.25), (24.8, 45.6)))
-        aux_bcu_links.append(("VREF_DDR", (24.8, 45.6), u1_vrefs[0]))
+        # Keep U1 VREF_DDR strictly south of Bank 502 rows 1..5 (y >= 43.8) so 0 U1 dogbones are blocked!
+        aux_in2_links.append(("VREF_DDR", (25.8, 45.8), (u1_vrefs[0][0], 45.8)))
+        aux_in2_links.append(("VREF_DDR", (u1_vrefs[0][0], 45.8), u1_vrefs[0]))
         for a_pt, b_pt in zip(u1_vrefs[:-1], u1_vrefs[1:]):
-            aux_bcu_links.append(("VREF_DDR", a_pt, b_pt))
+            aux_in2_links.append(("VREF_DDR", (a_pt[0], 45.8), (b_pt[0], 45.8)))
+            aux_in2_links.append(("VREF_DDR", (b_pt[0], 45.8), b_pt))
     if dram_vrefs:
         u2_v = sorted((p for p in dram_vrefs if p[0] < 36.0), key=lambda p: p[1])
         u3_v = sorted((p for p in dram_vrefs if p[0] >= 36.0), key=lambda p: p[1])
-        aux_bcu_links.append(("VREF_DDR", (7.8, 39.25), (4.0, 2.0)))
+        # Exit west of U1 courtyard (x=25.8) north to y=29.0 so U1 Bank 502 rows 1..5 stay 100% open!
+        aux_in2_links.append(("VREF_DDR", (25.8, 45.8), (25.8, 29.0)))
         if u2_v:
-            # Enter U2 VREF from the far-west side (x=15.0) so B.Cu north highway stays 100% open!
-            aux_bcu_links.append(("VREF_DDR", (4.0, 2.0), (15.0, 16.4)))
-            aux_bcu_links.append(("VREF_DDR", (15.0, 16.4), u2_v[0]))
-            for a_pt, b_pt in zip(u2_v[:-1], u2_v[1:]):
-                aux_bcu_links.append(("VREF_DDR", a_pt, b_pt))
+            # Enter U2 VREF through U2's depopulated center alley (cols 4-6, x=22.8)
+            aux_in2_links.append(("VREF_DDR", (25.8, 29.0), (22.8, 28.0)))
+            aux_in2_links.append(("VREF_DDR", (22.8, 28.0), (22.8, 19.2)))
+            for pt in u2_v:
+                aux_in2_links.append(("VREF_DDR", (22.8, 19.2), pt))
         if u3_v:
-            # Route U3 VREF along top edge y=2.0 -> far-east x=63.0 -> below U3 (y=25.8) so
-            # B.Cu U3:E (y=11.4..23.5) is 100% OPEN for CK_P/N and all 7 FB tails!
-            aux_bcu_links.append(("VREF_DDR", (4.0, 2.0), (63.0, 2.0)))
-            aux_bcu_links.append(("VREF_DDR", (63.0, 2.0), (63.0, 25.8)))
-            aux_bcu_links.append(("VREF_DDR", (63.0, 25.8), (54.0, 25.8)))
-            aux_bcu_links.append(("VREF_DDR", (54.0, 25.8), (54.0, 20.8)))
-            aux_bcu_links.append(("VREF_DDR", (54.0, 20.8), u3_v[-1]))
-            if len(u3_v) >= 2:
-                aux_bcu_links.append(("VREF_DDR", u3_v[-1], (52.4, 19.2)))
-                aux_bcu_links.append(("VREF_DDR", (52.4, 19.2), (48.4, 19.2)))
-                aux_bcu_links.append(("VREF_DDR", (48.4, 19.2), u3_v[0]))
+            # Enter U3 VREF through U3's depopulated center alley (cols 4-6, x=48.8)
+            aux_in2_links.append(("VREF_DDR", (25.8, 29.0), (48.8, 29.0)))
+            aux_in2_links.append(("VREF_DDR", (48.8, 29.0), (48.8, 19.2)))
+            for pt in u3_v:
+                aux_in2_links.append(("VREF_DDR", (48.8, 19.2), pt))
 
-    # 8. Decoupling capacitors (C1..C19, official C_0402_1005Metric) around U1, U2, U3, VTT, VREF
+    # 8. Decoupling capacitors (C1..C19, official C_0402_1005Metric) tucked <= 2.5mm from ICs!
     decap_specs: List[Tuple[str, str, float, float, str]] = [
-        ("C1", "100nF", 23.8, 58.8, "VDD_DDR"),
-        ("C2", "100nF", 27.3, 58.8, "VDD_DDR"),
-        ("C3", "100nF", 42.8, 58.8, "VDD_DDR"),
-        ("C4", "100nF", 46.3, 58.8, "VDD_DDR"),
-        ("C5", "4.7uF", 48.8, 46.8, "VDD_DDR"),
-        ("C6", "4.7uF", 22.8, 46.8, "VDD_DDR"),
-        ("C7", "100nF", 13.3, 21.2, "VDD_DDR"),
-        ("C8", "100nF", 13.3, 24.2, "VDD_DDR"),
-        ("C9", "100nF", 13.3, 12.2, "VDD_DDR"),
-        ("C10", "4.7uF", 13.3, 9.2, "VDD_DDR"),
-        ("C11", "100nF", 59.3, 25.7, "VDD_DDR"),
-        ("C12", "100nF", 59.3, 28.7, "VDD_DDR"),
-        ("C13", "100nF", 59.3, 31.7, "VDD_DDR"),
-        ("C14", "4.7uF", 59.3, 34.7, "VDD_DDR"),
-        ("C15", "100nF", 38.3, 14.2, "VTT"),
-        ("C16", "100nF", 38.3, 17.8, "VTT"),
-        ("C17", "100nF", 59.3, 15.0, "VTT"),
-        ("C18", "4.7uF", 59.3, 18.6, "VTT"),
+        ("C1", "100nF", 27.6, 57.4, "VDD_DDR"),
+        ("C2", "100nF", 30.4, 57.4, "VDD_DDR"),
+        ("C3", "100nF", 41.2, 57.4, "VDD_DDR"),
+        ("C4", "100nF", 44.0, 57.4, "VDD_DDR"),
+        ("C5", "4.7uF", 46.6, 46.8, "VDD_DDR"),
+        ("C6", "4.7uF", 24.4, 49.4, "VDD_DDR"),
+        ("C7", "100nF", 16.2, 19.2, "VDD_DDR"),
+        ("C8", "100nF", 16.2, 22.0, "VDD_DDR"),
+        ("C9", "100nF", 16.2, 13.4, "VDD_DDR"),
+        ("C10", "4.7uF", 16.2, 24.8, "VDD_DDR"),
+        ("C11", "100nF", 59.0, 22.8, "VDD_DDR"),
+        ("C12", "100nF", 59.0, 25.4, "VDD_DDR"),
+        ("C13", "100nF", 59.0, 28.0, "VDD_DDR"),
+        ("C14", "4.7uF", 59.0, 30.6, "VDD_DDR"),
+        ("C15", "100nF", 38.8, 14.2, "VTT"),
+        ("C16", "100nF", 38.8, 17.8, "VTT"),
+        ("C17", "100nF", 58.8, 15.0, "VTT"),
+        ("C18", "4.7uF", 58.8, 18.6, "VTT"),
     ]
     for cref, cval, cx, cy, pnet in decap_specs:
         is_west_vtt = (pnet == "VTT" and cx < U3_POS[0])
+        is_east_vtt = (pnet == "VTT" and cx >= U3_POS[0])
         rot = 180.0 if is_west_vtt else 0.0
         footprints.append(
             embed_official_footprint(
@@ -649,30 +655,33 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
             _add_via(nid["GND"], gvx, cy, f"{cref}_gnd_via")
             segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, gvx, cy, 0.20, f"{cref}_gnd_s"))
             segs.append(_seg(nid["VTT"], "F.Cu", p1x, cy, vtt_rail_w, cy, 0.25, f"{cref}_vtt_s"))
-        else:
+        elif is_east_vtt:
             p1x, p2x = round(cx - 0.48, 4), round(cx + 0.48, 4)
             gvx = round(cx + 1.25, 4)
             _add_via(nid["GND"], gvx, cy, f"{cref}_gnd_via")
             segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, gvx, cy, 0.20, f"{cref}_gnd_s"))
-            if pnet == "VDD_DDR":
-                pvx = round(cx - 1.25, 4)
-                _add_via(nid["VDD_DDR"], pvx, cy, f"{cref}_vdd_via")
-                segs.append(_seg(nid["VDD_DDR"], "F.Cu", p1x, cy, pvx, cy, 0.20, f"{cref}_vdd_s"))
-            elif pnet == "VTT":
-                segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, cy, p1x, cy, 0.25, f"{cref}_vtt_s"))
+            segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, cy, p1x, cy, 0.25, f"{cref}_vtt_s"))
+        else:
+            # Compact symmetric vertical-drop vias (0.96mm apart, zero horizontal neighbor clash!)
+            p1x, p2x = round(cx - 0.48, 4), round(cx + 0.48, 4)
+            vy = round(cy + 0.95, 4)
+            _add_via(nid["VDD_DDR"], p1x, vy, f"{cref}_vdd_via")
+            segs.append(_seg(nid["VDD_DDR"], "F.Cu", p1x, cy, p1x, vy, 0.20, f"{cref}_vdd_s"))
+            _add_via(nid["GND"], p2x, vy, f"{cref}_gnd_via")
+            segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, p2x, vy, 0.20, f"{cref}_gnd_s"))
 
-    # C19 VREF decoupling cap: pad 1 = GND (left -> via at 4.5), pad 2 = VREF_DDR (right -> 6.51)
+    # C19 VREF decoupling cap right below R_VREF2 at (24.4, 47.4)
     footprints.append(
         embed_official_footprint(
             "Capacitor_SMD", "C_0402_1005Metric",
-            reference="C19", value="100nF", at_xy_rot=(6.0, 43.0, 0.0),
+            reference="C19", value="100nF", at_xy_rot=(24.4, 47.4, 0.0),
             pad_nets={"1": (nid["GND"], "GND"), "2": (nid["VREF_DDR"], "VREF_DDR")},
             hide_ref=True, hide_val=True,
         )
     )
-    _add_via(nid["GND"], 4.5, 43.0, "c19_gnd_via")
-    segs.append(_seg(nid["GND"], "F.Cu", 4.5, 43.0, 5.52, 43.0, 0.20, "c19_gnd_s"))
-    segs.append(_seg(nid["VREF_DDR"], "F.Cu", 6.48, 43.0, 6.51, 43.0, 0.20, "c19_vref_s"))
+    _add_via(nid["GND"], 23.1, 47.4, "c19_gnd_via")
+    segs.append(_seg(nid["GND"], "F.Cu", 23.1, 47.4, 23.92, 47.4, 0.20, "c19_gnd_s"))
+    segs.append(_seg(nid["VREF_DDR"], "F.Cu", 24.88, 47.4, 24.91, 47.4, 0.20, "c19_vref_s"))
 
     net_lines = "\n".join(f'\t(net {i} "{n}")' for i, n in enumerate(net_names))
     pcb_text = (
@@ -753,6 +762,118 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
     b_pre = read_kicad_pcb(out_pcb, cfg)
     kernel = ClearanceKernel(b_pre, cfg, routed_net_ids=set())
     extra_segs = []
+
+    # Route static DC VREF_DDR and VTT interconnects cleanly on In2.Cu using exact 8-dir 45-deg A*
+    # with >= 0.48 mm clearance to all other-net through-vias (zero B.Cu/F.Cu sprawl, 0 DRC errors!)
+    import heapq
+    import numpy as np
+    from scipy.ndimage import distance_transform_edt
+    from ddr_router.model.geometry import TraceSegment
+
+    gs_in2 = 0.20
+    nx_i = int(round(BOARD_W / gs_in2)) + 1
+    ny_i = int(round(BOARD_H / gs_in2)) + 1
+    in2_segs_routed: List[TraceSegment] = []
+
+    def _route_in2_dc(net_id: int, p0: Tuple[float, float], p1: Tuple[float, float], w_mm: float) -> List[TraceSegment]:
+        occ = np.zeros((ny_i, nx_i), dtype=bool)
+        occ[:4, :] = occ[-4:, :] = occ[:, :4] = occ[:, -4:] = True
+        # Keep In2.Cu VREF_DDR strictly out of U1 Bank 502 signal dogbone field (x=27.2..44.4, y=38.4..43.2)
+        if net_id == nid["VREF_DDR"]:
+            bx0 = int(math.floor(27.2 / gs_in2))
+            bx1 = int(math.ceil(44.4 / gs_in2))
+            by0 = int(math.floor(38.4 / gs_in2))
+            by1 = int(math.ceil(43.2 / gs_in2))
+            occ[by0 : by1 + 1, bx0 : bx1 + 1] = True
+        for v in b_pre.vias:
+            if v.net_id == net_id:
+                continue
+            r_blk = 0.5 * v.pad_mm + 0.5 * w_mm + 0.26  # clears hole(0.20) + pad(0.15) + grid quantization!
+            ix0 = max(0, int(math.floor((v.pos.x - r_blk) / gs_in2)))
+            ix1 = min(nx_i - 1, int(math.ceil((v.pos.x + r_blk) / gs_in2)))
+            iy0 = max(0, int(math.floor((v.pos.y - r_blk) / gs_in2)))
+            iy1 = min(ny_i - 1, int(math.ceil((v.pos.y + r_blk) / gs_in2)))
+            xs = np.arange(ix0, ix1 + 1) * gs_in2
+            ys = np.arange(iy0, iy1 + 1) * gs_in2
+            gx, gy = np.meshgrid(xs, ys)
+            occ[iy0 : iy1 + 1, ix0 : ix1 + 1] |= ((gx - v.pos.x) ** 2 + (gy - v.pos.y) ** 2) <= r_blk * r_blk
+        for s in in2_segs_routed:
+            if s.net_id == net_id:
+                continue
+            r_blk = 0.5 * s.width_mm + 0.5 * w_mm + 0.28
+            ax, ay, bx, by = s.start.x, s.start.y, s.end.x, s.end.y
+            ix0 = max(0, int(math.floor((min(ax, bx) - r_blk) / gs_in2)))
+            ix1 = min(nx_i - 1, int(math.ceil((max(ax, bx) + r_blk) / gs_in2)))
+            iy0 = max(0, int(math.floor((min(ay, by) - r_blk) / gs_in2)))
+            iy1 = min(ny_i - 1, int(math.ceil((max(ay, by) + r_blk) / gs_in2)))
+            xs = np.arange(ix0, ix1 + 1) * gs_in2
+            ys = np.arange(iy0, iy1 + 1) * gs_in2
+            gx, gy = np.meshgrid(xs, ys)
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            t = np.clip(((gx - ax) * dx + (gy - ay) * dy) / max(l2, 1e-12), 0.0, 1.0)
+            d2 = (gx - (ax + t * dx)) ** 2 + (gy - (ay + t * dy)) ** 2
+            occ[iy0 : iy1 + 1, ix0 : ix1 + 1] |= d2 <= r_blk * r_blk
+
+        sx, sy = int(round(p0[0] / gs_in2)), int(round(p0[1] / gs_in2))
+        tx, ty = int(round(p1[0] / gs_in2)), int(round(p1[1] / gs_in2))
+        occ[sy, sx] = False
+        occ[ty, tx] = False
+        g_sc = {(sx, sy): 0.0}
+        par = {(sx, sy): None}
+        pq = [(math.hypot(tx - sx, ty - sy), 0.0, sx, sy)]
+        dirs = ((1, 0, 1.0), (-1, 0, 1.0), (0, 1, 1.0), (0, -1, 1.0), (1, 1, 1.4142), (1, -1, 1.4142), (-1, 1, 1.4142), (-1, -1, 1.4142))
+        found = False
+        while pq:
+            _f, g, ux, uy = heapq.heappop(pq)
+            if (ux, uy) == (tx, ty):
+                found = True
+                break
+            if g > g_sc[(ux, uy)] + 1e-9:
+                continue
+            for dx, dy, step in dirs:
+                vx, vy = ux + dx, uy + dy
+                if 0 <= vx < nx_i and 0 <= vy < ny_i and not occ[vy, vx]:
+                    ng = g + step
+                    if ng < g_sc.get((vx, vy), 1e30):
+                        g_sc[(vx, vy)] = ng
+                        par[(vx, vy)] = (ux, uy)
+                        heapq.heappush(pq, (ng + math.hypot(tx - vx, ty - vy), ng, vx, vy))
+        assert found, f"Failed to route In2.Cu DC net {net_id}: {p0}->{p1}"
+        pts_g = []
+        cur = (tx, ty)
+        while cur is not None:
+            pts_g.append(cur)
+            cur = par[cur]
+        pts_g.reverse()
+        # Compress colinear 45-deg runs and snap endpoints to exact via coords
+        out: List[TraceSegment] = []
+        wpts = [Point2D(round(p0[0], 4), round(p0[1], 4))]
+        for gx_, gy_ in pts_g[1:-1]:
+            wpts.append(Point2D(round(gx_ * gs_in2, 4), round(gy_ * gs_in2, 4)))
+        wpts.append(Point2D(round(p1[0], 4), round(p1[1], 4)))
+        # Merge colinear interior vertices
+        simp = [wpts[0]]
+        for pt in wpts[1:]:
+            if len(simp) >= 2:
+                a, b = simp[-2], simp[-1]
+                if abs((b.x - a.x) * (pt.y - b.y) - (b.y - a.y) * (pt.x - b.x)) < 1e-5:
+                    simp[-1] = pt
+                    continue
+            if simp[-1].distance_to(pt) > 1e-4:
+                simp.append(pt)
+        for a, b in zip(simp[:-1], simp[1:]):
+            out.append(TraceSegment(net_id, "In2.Cu", a, b, w_mm))
+        return out
+
+    for nname, p0, p1 in aux_in2_links:
+        net_id = b_pre.net_name_to_id[nname]
+        w_dc = 0.22 if nname == "VREF_DDR" else 0.30
+        segs_i = _route_in2_dc(net_id, p0, p1, w_dc)
+        in2_segs_routed.extend(segs_i)
+        extra_segs.extend(segs_i)
+
+    # Route short local calibration links (U2_ZQ, U3_ZQ, DDR_VRN, DDR_VRP) on B.Cu
     for nname, (x0, y0), (x1, y1) in aux_bcu_links:
         net_id = b_pre.net_name_to_id[nname]
         r = route_octilinear(

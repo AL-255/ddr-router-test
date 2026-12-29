@@ -4,6 +4,8 @@ This document specifies the end-to-end software architecture, canonical data str
 
 All physical constants, impedance tables, 3W/kW rules, via limits, and skew budgets are governed by [STACKUP_AND_CONSTRAINTS.md](STACKUP_AND_CONSTRAINTS.md). Local tool invocations (`kicad-cli`, `.venv` Python 3.12) are governed by [ENVIRONMENT.md](ENVIRONMENT.md).
 
+> **v2 Architecture Upgrade (`--engine xp`):** For the XP-grade 5-stage engine (`src/ddr_router/xp/` — Target-Aware OER, CDT Sketch/Trunk Corridors, Planar 2-Layer Via-Matrix Permutation, SURF Rubber-Band Concentric 45° Hug-Contour Ribbons, and In-Corridor 45° Dynamic Accordions), see [XP_DDR_ALGORITHMS.md](XP_DDR_ALGORITHMS.md).
+
 ---
 
 ## 1. System Overview & End-to-End Pipeline

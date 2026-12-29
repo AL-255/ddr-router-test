@@ -46,7 +46,36 @@ def _resolve_config(
 
 
 def _cmd_route(args: argparse.Namespace) -> int:
-    if getattr(args, "engine", "legacy") == "grid_pf":
+    engine = getattr(args, "engine", "xp")
+    if engine == "xp":
+        from .xp.pipeline_v2 import XPPipelineOptions, run_xp_pipeline
+
+        cfg = _resolve_config(
+            config_path=args.config,
+            stackup=args.stackup,
+            topology=args.topology,
+            max_vias=args.max_vias,
+            spacing_mult=args.spacing_mult,
+        )
+        opts = XPPipelineOptions(
+            enable_pin_swap=not args.no_pin_swap,
+            enable_accordions=not args.no_length_tune,
+            run_drc=not args.skip_drc,
+            grid_step_mm=args.grid_step,
+            max_pf_iters=args.max_iterations,
+            render_dir=Path(args.render_dir) if args.render_dir else None,
+            verbose=True,
+        )
+        res = run_xp_pipeline(args.input, args.output, cfg, opts)
+        summary = res.to_summary_dict()
+        if args.report_json:
+            out_j = Path(args.report_json)
+            out_j.parent.mkdir(parents=True, exist_ok=True)
+            out_j.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(json.dumps(summary, indent=2))
+        return 0 if res.passed else 1
+
+    if engine == "grid_pf":
         from .detail_route.drc_repair import repair_kicad_pcb_drc
         from .detail_route.grid_pathfinder import route_grid_pathfinder
 
@@ -192,9 +221,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--stackup", choices=_STACKUPS, default="JLC04161H-3313")
     p_route.add_argument(
         "--engine",
-        choices=("grid_pf", "legacy"),
-        default="legacy",
-        help="Routing engine (grid_pf runs exact-EDT PathFinder + surgical DRC repair)",
+        choices=("xp", "grid_pf", "legacy"),
+        default="xp",
+        help="Routing engine (default: xp 5-stage 45-deg ribbon/accordion engine)",
     )
     p_route.add_argument("--config", default=None, help="Optional YAML constraint config")
     p_route.add_argument("--max-vias", type=int, default=None, help="Override max vias/net")

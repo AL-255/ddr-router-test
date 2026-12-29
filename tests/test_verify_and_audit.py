@@ -287,7 +287,15 @@ def test_kicad_cli_drc_and_svg_png_renderer(tmp_path: Path) -> None:
     assert drc.passed
 
     renders = render_board_views(pcb_file, tmp_path / "renders", prefix="clean", zoom=2.0)
-    assert set(renders.keys()) == {"composite", "l1_f_cu", "l4_b_cu"}
+    assert {
+        "composite",
+        "l1_f_cu",
+        "l4_b_cu",
+        "by_layer",
+        "by_group",
+        "layer_vs_group",
+        "fcu_bcu_by_group",
+    }.issubset(set(renders.keys()))
     for png in renders.values():
         assert png.exists()
         assert png.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"

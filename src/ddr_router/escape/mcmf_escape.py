@@ -1066,7 +1066,9 @@ def escape_bga(
     best_sec_l4_paths: Dict[Tuple[int, int], List[Tuple[int, int]]] = {}
     for _l4_try in range(4):
         if handled_dual_port_u3:
-            if _l4_try == 0 and rem_dogs_final:
+            if _l4_try == 0 and rem_dogs_final and all(
+                rc in pre_bcu_dogs or rc in rem_dogs_final for rc in l4_pins
+            ):
                 dogbones = {**pre_bcu_dogs, **rem_dogs_final}
             else:
                 rem_l4 = sorted(rc for rc in l4_pins if rc not in pre_bcu_dogs or rc in forbidden_quads)
@@ -1106,9 +1108,9 @@ def escape_bga(
                 rc: vrc for rc, vrc in l4_starts.items() if rc not in bcu_l4_starts
             }
             # 1) Primary B.Cu-VTT exits -> strictly EAST (straight to B.Cu R_VTT18..26 at x=55.79!)
-            # Keep r <= 16 (top ACC/CK half, y <= 19.6) so bottom-half Byte 0/1 DQ/DM pins stay 100% open!
+            # Keep r <= 15 (top ACC/CK half, y <= 19.2) so bottom-half Byte 0/1 DQ/DM pins (e.g. U3.H8 y=19.6) stay 100% open!
             # Give CK_P/N highest priority so J7/K7 claim y=18.0/18.8 straight east before BA1 drops down!
-            bcu_row_cap = 16
+            bcu_row_cap = 15
             non_east_perim = (
                 {(r_min, c) for c in range(c_min, c_max)}
                 | {(r, c_min) for r in range(r_min, r_max + 1)}

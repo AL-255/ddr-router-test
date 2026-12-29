@@ -166,8 +166,16 @@ def build_preset_config(
     topology_mode: Literal[
         "fly_by", "t_topology", "daisy_chain", "star", "multidrop"
     ] = "fly_by",
+    *,
+    dram_count: int = 2,
 ) -> RouterConfig:
-    """Build a fully populated RouterConfig for a JLCPCB 4-layer stackup preset."""
+    """Build a fully populated RouterConfig for a JLCPCB 4-layer stackup preset.
+
+    Supports both 2-DRAM (32-bit Zynq-7020, ``dram_count=2``) and 4-DRAM
+    (64-bit Kintex-7 7K325T, ``dram_count=4``) inline DDR3L layouts; note also
+    that ``classify_ddr_nets`` and ``resolve_dram_order`` auto-discover ``U2..U5``
+    and ``BYTE0..7`` directly from any PCB even with default ``dram_count=2``.
+    """
     if stackup_preset == "JLC04161H-3313":
         dielectric = DielectricConfig(
             prepreg_thickness_mm=0.0994,
@@ -223,8 +231,11 @@ def build_preset_config(
     else:
         raise ValueError(f"Unsupported stackup preset: {stackup_preset}")
 
+    proj_prefix = (
+        "kintex7_4x_ddr3l" if dram_count >= 4 else f"zynq7020_{dram_count}x_ddr3l"
+    )
     cfg = RouterConfig(
-        project_name=f"zynq7020_2x_ddr3l_{stackup_preset.lower()}_{topology_mode}",
+        project_name=f"{proj_prefix}_{stackup_preset.lower()}_{topology_mode}",
         stackup=StackupConfig(
             preset=stackup_preset,
             board_thickness_mm=1.60,
@@ -252,4 +263,8 @@ def build_preset_config(
         ),
     )
     cfg.topology.addr_cmd_ctrl_clock.mode = topology_mode
+    if dram_count > 2:
+        cfg.topology.addr_cmd_ctrl_clock.dram_order = [
+            f"U{i}" for i in range(2, 2 + dram_count)
+        ]
     return cfg
