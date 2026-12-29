@@ -1,0 +1,311 @@
+{
+  "board": {
+    "3dviewports": [],
+    "design_settings": {
+      "defaults": {
+        "board_outline_line_width": 0.15,
+        "copper_line_width": 0.14,
+        "copper_text_size_h": 1.0,
+        "copper_text_size_v": 1.0,
+        "copper_text_thickness": 0.15,
+        "other_line_width": 0.15,
+        "silk_line_width": 0.12
+      },
+      "rules": {
+        "min_clearance": 0.09,
+        "min_copper_edge_clearance": 0.3,
+        "min_hole_clearance": 0.2,
+        "min_hole_to_hole": 0.2,
+        "min_microvia_diameter": 0.2,
+        "min_microvia_drill": 0.1,
+        "min_silk_clearance": 0.0,
+        "min_text_height": 0.8,
+        "min_text_thickness": 0.08,
+        "min_through_hole_diameter": 0.18,
+        "min_track_width": 0.09,
+        "min_via_annular_width": 0.075,
+        "min_via_diameter": 0.35,
+        "solder_mask_clearance": 0.05,
+        "solder_mask_min_width": 0.0
+      },
+      "rule_severities": {
+        "silk_over_copper": "ignore",
+        "silk_overlap": "ignore",
+        "lib_footprint_mismatch": "ignore",
+        "lib_footprint_issues": "ignore",
+        "via_dangling": "warning",
+        "track_dangling": "warning"
+      }
+    }
+  },
+  "meta": {
+    "filename": "zynq7020_ddr3_baseline.kicad_pro",
+    "version": 1
+  },
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "clearance": 0.09,
+        "track_width": 0.14,
+        "via_diameter": 0.4,
+        "via_drill": 0.2,
+        "diff_pair_width": 0.12,
+        "diff_pair_gap": 0.18,
+        "diff_pair_via_gap": 0.25
+      },
+      {
+        "name": "DDR_SE",
+        "clearance": 0.09,
+        "track_width": 0.14,
+        "via_diameter": 0.4,
+        "via_drill": 0.2,
+        "diff_pair_width": 0.12,
+        "diff_pair_gap": 0.18
+      },
+      {
+        "name": "DDR_DIFF",
+        "clearance": 0.09,
+        "track_width": 0.12,
+        "via_diameter": 0.4,
+        "via_drill": 0.2,
+        "diff_pair_width": 0.12,
+        "diff_pair_gap": 0.18
+      },
+      {
+        "name": "PWR",
+        "clearance": 0.09,
+        "track_width": 0.25,
+        "via_diameter": 0.4,
+        "via_drill": 0.2
+      }
+    ],
+    "netclass_assignments": {
+      "GND": [
+        "PWR"
+      ],
+      "VDD_DDR": [
+        "PWR"
+      ],
+      "VTT": [
+        "PWR"
+      ],
+      "VREF_DDR": [
+        "PWR"
+      ],
+      "DDR_A0": [
+        "DDR_SE"
+      ],
+      "DDR_A1": [
+        "DDR_SE"
+      ],
+      "DDR_A10": [
+        "DDR_SE"
+      ],
+      "DDR_A11": [
+        "DDR_SE"
+      ],
+      "DDR_A12": [
+        "DDR_SE"
+      ],
+      "DDR_A13": [
+        "DDR_SE"
+      ],
+      "DDR_A14": [
+        "DDR_SE"
+      ],
+      "DDR_A2": [
+        "DDR_SE"
+      ],
+      "DDR_A3": [
+        "DDR_SE"
+      ],
+      "DDR_A4": [
+        "DDR_SE"
+      ],
+      "DDR_A5": [
+        "DDR_SE"
+      ],
+      "DDR_A6": [
+        "DDR_SE"
+      ],
+      "DDR_A7": [
+        "DDR_SE"
+      ],
+      "DDR_A8": [
+        "DDR_SE"
+      ],
+      "DDR_A9": [
+        "DDR_SE"
+      ],
+      "DDR_BA0": [
+        "DDR_SE"
+      ],
+      "DDR_BA1": [
+        "DDR_SE"
+      ],
+      "DDR_BA2": [
+        "DDR_SE"
+      ],
+      "DDR_CAS_B": [
+        "DDR_SE"
+      ],
+      "DDR_CKE": [
+        "DDR_SE"
+      ],
+      "DDR_CK_N": [
+        "DDR_DIFF"
+      ],
+      "DDR_CK_P": [
+        "DDR_DIFF"
+      ],
+      "DDR_CS_B": [
+        "DDR_SE"
+      ],
+      "DDR_DM0": [
+        "DDR_SE"
+      ],
+      "DDR_DM1": [
+        "DDR_SE"
+      ],
+      "DDR_DM2": [
+        "DDR_SE"
+      ],
+      "DDR_DM3": [
+        "DDR_SE"
+      ],
+      "DDR_DQ0": [
+        "DDR_SE"
+      ],
+      "DDR_DQ1": [
+        "DDR_SE"
+      ],
+      "DDR_DQ10": [
+        "DDR_SE"
+      ],
+      "DDR_DQ11": [
+        "DDR_SE"
+      ],
+      "DDR_DQ12": [
+        "DDR_SE"
+      ],
+      "DDR_DQ13": [
+        "DDR_SE"
+      ],
+      "DDR_DQ14": [
+        "DDR_SE"
+      ],
+      "DDR_DQ15": [
+        "DDR_SE"
+      ],
+      "DDR_DQ16": [
+        "DDR_SE"
+      ],
+      "DDR_DQ17": [
+        "DDR_SE"
+      ],
+      "DDR_DQ18": [
+        "DDR_SE"
+      ],
+      "DDR_DQ19": [
+        "DDR_SE"
+      ],
+      "DDR_DQ2": [
+        "DDR_SE"
+      ],
+      "DDR_DQ20": [
+        "DDR_SE"
+      ],
+      "DDR_DQ21": [
+        "DDR_SE"
+      ],
+      "DDR_DQ22": [
+        "DDR_SE"
+      ],
+      "DDR_DQ23": [
+        "DDR_SE"
+      ],
+      "DDR_DQ24": [
+        "DDR_SE"
+      ],
+      "DDR_DQ25": [
+        "DDR_SE"
+      ],
+      "DDR_DQ26": [
+        "DDR_SE"
+      ],
+      "DDR_DQ27": [
+        "DDR_SE"
+      ],
+      "DDR_DQ28": [
+        "DDR_SE"
+      ],
+      "DDR_DQ29": [
+        "DDR_SE"
+      ],
+      "DDR_DQ3": [
+        "DDR_SE"
+      ],
+      "DDR_DQ30": [
+        "DDR_SE"
+      ],
+      "DDR_DQ31": [
+        "DDR_SE"
+      ],
+      "DDR_DQ4": [
+        "DDR_SE"
+      ],
+      "DDR_DQ5": [
+        "DDR_SE"
+      ],
+      "DDR_DQ6": [
+        "DDR_SE"
+      ],
+      "DDR_DQ7": [
+        "DDR_SE"
+      ],
+      "DDR_DQ8": [
+        "DDR_SE"
+      ],
+      "DDR_DQ9": [
+        "DDR_SE"
+      ],
+      "DDR_DQS0_N": [
+        "DDR_DIFF"
+      ],
+      "DDR_DQS0_P": [
+        "DDR_DIFF"
+      ],
+      "DDR_DQS1_N": [
+        "DDR_DIFF"
+      ],
+      "DDR_DQS1_P": [
+        "DDR_DIFF"
+      ],
+      "DDR_DQS2_N": [
+        "DDR_DIFF"
+      ],
+      "DDR_DQS2_P": [
+        "DDR_DIFF"
+      ],
+      "DDR_DQS3_N": [
+        "DDR_DIFF"
+      ],
+      "DDR_DQS3_P": [
+        "DDR_DIFF"
+      ],
+      "DDR_DRST_B": [
+        "DDR_SE"
+      ],
+      "DDR_ODT": [
+        "DDR_SE"
+      ],
+      "DDR_RAS_B": [
+        "DDR_SE"
+      ],
+      "DDR_WE_B": [
+        "DDR_SE"
+      ]
+    }
+  }
+}
