@@ -1,17 +1,20 @@
 # DDR Router for KiCad (Hybrid XP + Codex Engine)
 
 A fully automated, KiCad 10-verified DDR3/DDR3L PCB router featuring a **Five-Pillar Elastic Routing & Optimization Engine** with **Universal Arbitrary-Layout Generalization (Zero Per-Layout Tuning)** across 4-layer JLCPCB controlled-impedance stackups:
-- **Profile 1 — 32-bit Zynq-7020 (`XC7Z020-CLG400`) + 2× DDR3L (`MT41K256M16TW-107`, `U2..U3`)**: `72.0 × 64.0 mm` down to **`43.0 × 43.0 mm` (`-59.9%` area, `40.29%` density)**, `71` high-speed DDR3L nets (`BYTE0..3`, `125` sink paths)
-- **Profile 2 — 64-bit Kintex-7 (`XC7K325T-FFG900`) + 4× Inline DDR3L (`MT41K256M16TW-107`, `U2..U5`)**: `108.0 × 80.0 mm` down to `58.0 × 55.0 mm` (`-63.1%` area), `115` high-speed DDR3L nets (`BYTE0..7`, `223` sink paths)
-- **Universal Arbitrary PCB Layouts (Any Designators, `0°/90°/180°/270°` Orientations, Non-Zero Origins & `1..N` DRAMs)**: Connectivity-driven controller/DRAM/VTT passive auto-discovery (`SOC_CTRL`, `MEM_NORTH`/`MEM_SOUTH`, `RN_TERM*`), hierarchical JEDEC regex net classification (`/MEM/DQ*`, `/MEM/DQS*`, `/MEM/CK*`), arbitrary-axis `K`-cluster placement compaction (`compact_placement_universal`), universal 8-direction coupled diff-pair backbones, and `auto_calibrate` self-tuning capacity-ratio ($\kappa$) native routing.
+- **Profile 1 — 32-bit Zynq-7020 (`XC7Z020-CLG400`) + 2× DDR3L (`MT41K256M16TW-107`, `U2..U3`)**: `72.0 × 64.0 mm` down to **`43.0 × 43.0 mm` (`-59.9%` area, 4L)**, **`38.0 × 41.5 mm` (`-65.8%`, 6L)**, and **`37.0 × 40.5 mm` (`-67.5%` area, `49.72%` density, 8L)**, `71` high-speed DDR3L nets (`BYTE0..3`, `125` sink paths)
+- **Profile 2 — 64-bit Kintex-7 (`XC7K325T-FFG900`) + 4× Inline DDR3L (`MT41K256M16TW-107`, `U2..U5`)**: `108.0 × 80.0 mm` down to `58.0 × 55.0 mm` (`-63.1%` area) and multi-layer condensed **`64.5 × 68.0 mm` (6L) / `60.0 × 66.5 mm` (`-53.8%`, 8L)**, `115` high-speed DDR3L nets (`BYTE0..7`, `223` sink paths)
+- **Universal Arbitrary PCB Layouts & Multi-Layer (`2/4/6/8L`) RL Database**: Connectivity-driven controller/DRAM/VTT passive auto-discovery (`SOC_CTRL`, `MEM_NORTH`/`MEM_SOUTH`, `RN_TERM*`), hierarchical JEDEC regex net classification (`/MEM/DQ*`, `/MEM/DQS*`, `/MEM/CK*`), arbitrary-axis `K`-cluster placement compaction (`compact_placement_universal`), universal 8-direction coupled diff-pair backbones, `NLAYERS = 2..6` multi-layer native octilinear routing (`--ortho-bias`, `--inner-bonus`), and a 26-board / `176`-trajectory Pass-1/fine-tune/Pass-2 RL routing dataset (`benchmarks/RL_TESTCASE_DATABASE_REPORT.md`).
 
 Every benchmark board uses **verbatim official KiCad 10 BGA & SMD footprints** (`Xilinx_CLG400`, `Xilinx_FFG900_FFG901`, `Micron_FBGA-96_7.5x13.5mm_Layout9x16_P0.8mm`, `0402` passives) with solid inner `In1.Cu` (`GND`) and `In2.Cu` (`VDD_DDR` + `VTT` island) planes and **`0` KiCad 10 DRC errors / `0` unconnected items** in BOTH `as-saved` and `--refill-zones` states.
 
 ## Supported Hardware, Stackups & Topologies
 
-- **Stackup Presets (JLCPCB 4-Layer, 1.6 mm):**
-  - Primary: **`JLC04161H-3313`** (`50 Ω` SE = `0.140 mm`, `100 Ω` diff = `0.120 mm / 0.180 mm` gap, `3W/4W/5W` spacing)
-  - Secondary: **`JLC04161H-7628`** (`50 Ω` SE = `0.340 mm`, `100 Ω` diff = `0.200 mm / 0.180 mm` gap, with automated channel-capacity oversubscription reporting)
+- **Stackup Presets (JLCPCB `2/4/6/8`-Layer, 1.6 mm):**
+  - `2L` Bus-to-Bus: **`JLC02161H-2L`** (`2` sig / `0` planes, `50 Ω` SE = `0.150 mm`, `100 Ω` diff = `0.130 / 0.180 mm`)
+  - `4L` Primary: **`JLC04161H-3313`** (`2` sig / `2` planes, `50 Ω` SE = `0.140 mm`, `100 Ω` diff = `0.120 / 0.180 mm`, `3W/4W/5W` spacing)
+  - `4L` Secondary: **`JLC04161H-7628`** (`2` sig / `2` planes, `50 Ω` SE = `0.340 mm`, `100 Ω` diff = `0.200 / 0.180 mm`, automated oversubscription reporting)
+  - `6L` Condensed Stripline: **`JLC06161H-3313`** (`4` sig `F/In2/In3/B` + `2` planes `In1=GND, In4=VDD_DDR`, `0.135 mm` outer / `0.115 mm` inner stripline, 2D-FVM TEM delay `6.852 ps/mm`)
+  - `8L` Ultra-Condensed Dual-GND Stripline: **`JLC08161H-3313`** (`5` sig `F/In2/In3/In5/B` + `3` planes `In1=GND, In4=GND, In6=VDD_DDR`, `0.135 mm` outer / `0.110 mm` inner stripline, 2D-FVM TEM delay `6.852 ps/mm`)
 - **All 5 User-Selectable ACC/CK Topologies** (plus point-to-point `BYTE0..3` / `BYTE0..7` data lanes):
   - **`fly_by`** — Monotonic `U1 -> U2 -> ... -> U_N -> R_VTT` chain
   - **`t_topology`** — Balanced binary T-tree (`M0`) for 2× DRAM and 2-level binary H/T-tree (`M0 -> M_L/M_R -> U2..U5`) for 4× inline DRAM
@@ -36,10 +39,12 @@ All routed boards pass `save_filled_planes` inner-plane persistence, `require_co
 ```text
 .
 ├── baseline/                  # Manually engineered KiCad 10 reference PCB, schematic & renders
-├── benchmarks/                # 46-board 4D evaluation report, JSON/CSV datasets, plots & PCB renders
+├── benchmarks/                # 46-board 4D evaluation + 26-case 2/4/6/8L RL database, plots & renders
 │   ├── EVALUATION_REPORT.md   # Full 46-board 4D evaluation report (Before vs After Pareto Push + 3W Calipers)
-│   ├── evaluation_results.{json,csv} # Unified 46-board evaluation dataset (25 Zynq-7020 + 21 Kintex-7)
-│   └── eval_plots/            # 7 dark-theme dashboards, Pareto push, 3W caliper gallery & 2D EM field plots
+│   ├── RL_TESTCASE_DATABASE_REPORT.md # 26-case 2/4/6/8L Pass-1 vs Pass-2 RL report, policy & schema docs
+│   ├── evaluation_results.{json,csv}  # Unified 46-board evaluation dataset (25 Zynq-7020 + 21 Kintex-7)
+│   ├── rl_testcase_db/        # 26 unrouted + Pass-1/Pass-2 PCBs, fine_tuned_policy.json & 176-traj JSONL
+│   └── eval_plots/            # 10 dark-theme dashboards, Pareto push, 3W calipers, 2D EM & RL galleries
 ├── docs/
 │   ├── ENVIRONMENT.md         # Local toolchain paths, versions & invocation guide
 │   ├── STACKUP_AND_CONSTRAINTS.md  # JLCPCB 3313/7628 impedance, pinouts & constraint schema
@@ -52,8 +57,9 @@ All routed boards pass `save_filled_planes` inner-plane persistence, `require_co
 │   ├── compact_zynq7020/                   # 5 routed compact Zynq-7020 boards (52x50 -> 43x43 mm) + unrouted seeds
 │   ├── kintex7_7k325t_4x_ddr3_routed_*.kicad_pcb # 5 routed Kintex-7 4x DDR3L boards (5 topologies)
 │   └── legacy_v1/             # Archived & length-matched legacy v1 boards + report
-├── src/ddr_router/            # Automated KiCad DDR router & 4D evaluation engine (Python + C++17)
-│   └── eval/                  # 4D evaluation engine (Placement/Routing Density, Skew/Vias, 2D Laplace EM)
+├── src/ddr_router/            # Automated KiCad DDR router, 4D evaluation & RL dataset engine (Python + C++17)
+│   ├── eval/                  # 4D evaluation engine (Placement/Routing Density, Skew/Vias, 2D Laplace EM)
+│   └── rl_dataset/            # 26-case 2/4/6/8L generator, 22-D state features, feedforward runner & tuner
 ├── tests/                     # Full automated pytest suite
 ├── pyproject.toml
 └── README.md
@@ -68,7 +74,16 @@ The `ddr_router.eval` package (`src/ddr_router/eval/`) benchmarks **all 46 route
 3. **Routing Quality, Uncontrolled-Via Skew & Memory Specs (`quality_metrics.py`, 35%):** Read-only SHA-256 cached KiCad 10.0.9 DRC (`--refill-zones` + as-saved in `%TEMP%\ddr_eval_drc_cache\`), 4-layer (`F.Cu/In1.Cu/In2.Cu/B.Cu`) copper graph extraction, `G6` length parity, dangling stub detection, octilinear bend purity, `3W` spacing, return-path GND stitching coverage (`<= 1.50 mm`), **uncontrolled-via-length (`via_controlled_length_assumed = False`, `0.0 mm / 0.0 ps` per via)** pure-trace skew `ΔL (mm)` + `Δvias`, and **Xilinx UG933 / UG586 / JEDEC JESD79-3F (`MT41K256M16TW-107`)** `SPEC-1..SPEC-5` memory-spec auditing.
 4. **2D Inhomogeneous Laplace PDE & MTL Modal EM Field Solver (`em_solver.py`, 30%):** Vertex-centered finite-volume quasi-static 2D Laplace PDE (`div(eps * grad(phi)) = 0` for SPD Maxwell capacitance `C` and vacuum `C0 -> L = mu0 * eps0 * inv(C0)`) across `JLC04161H-3313` and `JLC04161H-7628` conformal soldermask/prepreg/core cross-sections (zero closed-form heuristics), 2M-port modal eigendecomposition for single-aggressor and true M-conductor multi-aggressor NEXT/FEXT (`1.35 V` swing, `t_r = 150 ps`), `S31`/`S41` at `800 MHz`, reference-plane macro void/split crossings, and accordion self-coupling delay push-out.
 
-See [benchmarks/EVALUATION_REPORT.md](benchmarks/EVALUATION_REPORT.md) for the complete 46-board scorecard, Before vs. After Pareto push, perpendicular `3W` channel gauges, and all 7 dark-theme dashboards under `benchmarks/eval_plots/`.
+See [benchmarks/EVALUATION_REPORT.md](benchmarks/EVALUATION_REPORT.md) for the complete 46-board scorecard, Before vs. After Pareto push, perpendicular `3W` channel gauges, and dark-theme dashboards under `benchmarks/eval_plots/`.
+
+## Multi-Layer (`2/4/6/8L`) RL Testcase & Trajectory Database
+
+The `ddr_router.rl_dataset` package (`src/ddr_router/rl_dataset/`) and `benchmarks/rl_testcase_db/` provide a **26-board multi-stackup contextual-bandit / offline-RL benchmark** (`16` plane-less `JLC02161H-2L` bus-to-bus permutation boards across `same_0deg`, `rot90`, `reversed`, and `randomized` regimes with strict `enable_pin_swap=False` + `10` condensed `4L / 6L / 8L` DDR3L subsystems with `0.0000 mm²` courtyard overlap) and **`176` causal `(state, action, outcome, advantage)` JSONL trajectories** (`rl_routing_dataset.jsonl`):
+
+- **2D Laplace FVM Stripline Physics & Area Condensation (`8L < 6L < 4L`):** Verifies $\mathbf{L}\,\mathbf{C}_0 = \mu_0 \varepsilon_0 \mathbf{I}$ (`rtol < 1e-11`), $Z_0 \in [50.95, 52.76]\ \Omega$, and TEM stripline delay `6.852 ps/mm > 6.5 ps/mm >` outer microstrip delay across `JLC06161H-3313` (`In2.Cu, In3.Cu`) and `JLC08161H-3313` (`In2.Cu, In3.Cu, In5.Cu`), condensing Zynq-7020 `72×64 -> 43×43 -> 38×41.5 -> 37×40.5 mm` (`-67.5%`) and Kintex-7 `108×80 -> 71×73.5 -> 64.5×68 -> 60×66.5 mm` (`-53.8%`).
+- **Pass-1 Uniform Baseline vs. 7-Regime Fine-Tuned Pass-2:** Single-shot deterministic XP routing (`auto_calibrate=False, native_seed=1`) improves net completion from **`25/26 (96.2%) -> 26/26 (100.0%)`**, KiCad 10 DRC-clean boards from **`20/26 -> 21/26`** (`16/16` DRC-clean on `2L`, `0`-via planar river routing on all `8` `2L_same` + `2L_rot90` boards), `6L/8L` inner-stripline copper share from **`39.01% -> 44.26%`** (`41.22%` on `6L`, `48.32%` on `8L`), and mean scalar RL reward from **`111.68 -> 127.92 (+16.25)`**.
+
+See [benchmarks/RL_TESTCASE_DATABASE_REPORT.md](benchmarks/RL_TESTCASE_DATABASE_REPORT.md) for the complete 26-case Pass-1 vs. Pass-2 tables, per-regime fine-tuned policy, area-condensation progression, dataset schema, and the 3 dark-theme RL galleries (`rl_pass1_vs_pass2_dashboard.png`, `rl_bus2l_gallery.png`, `rl_multilayer_condensation_gallery.png`).
 
 ## Quick Start (Windows PowerShell)
 
@@ -102,7 +117,11 @@ C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe evaluate `
   --task all --workers 8 --plots `
   --output-dir C:\Users\andy1\github\ddr-router-test\benchmarks
 
-# 6. Run the complete automated test suite (335 tests across 35 suites)
+# 6. Run Pass-1 / 7-Regime Fine-Tune / Pass-2 RL sweeps across all 26 2/4/6/8-layer testcases
+C:\Users\andy1\github\ddr-router-test\.venv\Scripts\python.exe `
+  C:\Users\andy1\github\ddr-router-test\benchmarks\run_rl_database_passes.py --workers 8
+
+# 7. Run the complete automated test suite (341 tests across 36 suites)
 C:\Users\andy1\github\ddr-router-test\.venv\Scripts\python.exe -m pytest C:\Users\andy1\github\ddr-router-test\tests -v
 ```
 

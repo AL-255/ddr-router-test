@@ -34,6 +34,7 @@ from shapely import STRtree, affinity, distance, get_coordinates, shortest_line
 from shapely.geometry import LineString, Point, box
 from shapely.geometry.base import BaseGeometry
 
+from ..config.presets import build_preset_config
 from ..config.schema import RouterConfig
 from ..eval.em_solver import em_delay_ps_per_mm
 from ..io.kicad_reader import (
@@ -50,8 +51,132 @@ from ..verify.hs_auditor import audit_board
 from ..verify.kicad_drc import find_kicad_cli
 from .types import TopologyMode, XPConfig
 
-_LAYERS: Tuple[str, str] = ("F.Cu", "B.Cu")
-_LAYER_IDX: Dict[str, int] = {"F.Cu": 0, "B.Cu": 1}
+_LAYERS: Tuple[str, ...] = (
+    "F.Cu",
+    "In1.Cu",
+    "In2.Cu",
+    "In3.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In6.Cu",
+    "B.Cu",
+)
+_LAYER_IDX: Dict[str, int] = {lyr: idx for idx, lyr in enumerate(_LAYERS)}
+THROUGH_ALL_LAYERS: int = 99
+NON_CU_LAYER: int = 98
+_VIA_LAYERS: Tuple[str, str] = ("F.Cu", "B.Cu")
+_PRESET_WIDTH_CACHE: Dict[Tuple[str, str], Tuple[Dict[str, float], Dict[str, float]]] = {}
+
+
+def _board_signal_layers(board: BoardModel) -> Tuple[str, ...]:
+    """Return ordered copper signal layers (`F.Cu`, `In*.Cu`, `B.Cu`) declared on ``board``."""
+    sig = [
+        lyr
+        for lyr in _LAYERS
+        if lyr in board.layers and board.layers[lyr].layer_type == "signal"
+    ]
+    if len(sig) >= 2:
+        return tuple(sig)
+    return ("F.Cu", "B.Cu")
+
+
+def _board_plane_layers(board: BoardModel) -> Set[str]:
+    """Return non-signal inner plane copper layers (`In*.Cu`) declared on ``board``."""
+    sig_set = set(_board_signal_layers(board))
+    if not board.layers:
+        return {"In1.Cu", "In2.Cu"} - sig_set
+    planes: Set[str] = set()
+    for lyr, linfo in board.layers.items():
+        if lyr.startswith("In") and lyr.endswith(".Cu") and lyr not in sig_set:
+            if linfo.layer_type == "power" or board.get_zones_on_layer(lyr):
+                planes.add(lyr)
+    return planes
+
+
+def _pad_layer_code(pad: Any, fp_layer_str: str) -> int:
+    """Encode pad layer occupancy (`0..7` single Cu layer, `99` through-all/multi-Cu, `98` non-Cu)."""
+    if "*.Cu" in pad.layers or getattr(pad, "pad_type", "") in ("thru_hole", "np_thru_hole"):
+        return THROUGH_ALL_LAYERS
+    p_lyrs = [_LAYER_IDX[lyr] for lyr in pad.layers if lyr in _LAYER_IDX]
+    if len(p_lyrs) > 1:
+        return THROUGH_ALL_LAYERS
+    if len(p_lyrs) == 1:
+        return p_lyrs[0]
+    return _LAYER_IDX.get(fp_layer_str, NON_CU_LAYER)
+
+
+def _expand_vias_for_delay_model(
+    board: BoardModel,
+    segs: Sequence[TraceSegment],
+    vias: Sequence[Via],
+) -> List[Via]:
+    """Build temporary DelayModel via descriptors bridging inner stripline layers (`In2/3/5.Cu`).
+
+    KiCad through-hole vias always persist ``Via.layers == ("F.Cu", "B.Cu")``, whereas
+    ``DelayModel.compute_net_flight_time`` connects only ``(via.layers[0], via.layers[1])``.
+    When a net routes onto inner stripline layers, this helper emits 1:1 (or chained) layer-pair
+    descriptors for DelayModel graph construction without ever altering persisted ``solution.vias``.
+    """
+    if not vias or not any(s.layer.startswith("In") for s in segs):
+        return list(vias)
+
+    segs_by_net: Dict[int, List[TraceSegment]] = defaultdict(list)
+    for s in segs:
+        if s.layer in _LAYER_IDX:
+            segs_by_net[s.net_id].append(s)
+
+    out: List[Via] = []
+    for v in vias:
+        nsegs = segs_by_net.get(v.net_id, ())
+        if not any(s.layer.startswith("In") for s in nsegs):
+            out.append(v)
+            continue
+        snap_r = max(0.06, 0.5 * v.pad_mm + 0.04)
+        touched: List[str] = []
+        for s in nsegs:
+            dx, dy = s.end.x - s.start.x, s.end.y - s.start.y
+            l2 = dx * dx + dy * dy
+            if l2 <= 1e-12:
+                d = hypot(v.pos.x - s.start.x, v.pos.y - s.start.y)
+            else:
+                t = max(0.0, min(1.0, ((v.pos.x - s.start.x) * dx + (v.pos.y - s.start.y) * dy) / l2))
+                d = hypot(v.pos.x - (s.start.x + t * dx), v.pos.y - (s.start.y + t * dy))
+            if d <= snap_r and s.layer not in touched:
+                touched.append(s.layer)
+        for p in board.get_pads_by_net(v.net_id):
+            if v.pos.distance_to(p.pos) <= max(p.size_mm) * 0.5 + snap_r:
+                fp_l = board.footprints[p.footprint_ref].layer if p.footprint_ref in board.footprints else "F.Cu"
+                p_cu = [l for l in _LAYERS if l in p.layers or "*.Cu" in p.layers] or [fp_l]
+                for pl in p_cu:
+                    if pl not in touched:
+                        touched.append(pl)
+        touched.sort(key=lambda lyr: _LAYER_IDX.get(lyr, 0))
+        if len(touched) == 2:
+            out.append(
+                Via(
+                    net_id=v.net_id,
+                    pos=v.pos,
+                    pad_mm=v.pad_mm,
+                    drill_mm=v.drill_mm,
+                    layers=(touched[0], touched[1]),
+                    role=v.role,
+                )
+            )
+        elif len(touched) > 2:
+            for la, lb in zip(touched[:-1], touched[1:]):
+                out.append(
+                    Via(
+                        net_id=v.net_id,
+                        pos=v.pos,
+                        pad_mm=v.pad_mm,
+                        drill_mm=v.drill_mm,
+                        layers=(la, lb),
+                        role=v.role,
+                    )
+                )
+        else:
+            out.append(v)
+    return out
 
 GridCoord = Tuple[int, int, int]
 MmLayerCoord = Tuple[Point2D, str]
@@ -147,8 +272,31 @@ def _is_reset_net(board: BoardModel, net_id: int) -> bool:
     return stem.upper().startswith(("DRST", "RESET", "RST"))
 
 
-def _nominal_width_for_net(board: BoardModel, net_id: int, xcfg: XPConfig) -> float:
-    return xcfg.diff_width_mm if _is_diff_net(board, net_id) else xcfg.se_width_mm
+def _nominal_width_for_net(
+    board: BoardModel,
+    net_id: int,
+    xcfg: XPConfig,
+    layer: Optional[str] = None,
+) -> float:
+    is_d = _is_diff_net(board, net_id)
+    if layer is not None and layer.startswith("In") and layer.endswith(".Cu"):
+        preset = getattr(xcfg, "stackup_preset", "") or ""
+        imp_prof = "40_80_ug933" if xcfg.se_width_mm >= 0.18 else "50_100"
+        ckey = (preset, imp_prof)
+        if ckey not in _PRESET_WIDTH_CACHE:
+            try:
+                rcfg_p = build_preset_config(preset, imp_prof)  # type: ignore[arg-type]
+                _PRESET_WIDTH_CACHE[ckey] = (
+                    dict(rcfg_p.impedance.single_ended.width_mm),
+                    dict(rcfg_p.impedance.differential.width_mm),
+                )
+            except Exception:
+                _PRESET_WIDTH_CACHE[ckey] = ({}, {})
+        se_map, df_map = _PRESET_WIDTH_CACHE[ckey]
+        w_map = df_map if is_d else se_map
+        if layer in w_map:
+            return float(w_map[layer])
+    return xcfg.diff_width_mm if is_d else xcfg.se_width_mm
 
 
 def _discover_controller_and_drams(
@@ -281,7 +429,7 @@ def _merge_colinear_segments(
         if v.net_id in locked:
             continue
         vp = (round(v.pos.x, 4), round(v.pos.y, 4))
-        for lyr in v.layers:
+        for lyr in _LAYERS:
             degree[(v.net_id, lyr, vp)] += 1
 
     out: List[TraceSegment] = []
@@ -382,9 +530,12 @@ def prune_and_merge_barrels_raw(
     ctrl_ref, _ = _discover_controller_and_drams(board)
     merge_grid = max(1.0, merge_radius_mm * grid_scale)
     locked_set = _resolve_locked_set(board, locked_net_ids)
+    use_mm = _paths_use_mm_coords(paths)
+    sig_layers = _LAYERS if use_mm else _board_signal_layers(board)
+    sig_idx_map = _LAYER_IDX if use_mm else {lyr: idx for idx, lyr in enumerate(sig_layers)}
     origin_xy = (
         (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
-        if (_paths_use_mm_coords(paths) and board.outline is not None)
+        if (use_mm and board.outline is not None)
         else (0.0, 0.0)
     )
     ox, oy = origin_xy
@@ -400,16 +551,19 @@ def prune_and_merge_barrels_raw(
                 a = _to_grid_coord(raw_a, grid_scale, origin_xy=origin_xy)
                 b = _to_grid_coord(raw_b, grid_scale, origin_xy=origin_xy)
                 dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
-                m = max(abs(dx), abs(dy), abs(dz))
-                if m == 0:
+                if dx == 0 and dy == 0 and dz == 0:
                     continue
+                if dz != 0:
+                    g.add_edge(a, b, cost=via_cost)
+                    continue
+                m = max(abs(dx), abs(dy))
                 if dx and dy and abs(dx) != abs(dy):
-                    g.add_edge(a, b, cost=via_cost if dz else hypot(dx, dy))
+                    g.add_edge(a, b, cost=hypot(dx, dy))
                     continue
                 p = a
-                step_cost = via_cost if dz else hypot(dx, dy) / m
+                step_cost = hypot(dx, dy) / m
                 for k in range(1, m + 1):
-                    q = (a[0] + dx * k // m, a[1] + dy * k // m, a[2] + dz * k // m)
+                    q = (a[0] + dx * k // m, a[1] + dy * k // m, a[2])
                     g.add_edge(p, q, cost=step_cost)
                     p = q
 
@@ -427,9 +581,15 @@ def prune_and_merge_barrels_raw(
                     kept.append((x, y))
                     continue
                 u, v = near
-                if g.has_edge((x, y, 0), (x, y, 1)):
-                    g.remove_edge((x, y, 0), (x, y, 1))
-                for z in (0, 1):
+                touched_zs = sorted({nd[2] for nd in list(g.nodes) if nd[0] == x and nd[1] == y})
+                for i_z in range(len(touched_zs)):
+                    for j_z in range(i_z + 1, len(touched_zs)):
+                        za, zb = touched_zs[i_z], touched_zs[j_z]
+                        if g.has_edge((x, y, za), (x, y, zb)):
+                            g.remove_edge((x, y, za), (x, y, zb))
+                        if not g.has_edge((u, v, za), (u, v, zb)):
+                            g.add_edge((u, v, za), (u, v, zb), cost=via_cost)
+                for z in touched_zs:
                     a_pt = (x, y, z)
                     while a_pt != (u, v, z):
                         step_x = (1 if u > a_pt[0] else -1 if u < a_pt[0] else 0)
@@ -446,7 +606,8 @@ def prune_and_merge_barrels_raw(
         terms: List[GridCoord] = []
         src_node: Optional[GridCoord] = None
         for p in pads:
-            z = _LAYER_IDX.get(board.footprints[p.footprint_ref].layer, 0)
+            fp_layer = board.footprints[p.footprint_ref].layer
+            z = sig_idx_map.get(fp_layer, sig_idx_map.get("B.Cu", len(sig_layers) - 1) if "B.Cu" in p.layers and "F.Cu" not in p.layers else 0)
             tc = (int(round((p.pos.x - ox) * grid_scale)), int(round((p.pos.y - oy) * grid_scale)), z)
             terms.append(tc)
             if p.footprint_ref == ctrl_ref:
@@ -503,18 +664,21 @@ def _unpack_locked_continuous_paths(
     seen_vias: Set[Tuple[int, int, int]] = set()
     seen_segs: Set[Tuple[int, str, Tuple[int, int], Tuple[int, int]]] = set()
 
+    sig_layers = _board_signal_layers(board)
+
     def _to_mm_layer(pt: Any) -> Tuple[Point2D, str]:
         if len(pt) == 2 and isinstance(pt[0], Point2D):
             return pt[0], str(pt[1])
         if len(pt) == 3:
-            return Point2D(float(pt[0]) * inv_s, float(pt[1]) * inv_s), _LAYERS[int(pt[2])]
+            zi = int(pt[2])
+            lname = sig_layers[zi] if 0 <= zi < len(sig_layers) else _LAYERS[min(zi, len(_LAYERS) - 1)]
+            return Point2D(float(pt[0]) * inv_s, float(pt[1]) * inv_s), lname
         raise ValueError(f"Unsupported locked path point: {pt!r}")
 
     for key, legs in paths.items():
         net_id = _resolve_net_id(board, key)
         if net_id not in locked_set:
             continue
-        w = _nominal_width_for_net(board, net_id, cfg)
         for leg in legs:
             for raw_a, raw_b in zip(leg, leg[1:]):
                 pa, la = _to_mm_layer(raw_a)
@@ -529,7 +693,7 @@ def _unpack_locked_continuous_paths(
                                 pos=pa,
                                 pad_mm=cfg.via_pad_mm,
                                 drill_mm=cfg.via_drill_mm,
-                                layers=_LAYERS,
+                                layers=_VIA_LAYERS,
                                 role="signal",
                             )
                         )
@@ -542,6 +706,7 @@ def _unpack_locked_continuous_paths(
                 if ekey in seen_segs:
                     continue
                 seen_segs.add(ekey)
+                w = _nominal_width_for_net(board, net_id, cfg, la)
                 segs.append(TraceSegment(net_id=net_id, layer=la, start=pa, end=pb, width_mm=w))
     return segs, vias
 
@@ -566,9 +731,11 @@ def prune_and_merge_barrels(
     """
     cfg = xcfg or XPConfig()
     locked_set = _resolve_locked_set(board, locked_net_ids)
+    use_mm = _paths_use_mm_coords(paths)
+    unpack_layers = _LAYERS if use_mm else _board_signal_layers(board)
     origin_xy = (
         (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
-        if (_paths_use_mm_coords(paths) and board.outline is not None)
+        if (use_mm and board.outline is not None)
         else (0.0, 0.0)
     )
     ox, oy = origin_xy
@@ -587,7 +754,6 @@ def prune_and_merge_barrels(
     inv_s = 1.0 / grid_scale
 
     for net_id, legs in clean_trees.items():
-        w = _nominal_width_for_net(board, net_id, cfg)
         seen_edges: Set[Tuple[GridCoord, GridCoord]] = set()
         for leg in legs:
             for a, b in zip(leg, leg[1:]):
@@ -602,7 +768,7 @@ def prune_and_merge_barrels(
                                 pos=Point2D(vx, vy),
                                 pad_mm=cfg.via_pad_mm,
                                 drill_mm=cfg.via_drill_mm,
-                                layers=_LAYERS,
+                                layers=_VIA_LAYERS,
                                 role="signal",
                             )
                         )
@@ -611,10 +777,12 @@ def prune_and_merge_barrels(
                 if ekey in seen_edges:
                     continue
                 seen_edges.add(ekey)
+                lyr_name = unpack_layers[a[2]]
+                w = _nominal_width_for_net(board, net_id, cfg, lyr_name)
                 segs.append(
                     TraceSegment(
                         net_id=net_id,
-                        layer=_LAYERS[a[2]],
+                        layer=lyr_name,
                         start=Point2D(round(ox + a[0] * inv_s, 4), round(oy + a[1] * inv_s, 4)),
                         end=Point2D(round(ox + b[0] * inv_s, 4), round(oy + b[1] * inv_s, 4)),
                         width_mm=w,
@@ -668,28 +836,18 @@ def maximize_safe_trace_widths(
     ddr_net_ids = {s.net_id for s in segs} | {v.net_id for v in vias}
 
     # Centerline/polygon object table: [pads, support segs, support vias, ddr vias, ddr segs]
+    n_cu = len(_LAYERS)
     obj_nets: List[int] = []
-    obj_layers: List[int] = []  # 0=F.Cu, 1=B.Cu, 2=via(both), 3=inner
+    obj_layers: List[int] = []  # 0..7=Cu layer, 99=THROUGH_ALL_LAYERS, 98=NON_CU_LAYER
     obj_geos: List[Any] = []
     obj_radii: List[float] = []
     obj_is_via: List[bool] = []
     obj_drill_r: List[float] = []
 
     for fp in board.footprints.values():
-        fp_lyr = _LAYER_IDX.get(fp.layer, 3)
         for p in fp.pads:
             pgeom, prad = _pad_exact_geometry(p, fp.reference, board)
-            p_lyrs: List[int] = []
-            if "*.Cu" in p.layers:
-                p_lyrs = [0, 1]
-            else:
-                if "F.Cu" in p.layers:
-                    p_lyrs.append(0)
-                if "B.Cu" in p.layers:
-                    p_lyrs.append(1)
-            if not p_lyrs and fp_lyr in (0, 1):
-                p_lyrs = [fp_lyr]
-            lyr_code = 2 if len(p_lyrs) == 2 else (p_lyrs[0] if p_lyrs else 3)
+            lyr_code = _pad_layer_code(p, fp.layer)
             is_pth = getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
             p_dr = 0.5 * float(getattr(p, "drill_mm", 0.0) or 0.0) if is_pth else 0.0
             obj_nets.append(p.net_id)
@@ -703,7 +861,7 @@ def maximize_safe_trace_widths(
         if s.net_id in ddr_net_ids:
             continue
         obj_nets.append(-1)
-        obj_layers.append(_LAYER_IDX.get(s.layer, 3))
+        obj_layers.append(_LAYER_IDX.get(s.layer, NON_CU_LAYER))
         obj_geos.append(s.to_centerline())
         obj_radii.append(0.5 * s.width_mm)
         obj_is_via.append(False)
@@ -713,7 +871,7 @@ def maximize_safe_trace_widths(
         if v.net_id in ddr_net_ids:
             continue
         obj_nets.append(-1)
-        obj_layers.append(2)
+        obj_layers.append(THROUGH_ALL_LAYERS)
         obj_geos.append(Point(v.pos.x, v.pos.y))
         obj_radii.append(0.5 * v.pad_mm)
         obj_is_via.append(True)
@@ -722,7 +880,7 @@ def maximize_safe_trace_widths(
     start_ddr = len(obj_geos)
     for v in vias:
         obj_nets.append(v.net_id)
-        obj_layers.append(2)
+        obj_layers.append(THROUGH_ALL_LAYERS)
         obj_geos.append(Point(v.pos.x, v.pos.y))
         obj_radii.append(0.5 * v.pad_mm)
         obj_is_via.append(True)
@@ -734,12 +892,12 @@ def maximize_safe_trace_widths(
     target_radii = np.where(
         is_locked_seg,
         locked_radii,
-        np.array([0.5 * _nominal_width_for_net(board, s.net_id, xcfg) for s in segs], dtype=float),
+        np.array([0.5 * _nominal_width_for_net(board, s.net_id, xcfg, s.layer) for s in segs], dtype=float),
     )
 
     for s, tr in zip(segs, target_radii):
         obj_nets.append(s.net_id)
-        obj_layers.append(_LAYER_IDX.get(s.layer, 3))
+        obj_layers.append(_LAYER_IDX.get(s.layer, NON_CU_LAYER))
         obj_geos.append(s.to_centerline())
         obj_radii.append(float(tr))
         obj_is_via.append(False)
@@ -758,9 +916,10 @@ def maximize_safe_trace_widths(
     q_i = q_i + start_ddr
 
     layer_conflict = (
-        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < 3))
-        | ((layers_arr[q_i] == 2) & (layers_arr[q_j] < 3))
-        | ((layers_arr[q_j] == 2) & (layers_arr[q_i] < 3))
+        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < n_cu))
+        | ((layers_arr[q_i] == THROUGH_ALL_LAYERS) & (layers_arr[q_j] < n_cu))
+        | ((layers_arr[q_j] == THROUGH_ALL_LAYERS) & (layers_arr[q_i] < n_cu))
+        | ((layers_arr[q_i] == THROUGH_ALL_LAYERS) & (layers_arr[q_j] == THROUGH_ALL_LAYERS))
     )
     diff_net_or_two_vias = (nets_arr[q_i] != nets_arr[q_j]) | (
         via_arr[q_i] & via_arr[q_j] & (q_i != q_j)
@@ -929,11 +1088,13 @@ def _compute_ndram_deficits(
         return val
 
     graphs: Dict[int, nx.Graph] = defaultdict(nx.Graph)
+    active_layers_by_net: Dict[int, Set[str]] = defaultdict(set)
     for idx, s in enumerate(segs):
         is_d = _is_diff_net(board, s.net_id)
         pa = (s.layer, round(s.start.x, 4), round(s.start.y, 4))
         pb = (s.layer, round(s.end.x, 4), round(s.end.y, 4))
         slen = s.length_mm
+        active_layers_by_net[s.net_id].add(s.layer)
         graphs[s.net_id].add_edge(
             pa,
             pb,
@@ -942,9 +1103,17 @@ def _compute_ndram_deficits(
             weight=slen * _seg_tpd(s, is_d),
         )
     for v in vias:
-        p0 = ("F.Cu", round(v.pos.x, 4), round(v.pos.y, 4))
-        p1 = ("B.Cu", round(v.pos.x, 4), round(v.pos.y, 4))
-        graphs[v.net_id].add_edge(p0, p1, idx=None, length_mm=0.0, weight=via_ps)
+        vx, vy = round(v.pos.x, 4), round(v.pos.y, 4)
+        v_lyrs = sorted(active_layers_by_net.get(v.net_id, set()) | set(v.layers))
+        for i_l in range(len(v_lyrs)):
+            for j_l in range(i_l + 1, len(v_lyrs)):
+                graphs[v.net_id].add_edge(
+                    (v_lyrs[i_l], vx, vy),
+                    (v_lyrs[j_l], vx, vy),
+                    idx=None,
+                    length_mm=0.0,
+                    weight=via_ps,
+                )
 
     def _pad_node(net_id: int, ref: str) -> Optional[Tuple[str, float, float]]:
         for p in board.get_pads_by_net(net_id):
@@ -1116,9 +1285,10 @@ def lp_channel_spread_and_pretune(
                 fixed.add((s.net_id, round(s.end.x, 4), round(s.end.y, 4)))
 
     # Combined obstacle index: [ddr segs (0..m-1), ddr vias, fixed pads, support segs/vias]
+    n_cu = len(_LAYERS)
     m = len(segs)
     obs_nets: List[int] = [s.net_id for s in segs]
-    obs_layers: List[int] = [_LAYER_IDX.get(s.layer, 3) for s in segs]
+    obs_layers: List[int] = [_LAYER_IDX.get(s.layer, NON_CU_LAYER) for s in segs]
     obs_geos: List[Any] = [s.to_centerline() for s in segs]
     obs_radii: List[float] = [0.5 * s.width_mm for s in segs]
     obs_is_via: List[bool] = [False] * m
@@ -1126,26 +1296,15 @@ def lp_channel_spread_and_pretune(
 
     for v in vias:
         obs_nets.append(v.net_id)
-        obs_layers.append(2)
+        obs_layers.append(THROUGH_ALL_LAYERS)
         obs_geos.append(Point(v.pos.x, v.pos.y))
         obs_radii.append(0.5 * v.pad_mm)
         obs_is_via.append(True)
         obs_drill_r.append(0.5 * v.drill_mm)
     for fp in board.footprints.values():
-        fp_lyr = _LAYER_IDX.get(fp.layer, 3)
         for p in fp.pads:
             pgeom, prad = _pad_exact_geometry(p, fp.reference, board)
-            p_lyrs: List[int] = []
-            if "*.Cu" in p.layers:
-                p_lyrs = [0, 1]
-            else:
-                if "F.Cu" in p.layers:
-                    p_lyrs.append(0)
-                if "B.Cu" in p.layers:
-                    p_lyrs.append(1)
-            if not p_lyrs and fp_lyr in (0, 1):
-                p_lyrs = [fp_lyr]
-            lyr_code = 2 if len(p_lyrs) == 2 else (p_lyrs[0] if p_lyrs else 3)
+            lyr_code = _pad_layer_code(p, fp.layer)
             is_pth = getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
             obs_nets.append(p.net_id)
             obs_layers.append(lyr_code)
@@ -1157,7 +1316,7 @@ def lp_channel_spread_and_pretune(
         if s.net_id in ddr_net_ids:
             continue
         obs_nets.append(-1)
-        obs_layers.append(_LAYER_IDX.get(s.layer, 3))
+        obs_layers.append(_LAYER_IDX.get(s.layer, NON_CU_LAYER))
         obs_geos.append(s.to_centerline())
         obs_radii.append(0.5 * s.width_mm)
         obs_is_via.append(False)
@@ -1166,7 +1325,7 @@ def lp_channel_spread_and_pretune(
         if v.net_id in ddr_net_ids:
             continue
         obs_nets.append(-1)
-        obs_layers.append(2)
+        obs_layers.append(THROUGH_ALL_LAYERS)
         obs_geos.append(Point(v.pos.x, v.pos.y))
         obs_radii.append(0.5 * v.pad_mm)
         obs_is_via.append(True)
@@ -1270,8 +1429,8 @@ def lp_channel_spread_and_pretune(
     query_d = 2.0 * reach_mm * (2.0 ** 0.5) + max(0.95, c2c_6w if lock_meanders else c2c_5w)
     q_i, q_j = tree.query(geos_arr[:m], predicate="dwithin", distance=query_d)
     keep = (q_i < q_j) & (
-        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < 3))
-        | (layers_arr[q_j] == 2)
+        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < n_cu))
+        | (layers_arr[q_j] == THROUGH_ALL_LAYERS)
     )
     q_i, q_j = q_i[keep], q_j[keep]
 
@@ -1390,9 +1549,14 @@ def save_filled_planes(
 
     Uses a temporary workspace with ``--refill-zones --save-board`` so numeric net IDs
     and board headers stay intact, and strips any stale ``(filled_polygon ...)`` entries
-    so repeated calls are 100% idempotent.
+    so repeated calls are 100% idempotent. Cleanly no-ops on 2-layer boards with ``0`` zones.
     """
     dest = Path(pcb_path)
+    original = loads_sexp(dest.read_text(encoding="utf-8"))
+    orig_zones = find_all_children(original, "zone")
+    if not orig_zones:
+        return dest
+
     exe = str(kicad_cli) if kicad_cli is not None else find_kicad_cli()
     if not exe:
         raise RuntimeError("kicad-cli not found; cannot persist filled planes")
@@ -1424,8 +1588,7 @@ def save_filled_planes(
         if uid_node is not None and len(uid_node) >= 2:
             lookup[str(uid_node[1])] = z
 
-    original = loads_sexp(dest.read_text(encoding="utf-8"))
-    for zone in find_all_children(original, "zone"):
+    for zone in orig_zones:
         uid_node = find_child(zone, "uuid")
         if uid_node is None or str(uid_node[1]) not in lookup:
             continue
@@ -1511,26 +1674,43 @@ def _check_all_sink_paths(
     ctrl_ref, _ = _discover_controller_and_drams(board)
     ddr_ids = board.ddr_groups.all_ddr_net_ids
     graphs: Dict[int, nx.Graph] = defaultdict(nx.Graph)
+    active_layers_by_net: Dict[int, Set[str]] = defaultdict(set)
+    segs_by_net_lyr: Dict[Tuple[int, str], List[Tuple[Tuple[str, float, float], Tuple[str, float, float], TraceSegment]]] = defaultdict(list)
+    for nid in ddr_ids:
+        for p in board.get_pads_by_net(nid):
+            if p.footprint_ref in board.footprints:
+                active_layers_by_net[nid].add(board.footprints[p.footprint_ref].layer)
     for s in board.segments:
         if s.net_id not in ddr_ids:
             continue
         pa = (s.layer, round(s.start.x, 3), round(s.start.y, 3))
         pb = (s.layer, round(s.end.x, 3), round(s.end.y, 3))
+        active_layers_by_net[s.net_id].add(s.layer)
         graphs[s.net_id].add_edge(pa, pb, weight=s.length_mm)
+        segs_by_net_lyr[(s.net_id, s.layer)].append((pa, pb, s))
     for v in board.vias:
         if v.net_id not in ddr_ids:
             continue
         vp = (round(v.pos.x, 3), round(v.pos.y, 3))
-        for i in range(len(v.layers)):
-            for j in range(i + 1, len(v.layers)):
-                graphs[v.net_id].add_edge((v.layers[i], vp[0], vp[1]), (v.layers[j], vp[0], vp[1]), weight=0.1)
+        v_lyrs = sorted(active_layers_by_net.get(v.net_id, set()) | set(v.layers))
+        for i in range(len(v_lyrs)):
+            for j in range(i + 1, len(v_lyrs)):
+                graphs[v.net_id].add_edge((v_lyrs[i], vp[0], vp[1]), (v_lyrs[j], vp[0], vp[1]), weight=0.1)
 
-    # Stitch sub-0.015 mm continuous-mm float endpoint seams on the same net & layer
-    for g in graphs.values():
+    def _pt_seg_d(px: float, py: float, s: TraceSegment) -> float:
+        dx, dy = s.end.x - s.start.x, s.end.y - s.start.y
+        l2 = dx * dx + dy * dy
+        if l2 <= 1e-12:
+            return hypot(px - s.start.x, py - s.start.y)
+        t = max(0.0, min(1.0, ((px - s.start.x) * dx + (py - s.start.y) * dy) / l2))
+        return hypot(px - (s.start.x + t * dx), py - (s.start.y + t * dy))
+
+    # Stitch sub-0.025 mm continuous-mm float endpoint/via seams + interior T-junction touches on the same net & layer
+    for nid, g in graphs.items():
         by_layer: Dict[str, List[Tuple[str, float, float]]] = defaultdict(list)
         for node in list(g.nodes):
             by_layer[node[0]].append(node)
-        for nodes_l in by_layer.values():
+        for lyr, nodes_l in by_layer.items():
             nodes_l.sort(key=lambda nd: (nd[1], nd[2]))
             n_len = len(nodes_l)
             for i in range(n_len):
@@ -1538,14 +1718,32 @@ def _check_all_sink_paths(
                 x1, y1 = n1[1], n1[2]
                 for j in range(i + 1, n_len):
                     n2 = nodes_l[j]
-                    if n2[1] - x1 > 0.015:
+                    if n2[1] - x1 > 0.025:
                         break
-                    if abs(n2[2] - y1) <= 0.015:
+                    if abs(n2[2] - y1) <= 0.025:
                         d_seam = hypot(n2[1] - x1, n2[2] - y1)
-                        if d_seam <= 0.015 and not g.has_edge(n1, n2):
+                        if d_seam <= 0.025 and not g.has_edge(n1, n2):
                             g.add_edge(n1, n2, weight=d_seam)
+            # Connect T-junction endpoints & pass-through vias touching interior of colinear segments
+            l_segs = segs_by_net_lyr.get((nid, lyr), ())
+            for nd in nodes_l:
+                nx_p, ny_p = nd[1], nd[2]
+                for pa, pb, sg in l_segs:
+                    if nd == pa or nd == pb:
+                        continue
+                    if (
+                        nx_p < min(sg.start.x, sg.end.x) - 0.04
+                        or nx_p > max(sg.start.x, sg.end.x) + 0.04
+                        or ny_p < min(sg.start.y, sg.end.y) - 0.04
+                        or ny_p > max(sg.start.y, sg.end.y) + 0.04
+                    ):
+                        continue
+                    if _pt_seg_d(nx_p, ny_p, sg) <= 0.035:
+                        g.add_edge(nd, pa, weight=hypot(nx_p - pa[1], ny_p - pa[2]))
+                        g.add_edge(nd, pb, weight=hypot(nx_p - pb[1], ny_p - pb[2]))
 
-    def _nearest(g: nx.Graph, lyr: str, x: float, y: float) -> Optional[Tuple[str, float, float]]:
+    def _nearest(nid: int, g: nx.Graph, lyr: str, pad: Pad) -> Optional[Tuple[str, float, float]]:
+        x, y = pad.pos.x, pad.pos.y
         best: Optional[Tuple[str, float, float]] = None
         best_d = 0.08
         for node in g.nodes:
@@ -1555,7 +1753,14 @@ def _check_all_sink_paths(
             if d < best_d:
                 best_d = d
                 best = node
-        return best
+        if best is not None:
+            return best
+        # Fallback: pad overlapped by interior of a same-net, same-layer pass-through segment
+        pad_tol = max(0.08, 0.44 * min(pad.size_mm))
+        for pa, _pb, sg in segs_by_net_lyr.get((nid, lyr), ()):
+            if _pt_seg_d(x, y, sg) <= pad_tol:
+                return pa
+        return None
 
     reached = 0
     missing: List[Tuple[str, str]] = []
@@ -1569,11 +1774,11 @@ def _check_all_sink_paths(
                 if p.footprint_ref != ctrl_ref:
                     missing.append((name, p.footprint_ref))
             continue
-        sn = _nearest(g, board.footprints[ctrl_ref].layer, src_pad.pos.x, src_pad.pos.y)
+        sn = _nearest(nid, g, board.footprints[ctrl_ref].layer, src_pad)
         for p in pads:
             if p.footprint_ref == ctrl_ref:
                 continue
-            tn = _nearest(g, board.footprints[p.footprint_ref].layer, p.pos.x, p.pos.y)
+            tn = _nearest(nid, g, board.footprints[p.footprint_ref].layer, p)
             if sn is not None and tn is not None and nx.has_path(g, sn, tn):
                 reached += 1
             else:
@@ -1603,16 +1808,30 @@ def require_connected_dual_drc(
     if not exe:
         raise RuntimeError("kicad-cli not found; cannot run dual-DRC verification")
 
+    if config is None and mode is not None:
+        config = RouterConfig()
+        config.topology.addr_cmd_ctrl_clock.mode = mode
+    board = read_kicad_pcb(path, config)
+    has_zones = bool(board.zones)
+
     if output_dir is not None:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         as_saved = _run_kicad_drc_once(path, refill=False, exe=exe, out_dir=out_dir)
-        refilled = _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=out_dir)
+        refilled = (
+            _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=out_dir)
+            if has_zones
+            else dict(as_saved)
+        )
     else:
         with tempfile.TemporaryDirectory() as ws:
             ws_dir = Path(ws)
             as_saved = _run_kicad_drc_once(path, refill=False, exe=exe, out_dir=ws_dir)
-            refilled = _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=ws_dir)
+            refilled = (
+                _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=ws_dir)
+                if has_zones
+                else dict(as_saved)
+            )
 
     for label, res in (("refilled", refilled), ("as saved", as_saved)):
         if res["errors"] or res["opens"]:
@@ -1620,11 +1839,6 @@ def require_connected_dual_drc(
                 f"{path.name} ({label}): {res['errors']} errors, {res['opens']} opens. "
                 "Stopping before any further tuning."
             )
-
-    if config is None and mode is not None:
-        config = RouterConfig()
-        config.topology.addr_cmd_ctrl_clock.mode = mode
-    board = read_kicad_pcb(path, config)
 
     auto_expected, _ = _expected_sink_count(board)
     target_paths = auto_expected if expected_sink_paths is None else expected_sink_paths
@@ -1651,6 +1865,8 @@ def require_connected_dual_drc(
 
 __all__ = [
     "DualDrcReport",
+    "NON_CU_LAYER",
+    "THROUGH_ALL_LAYERS",
     "compute_em_joint_target_length_mm",
     "lp_channel_spread_and_pretune",
     "maximize_safe_trace_widths",

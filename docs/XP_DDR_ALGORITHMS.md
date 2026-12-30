@@ -242,4 +242,39 @@ Every stage of `--engine xp` and the 4D evaluation suite operates **100% invaria
 2. **2D-Vector & Non-Zero-Origin Native Octilinear Core (`native_octilinear.cpp`, `native_router.py`, `post_optimize.py`)**:
    - Translates arbitrary `board.outline.bounds` `(minx, miny)` origins losslessly into local `0..W, 0..H` grid coordinates and back; scales BGA neckdown collars from `~1.4 * bga_pitch_mm`; projects fly-by monotonicity onto the 2D unit chain vector $\hat{d}$ across `pins[1..K]`; and places 2D-vector $(\hat{t}, \hat{n})$ Steiner hubs.
 3. **Deterministic Pre-Route Self-Calibration (`pipeline_v2.py:XPPipelineOptions(auto_calibrate=True)`)**:
-   - Derives `open_r2` directly from `(w_se + 2 * min_clr) / 0.10` (`6` on `3313`, `16` on `7628`), measures the pre-route `3W` channel capacity ratio $\kappa$ via `analyze_board_channel_heatmap`, and selects `(spread, via_cost)` + multi-regime deterministic retry schedules automatically across `1-DRAM` (`49` nets), `2-DRAM` (`71` nets, `0°/90°/180°` + renamed), and `4-DRAM` (`115` nets) layouts (`tests/test_universal_arbitrary_layouts.py`; `335` total automated repository tests).
+   - Derives `open_r2` directly from `(w_se + 2 * min_clr) / 0.10` (`6` on `3313`, `16` on `7628`), measures the pre-route `3W` channel capacity ratio $\kappa$ via `analyze_board_channel_heatmap`, and selects `(spread, via_cost)` + multi-regime deterministic retry schedules automatically across `1-DRAM` (`49` nets), `2-DRAM` (`71` nets, `0°/90°/180°` + renamed), and `4-DRAM` (`115` nets) layouts (`tests/test_universal_arbitrary_layouts.py`).
+
+---
+
+## 7. Multi-Layer (`2L / 4L / 6L / 8L`) Stripline Routing, Area Condensation & RL Trajectory Database
+
+To support both plane-less 2-layer high-speed bus escape/permutation studies and ultra-compact 6-layer / 8-layer embedded DDR3L subsystems — while generating causal `(state, action, outcome, advantage)` transitions for offline contextual-bandit and reinforcement-learning policy training — the XP engine generalizes across **`2`, `4`, `6`, and `8` copper layers (`2..5` active signal layers)**:
+
+### 7.1 Multi-Stackup Presets, 2D Laplace FVM Stripline Physics & `3W` Capacity Scaling
+
+1. **JLCPCB `2/4/6/8`-Layer Presets (`config/presets.py`, `config/schema.py`)**:
+   - **`JLC02161H-2L` (`2` Cu / `2` sig / `0` planes):** `F.Cu`, `B.Cu` (`w_se = 0.150 mm`, `diff = 0.130 / 0.180 mm`, $Z_0 = 50.14\ \Omega$, $\tau = 6.053\text{ ps/mm}$).
+   - **`JLC06161H-3313` (`6` Cu / `4` sig / `2` planes):** `F.Cu, In2.Cu, In3.Cu, B.Cu` signals with `In1.Cu = GND` and `In4.Cu = VDD_DDR` reference planes (`w_se = 0.135 mm` outer / `0.115 mm` inner asymmetric stripline, `diff = 0.115 / 0.180 mm`, 2D-FVM stripline $Z_0 = 52.31\ \Omega$, $Z_{\text{diff}} = 91.49\ \Omega$, $\tau = 6.852\text{ ps/mm}$).
+   - **`JLC08161H-3313` (`8` Cu / `5` sig / `3` planes):** `F.Cu, In2.Cu, In3.Cu, In5.Cu, B.Cu` signals with dual `In1.Cu = GND` + `In4.Cu = GND` shields and `In6.Cu = VDD_DDR` (`w_se = 0.135 mm` outer / `0.110 mm` inner stripline, `diff = 0.115 / 0.180 mm`, 2D-FVM stripline $Z_0 = 52.76\ \Omega$ on `In2/In3` and $51.10\ \Omega$ on symmetric dual-GND `In5.Cu`, $\tau = 6.852\text{ ps/mm}$).
+2. **Genuine 2D Laplace FVM Stripline Solver (`eval/em_solver.py`)**:
+   - Enforces exact Dirichlet ground boundary conditions on both lower (`y = 0`) and upper (`top_ground_plane=True`) reference planes for `In2.Cu`, `In3.Cu`, and `In5.Cu`, satisfying $\mathbf{L}\,\mathbf{C}_0 = \mu_0 \varepsilon_0 \mathbf{I}$ (`rtol < 1e-11`), TEM propagation ($\tau_{\text{stripline}} = 6.852\text{ ps/mm} > 6.5\text{ ps/mm} > \tau_{\text{microstrip}}$), and vanishing matched-port far-end crosstalk (`FEXT < 0.05 mV`).
+3. **Multi-Signal-Layer `3W` Channel Capacity Scaling (`eval/channel_heatmap.py`)**:
+   - Scales perpendicular `3W` corridor capacity across all active signal layers (`2` on `2L/4L` -> `4` on `6L` [`2.0×`] -> `5` on `8L` [`2.5×`]), increasing Zynq-7020 `p15` free `3W` corridor capacity from `34` wires (`4L 43×43 mm`) to `64` (`6L 38×41.5 mm`) and `76` (`8L 37×40.5 mm`).
+
+### 7.2 Multi-Layer Native C++17 Search (`NLAYERS = 2..6`), `--ortho-bias` & `--inner-bonus`
+
+1. **Generalized `N`-Layer Octilinear Lattice (`native_octilinear.cpp`, `native_router.py`)**:
+   - Parameterizes `NLAYERS` (`2..6`) via `board W H MARGIN [NLAYERS]`, stamps physical through-hole via barrels across all `0..NLAYERS-1` signal layers, expands via transitions across all target signal layers `nz != iz`, skips plane-void penalties and floating GND stitching vias on plane-less `2L` boards, and enforces full copper-pad clearance between GND stitching vias and inner stripline traces (`In2.Cu`/`In3.Cu`/`In5.Cu`).
+2. **RL-Controllable Layer & Directional Search Forces**:
+   - **`--ortho-bias <int>` (`ortho_layer_bias`):** Penalizes off-axis steps per signal-layer parity (even layers prefer horizontal, odd layers prefer vertical) to untangle mirrored/randomized bus crossovers cleanly without via gridlock.
+   - **`--inner-bonus <int>` (`inner_layer_bonus`):** Adds an outer-layer step cost outside BGA neckdown collars when `NLAYERS > 2`, steering open-board trunks onto shielded `In2.Cu`/`In3.Cu`/`In5.Cu` stripline layers (`41.22%` mean stripline share on `6L`, `48.32%` on `8L` in Pass 2).
+
+### 7.3 Strict Area Condensation & 26-Case Dual-Pass RL Trajectory Database
+
+See [../benchmarks/RL_TESTCASE_DATABASE_REPORT.md](../benchmarks/RL_TESTCASE_DATABASE_REPORT.md) for the complete 26-case scorecard and dataset schema (`src/ddr_router/rl_dataset/`):
+
+- **Strict Multi-Layer Area Condensation (`0.0000 mm²` Courtyard Overlap):**
+  - **Zynq-7020 (`71` HS nets):** `72.0×64.0 mm` (`4608 mm²`, 4L Full) -> `43.0×43.0 mm` (`1849 mm²`, `-59.9%`, 4L Compact) -> `38.0×41.5 mm` (`1577 mm²`, `-65.8%`, 6L Condensed) -> **`37.0×40.5 mm` (`1498.5 mm²`, `-67.5%`, 8L Ultra-Condensed)**.
+  - **Kintex-7 (`115` HS nets):** `108.0×80.0 mm` (`8640 mm²`, 4L Full) -> `71.0×73.5 mm` (`5218.5 mm²`, `-39.6%`, 4L Compact) -> `64.5×68.0 mm` (`4386 mm²`, `-49.2%`, 6L Condensed) -> **`60.0×66.5 mm` (`3990 mm²`, `-53.8%`, 8L Ultra-Condensed)**.
+- **Pass-1 Baseline vs. 7-Regime Fine-Tuned Pass-2 (`176` JSONL Trajectories in `rl_routing_dataset.jsonl`):**
+  - Across all `26` testcases (`16` `JLC02161H-2L` bus-to-bus permutations with `enable_pin_swap=False` + `10` condensed `4L/6L/8L` subsystems), single-shot Pass-2 policy fine-tuning lifts net completion from **`25/26 (96.2%) -> 26/26 (100.0%)`**, DRC-clean boards from **`20/26 -> 21/26`** (`16/16` DRC-clean on `2L`, `0`-via planar river routing on all `8` `2L_same` + `2L_rot90` boards), `6L/8L` inner-stripline utilization from **`39.01% -> 44.26%`**, and mean scalar RL reward from **`111.68 -> 127.92 (+16.25)`**.

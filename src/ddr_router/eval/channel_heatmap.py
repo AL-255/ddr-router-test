@@ -160,22 +160,26 @@ class CorridorGaugeRung:
     cap_bcu_3w: int
     used_bcu_3w: int
     free_bcu_3w: int
+    num_signal_layers: int = 2
+    cap_inner_3w: int = 0
+    used_inner_3w: int = 0
+    free_inner_3w: int = 0
 
     @property
     def cap_total_3w(self) -> int:
-        return self.cap_fcu_3w + self.cap_bcu_3w
+        return self.cap_fcu_3w + self.cap_bcu_3w + self.cap_inner_3w
 
     @property
     def used_total_3w(self) -> int:
-        return self.used_fcu_3w + self.used_bcu_3w
+        return self.used_fcu_3w + self.used_bcu_3w + self.used_inner_3w
 
     @property
     def free_total_3w(self) -> int:
-        return self.free_fcu_3w + self.free_bcu_3w
+        return self.free_fcu_3w + self.free_bcu_3w + self.free_inner_3w
 
     @property
     def free_per_layer_avg_3w(self) -> float:
-        return 0.5 * (self.free_fcu_3w + self.free_bcu_3w)
+        return self.free_total_3w / float(max(1, self.num_signal_layers))
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)
@@ -294,6 +298,11 @@ class ChannelHeatmapResult:
     max_middle_gap_3w_fcu: int = 0
     max_middle_gap_3w_bcu: int = 0
     p15_corridor_free_3w_wires: int = 0
+    signal_layers: Tuple[str, ...] = ("F.Cu", "B.Cu")
+
+    @property
+    def num_signal_layers(self) -> int:
+        return len(self.signal_layers)
 
     @property
     def inter_dram_compressible_mm(self) -> float:
@@ -314,6 +323,8 @@ class ChannelHeatmapResult:
             "bounds_mm": self.bounds_mm,
             "active_hull_bounds_mm": self.active_hull_bounds_mm,
             "stackup": self.stackup,
+            "signal_layers": list(self.signal_layers),
+            "num_signal_layers": self.num_signal_layers,
             "grid_mm": self.grid_mm,
             "w_se_mm": self.w_se_mm,
             "pitch_3w_mm": self.pitch_3w_mm,
@@ -348,26 +359,76 @@ class ChannelHeatmapResult:
 # ---------------------------------------------------------------------------
 
 
+_COPPER_LAYER_ORDER: Tuple[str, ...] = (
+    "F.Cu",
+    "In1.Cu",
+    "In2.Cu",
+    "In3.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In6.Cu",
+    "B.Cu",
+)
+_PRESET_SIGNAL_LAYERS: Dict[str, Tuple[str, ...]] = {
+    "JLC02161H-2L": ("F.Cu", "B.Cu"),
+    "JLC04161H-3313": ("F.Cu", "B.Cu"),
+    "JLC04161H-7628": ("F.Cu", "B.Cu"),
+    "JLC06161H-3313": ("F.Cu", "In2.Cu", "In3.Cu", "B.Cu"),
+    "JLC08161H-3313": ("F.Cu", "In2.Cu", "In3.Cu", "In5.Cu", "B.Cu"),
+}
+
+
 def _resolve_stackup_params(
     stackup: str,
     w_se_override_mm: Optional[float] = None,
 ) -> Tuple[str, float, float, float]:
     """Return ``(canonical_stackup, w_se_mm, pitch_3w_mm, min_clearance_mm)``."""
     s = str(stackup or "JLC04161H-3313").strip()
+    su = s.upper()
+    is_40_80 = "40_80" in s
+    if "02161" in su or su.endswith("-2L") or su == "2L":
+        canon = "JLC02161H-2L"
+        w_se = 0.225 if is_40_80 else 0.150
+    elif "08161" in su or "8L" in su:
+        canon = "JLC08161H-3313"
+        w_se = 0.200 if is_40_80 else 0.135
+    elif "06161" in su or "6L" in su:
+        canon = "JLC06161H-3313"
+        w_se = 0.200 if is_40_80 else 0.135
+    elif "7628" in su:
+        canon = "JLC04161H-7628"
+        w_se = 0.470 if is_40_80 else 0.340
+    elif "04161" in su or "3313" in su or not s:
+        canon = "JLC04161H-3313"
+        w_se = 0.215 if is_40_80 else 0.140
+    else:
+        canon = s or "CUSTOM"
+        w_se = 0.215 if is_40_80 else 0.140
+
     if w_se_override_mm is not None and float(w_se_override_mm) > 0.0:
         w_se = float(w_se_override_mm)
-        canon = s or "CUSTOM"
-    elif "7628" in s:
-        w_se = 0.470 if "40_80" in s else 0.340
-        canon = "JLC04161H-7628"
-    elif "40_80" in s:
-        w_se = 0.215
-        canon = "JLC04161H-3313"
-    else:
-        w_se = 0.140
-        canon = "JLC04161H-3313"
+        if canon not in _PRESET_SIGNAL_LAYERS:
+            canon = s or "CUSTOM"
     min_clr = 0.090
     return canon, w_se, round(3.0 * w_se, 6), min_clr
+
+
+def _detect_active_signal_layers(
+    board: BoardModel,
+    canon_stackup: str,
+) -> Tuple[str, ...]:
+    """Detect all active signal layers from ``board.layers`` or stackup preset (2/4/5 layers)."""
+    preset_sigs = _PRESET_SIGNAL_LAYERS.get(canon_stackup, ("F.Cu", "B.Cu"))
+    board_sigs = tuple(
+        lyr
+        for lyr in _COPPER_LAYER_ORDER
+        if lyr in board.layers and board.layers[lyr].layer_type == "signal"
+    )
+    if len(preset_sigs) > len(board_sigs):
+        return preset_sigs
+    if len(board_sigs) >= 2:
+        return board_sigs
+    return preset_sigs
 
 
 def _board_outline_polygon(board: BoardModel) -> Polygon:
@@ -1186,10 +1247,13 @@ def _analyze_corridor_pair(
     vac_comb: np.ndarray,
     free_tracks_comb: np.ndarray,
     routable_any: np.ndarray,
+    signal_layers: Tuple[str, ...] = ("F.Cu", "B.Cu"),
 ) -> Optional[CorridorVacancyAnalysis]:
     """Unified axis-parameterized directional cutline & vacancy solver (``squeeze_axis = "X" | "Y"``)."""
     if not group_a_refs or not group_b_refs:
         return None
+    eff_sig_layers = tuple(dict.fromkeys(("F.Cu", "B.Cu", *signal_layers))) if len(signal_layers) < 2 else signal_layers
+    n_sig_layers = max(1, len(eff_sig_layers))
 
     squeeze_axis = _select_corridor_squeeze_axis(board, group_a_refs, group_b_refs, ic_crt_bboxes)
     is_x = squeeze_axis == "X"
@@ -1235,12 +1299,10 @@ def _analyze_corridor_pair(
     hi_crt_items: List[Tuple[float, float, float, float]] = list(hi_ic_uv)
 
     lo_obs_by_lyr: Dict[str, List[Tuple[float, float, float, float]]] = {
-        "F.Cu": list(lo_ic_uv),
-        "B.Cu": list(lo_ic_uv),
+        lyr: list(lo_ic_uv) for lyr in eff_sig_layers
     }
     hi_obs_by_lyr: Dict[str, List[Tuple[float, float, float, float]]] = {
-        "F.Cu": list(hi_ic_uv),
-        "B.Cu": list(hi_ic_uv),
+        lyr: list(hi_ic_uv) for lyr in eff_sig_layers
     }
 
     for r_parent in lo_refs:
@@ -1256,7 +1318,7 @@ def _analyze_corridor_pair(
                     uv_b = (bu0, bv0, bu1, bv1)
                     lo_items.append(uv_b)
                     lo_crt_items.append(uv_b)
-                    if fp_c.layer in ("F.Cu", "B.Cu"):
+                    if fp_c.layer in lo_obs_by_lyr:
                         lo_obs_by_lyr[fp_c.layer].append(uv_b)
         for vx, vy, vr in cluster_sup_vias.get(r_parent, ()):
             vu, vv = _pt_uv(vx, vy)
@@ -1264,8 +1326,8 @@ def _analyze_corridor_pair(
             if vu + vr >= lo_center_u - 0.5 and in_band:
                 vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
                 lo_items.append(vbox)
-                lo_obs_by_lyr["F.Cu"].append(vbox)
-                lo_obs_by_lyr["B.Cu"].append(vbox)
+                for lyr in eff_sig_layers:
+                    lo_obs_by_lyr[lyr].append(vbox)
 
     for r_parent in hi_refs:
         for ref in cluster_fp_refs.get(r_parent, set()):
@@ -1280,7 +1342,7 @@ def _analyze_corridor_pair(
                     uv_b = (bu0, bv0, bu1, bv1)
                     hi_items.append(uv_b)
                     hi_crt_items.append(uv_b)
-                    if fp_c.layer in ("F.Cu", "B.Cu"):
+                    if fp_c.layer in hi_obs_by_lyr:
                         hi_obs_by_lyr[fp_c.layer].append(uv_b)
         for vx, vy, vr in cluster_sup_vias.get(r_parent, ()):
             vu, vv = _pt_uv(vx, vy)
@@ -1288,8 +1350,8 @@ def _analyze_corridor_pair(
             if vu - vr <= hi_center_u + 0.5 and in_band:
                 vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
                 hi_items.append(vbox)
-                hi_obs_by_lyr["F.Cu"].append(vbox)
-                hi_obs_by_lyr["B.Cu"].append(vbox)
+                for lyr in eff_sig_layers:
+                    hi_obs_by_lyr[lyr].append(vbox)
 
     # Exact pairwise cross-axis overlapping squeeze-axis gap (rigid-body collision distance)
     cluster_gap = ic_only_gap
@@ -1364,10 +1426,12 @@ def _analyze_corridor_pair(
 
     # Separate compressible parallel-chord accordions (chord along u >= 0.85 * chord along v)
     # from lateral perpendicular-trunk meanders (chord along v > chord along u)
-    parallel_meander_sids: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
-    perp_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
+    parallel_meander_sids: Dict[str, Set[int]] = {lyr: set() for lyr in eff_sig_layers}
+    perp_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {
+        lyr: [] for lyr in eff_sig_layers
+    }
     for (nid, m_lyr), mlist in meander_boxes.items():
-        if m_lyr not in ("F.Cu", "B.Cu") or nid not in hs_net_ids:
+        if m_lyr not in parallel_meander_sids or nid not in hs_net_ids:
             continue
         for mx0, my0, mx1, my1, cdx, cdy, sids in mlist:
             mu0, mv0, mu1, mv1 = (mx0, my0, mx1, my1) if is_x else (my0, mx0, my1, mx1)
@@ -1385,8 +1449,8 @@ def _analyze_corridor_pair(
     for vk in cut_vs:
         vk_f = float(vk)
         if is_ctrl_corridor:
-            consumed: Dict[str, float] = {"F.Cu": 0.0, "B.Cu": 0.0}
-            for lyr in ("F.Cu", "B.Cu"):
+            consumed: Dict[str, float] = {lyr: 0.0 for lyr in eff_sig_layers}
+            for lyr in eff_sig_layers:
                 used_mm = 0.0
                 seen_nets_c: Set[int] = set()
 
@@ -1397,7 +1461,7 @@ def _analyze_corridor_pair(
                             used_mm += min(cluster_gap, u_span + pitch_3w)
                             seen_nets_c.add(nid)
 
-                for s in segs_by_layer[lyr]:
+                for s in segs_by_layer.get(lyr, ()):
                     if s.net_id not in hs_net_ids or s.net_id in seen_nets_c or id(s) in parallel_meander_sids[lyr]:
                         continue
                     su0, sv0 = _pt_uv(s.start.x, s.start.y)
@@ -1419,19 +1483,20 @@ def _analyze_corridor_pair(
                     base_claim = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
                     used_mm += base_claim / max(tv, 0.65)
 
-                for v_nid, _vu, vv, vpad in hs_vias_uv:
-                    if abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets_c:
-                        seen_nets_c.add(v_nid)
-                        used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
+                if segs_by_layer.get(lyr) or lyr in ("F.Cu", "B.Cu"):
+                    for v_nid, _vu, vv, vpad in hs_vias_uv:
+                        if abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets_c:
+                            seen_nets_c.add(v_nid)
+                            used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
 
                 consumed[lyr] = used_mm
 
-            sf = max(0.0, cluster_gap - consumed["F.Cu"])
-            sb = max(0.0, cluster_gap - consumed["B.Cu"])
-            sd = max(0.0, cluster_gap - 0.5 * (consumed["F.Cu"] + consumed["B.Cu"]))
+            sf = max(0.0, cluster_gap - consumed.get("F.Cu", 0.0))
+            sb = max(0.0, cluster_gap - consumed.get("B.Cu", 0.0))
+            sd = max(0.0, cluster_gap - sum(consumed[lyr] for lyr in eff_sig_layers) / float(n_sig_layers))
         else:
-            lyr_slack: Dict[str, float] = {"F.Cu": 0.0, "B.Cu": 0.0}
-            for lyr in ("F.Cu", "B.Cu"):
+            lyr_slack: Dict[str, float] = {lyr: 0.0 for lyr in eff_sig_layers}
+            for lyr in eff_sig_layers:
                 u_lo_vk = max(
                     (
                         bu1
@@ -1463,7 +1528,7 @@ def _analyze_corridor_pair(
                             used_mm += min(avail_vk, u_span + pitch_3w)
                             seen_nets.add(nid)
 
-                for s in segs_by_layer[lyr]:
+                for s in segs_by_layer.get(lyr, ()):
                     if s.net_id not in hs_net_ids or s.net_id in seen_nets or id(s) in parallel_meander_sids[lyr]:
                         continue
                     su0, sv0 = _pt_uv(s.start.x, s.start.y)
@@ -1485,16 +1550,17 @@ def _analyze_corridor_pair(
                     base_claim = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
                     used_mm += base_claim / max(tv, 0.65)
 
-                for v_nid, vu, vv, vpad in hs_vias_uv:
-                    if u_lo_vk < vu < u_hi_vk and abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets:
-                        seen_nets.add(v_nid)
-                        used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
+                if segs_by_layer.get(lyr) or lyr in ("F.Cu", "B.Cu"):
+                    for v_nid, vu, vv, vpad in hs_vias_uv:
+                        if u_lo_vk < vu < u_hi_vk and abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets:
+                            seen_nets.add(v_nid)
+                            used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
 
                 lyr_slack[lyr] = min(cluster_gap, max(0.0, avail_vk - used_mm))
 
-            sf = lyr_slack["F.Cu"]
-            sb = lyr_slack["B.Cu"]
-            sd = 0.5 * (sf + sb)
+            sf = lyr_slack.get("F.Cu", 0.0)
+            sb = lyr_slack.get("B.Cu", 0.0)
+            sd = sum(lyr_slack[lyr] for lyr in eff_sig_layers) / float(n_sig_layers)
 
         slacks_f.append(sf)
         slacks_b.append(sb)
@@ -1569,6 +1635,37 @@ def analyze_board_channel_heatmap(
       - Delaunay sample step ``= clamp(0.95 * pitch_3w, 0.35, 0.85)`` and NMS radius ``= 3.2 * pitch_3w``
     """
     canon_stackup, w_se, pitch_3w, min_clr = _resolve_stackup_params(stackup, w_se_override_mm=w_se_mm)
+
+    if isinstance(pcb_or_board, BoardModel):
+        board = pcb_or_board
+    else:
+        preset_key = canon_stackup if canon_stackup in _PRESET_SIGNAL_LAYERS else "JLC04161H-3313"
+        cfg = build_preset_config(preset_key, "50_100", "fly_by")  # type: ignore[arg-type]
+        board = read_kicad_pcb(Path(pcb_or_board), cfg)
+
+    # Auto-detect 2L / 6L / 8L stackup from board.layers when caller left default 4L stackup
+    if str(stackup or "JLC04161H-3313").strip() == "JLC04161H-3313" and board.layers:
+        cu_cnt = sum(1 for lyr in _COPPER_LAYER_ORDER if lyr in board.layers)
+        sig_cnt = sum(
+            1
+            for lyr in _COPPER_LAYER_ORDER
+            if lyr in board.layers and board.layers[lyr].layer_type == "signal"
+        )
+        inferred_st: Optional[str] = None
+        if cu_cnt == 2 and sig_cnt == 2:
+            inferred_st = "JLC02161H-2L"
+        elif sig_cnt == 4 or cu_cnt == 6:
+            inferred_st = "JLC06161H-3313"
+        elif sig_cnt >= 5 or cu_cnt >= 8:
+            inferred_st = "JLC08161H-3313"
+        if inferred_st is not None:
+            canon_stackup, w_se, pitch_3w, min_clr = _resolve_stackup_params(
+                inferred_st, w_se_override_mm=w_se_mm
+            )
+
+    signal_layers = _detect_active_signal_layers(board, canon_stackup)
+    eval_layers = tuple(dict.fromkeys(("F.Cu", "B.Cu", *signal_layers)))
+
     eff_grid_mm = (
         round(min(0.35, max(0.15, 0.476 * pitch_3w)), 3)
         if grid_mm is None
@@ -1589,13 +1686,6 @@ def analyze_board_channel_heatmap(
     sigma_mm = eff_sigma_mm
     delaunay_step_mm = min(0.85, max(0.35, 0.95 * pitch_3w))
     nms_radius_mm = 3.2 * pitch_3w
-
-    if isinstance(pcb_or_board, BoardModel):
-        board = pcb_or_board
-    else:
-        preset_key = "JLC04161H-7628" if "7628" in canon_stackup else "JLC04161H-3313"
-        cfg = build_preset_config(preset_key, "50_100", "fly_by")  # type: ignore[arg-type]
-        board = read_kicad_pcb(Path(pcb_or_board), cfg)
 
     outline_poly = _board_outline_polygon(board)
     min_x, min_y, max_x, max_y = outline_poly.bounds
@@ -1622,33 +1712,33 @@ def analyze_board_channel_heatmap(
     cluster_sup_vias = disc.cluster_sup_vias
     bga_or_ic_refs = set(ic_crt_bboxes.keys())
 
-    # Build per-layer obstacle masks (~M_routable,L)
+    # Build per-layer obstacle masks (~M_routable,L) across all active signal layers
     pad_buf = min_clr + 0.5 * w_se
-    obs_geoms: Dict[str, List[BaseGeometry]] = {"F.Cu": [], "B.Cu": []}
+    obs_geoms: Dict[str, List[BaseGeometry]] = {lyr: [] for lyr in eval_layers}
 
     for ref, fp in board.footprints.items():
         if ref in bga_or_ic_refs:
-            # Exclude BGA pad-array / dogbone interior on both outer layers
+            # Exclude BGA pad-array / dogbone interior across all signal layers
             if ref in board.bgas:
                 bx0, by0, bx1, by1 = board.bgas[ref].bbox
                 bga_box = box(bx0 - 0.35, by0 - 0.35, bx1 + 0.35, by1 + 0.35)
-                obs_geoms["F.Cu"].append(bga_box)
-                obs_geoms["B.Cu"].append(bga_box)
+                for lyr in eval_layers:
+                    obs_geoms[lyr].append(bga_box)
             elif fp.pads:
                 pxs = [p.pos.x for p in fp.pads]
                 pys = [p.pos.y for p in fp.pads]
                 bga_box = box(min(pxs) - 0.35, min(pys) - 0.35, max(pxs) + 0.35, max(pys) + 0.35)
-                obs_geoms["F.Cu"].append(bga_box)
-                obs_geoms["B.Cu"].append(bga_box)
+                for lyr in eval_layers:
+                    obs_geoms[lyr].append(bga_box)
         else:
-            # Exclude same-layer passive courtyards
+            # Exclude same-layer SMD passive courtyards (outer layers only)
             cpoly = _footprint_courtyard_polygon(fp, margin_mm=0.18)
-            if cpoly is not None and fp.layer in ("F.Cu", "B.Cu"):
+            if cpoly is not None and fp.layer in obs_geoms:
                 obs_geoms[fp.layer].append(cpoly)
 
         for pad in fp.pads:
             p_buffered = _pad_polygon(pad, quad_segs=5).buffer(pad_buf, quad_segs=4)
-            for lyr in ("F.Cu", "B.Cu"):
+            for lyr in eval_layers:
                 if lyr in pad.layers or "*.Cu" in pad.layers:
                     obs_geoms[lyr].append(p_buffered)
 
@@ -1671,14 +1761,13 @@ def analyze_board_channel_heatmap(
             hs_via_tight_geoms.append(pt.buffer(0.5 * v.pad_mm + 0.35 * w_se, quad_segs=6))
         elif (round(v.pos.x, 3), round(v.pos.y, 3)) in fixed_sup_via_pts or not board.footprints:
             sup_v = Point(v.pos.x, v.pos.y).buffer(0.5 * v.pad_mm + pad_buf, quad_segs=6)
-            obs_geoms["F.Cu"].append(sup_v)
-            obs_geoms["B.Cu"].append(sup_v)
+            for lyr in eval_layers:
+                obs_geoms[lyr].append(sup_v)
 
     segs_by_layer: Dict[str, List[TraceSegment]] = {
-        "F.Cu": _all_outer_segments(board, "F.Cu"),
-        "B.Cu": _all_outer_segments(board, "B.Cu"),
+        lyr: _all_outer_segments(board, lyr) for lyr in eval_layers
     }
-    for lyr in ("F.Cu", "B.Cu"):
+    for lyr in eval_layers:
         for s in segs_by_layer[lyr]:
             if s.net_id not in hs_net_ids:
                 obs_geoms[lyr].append(
@@ -1708,7 +1797,7 @@ def analyze_board_channel_heatmap(
 
     sigma_px = max(0.5, float(sigma_mm) / grid_mm)
 
-    for lyr in ("F.Cu", "B.Cu"):
+    for lyr in eval_layers:
         m_obs = _rasterize_geometries(
             obs_geoms[lyr], min_x=min_x, min_y=min_y, grid_mm=grid_mm, nx=nx, ny=ny
         )
@@ -1753,27 +1842,29 @@ def analyze_board_channel_heatmap(
         util[lyr] = np.where(m_rout, u_raw, np.nan)
         vacancy[lyr] = np.where(m_rout, v_raw, np.nan)
 
-        free_mask = ~((~m_rout) | mask_3w | m_hs_vias)
+        free_mask = ~((~m_rout) | mask_3w | (m_hs_vias if (segs_by_layer[lyr] or lyr in ("F.Cu", "B.Cu")) else np.zeros((ny, nx), dtype=bool)))
         edt_l = distance_transform_edt(free_mask) * grid_mm
         edt_mm[lyr] = edt_l
         free_tracks[lyr] = (2.0 * edt_l) / pitch_3w
 
-    # Combined dual-layer fields weighted by routable-layer availability at each (y, x)
-    m_f_num = routable["F.Cu"].astype(np.float64)
-    m_b_num = routable["B.Cu"].astype(np.float64)
-    m_sum = m_f_num + m_b_num
-    m_any = (routable["F.Cu"] | routable["B.Cu"])
+    # Combined multi-signal-layer fields weighted across all active signal_layers
+    m_sum = np.zeros((ny, nx), dtype=np.float64)
+    m_any = np.zeros((ny, nx), dtype=bool)
+    u_num_sum = np.zeros((ny, nx), dtype=np.float64)
+    v_num_sum = np.zeros((ny, nx), dtype=np.float64)
+    free_tracks_combined = np.zeros((ny, nx), dtype=np.float64)
+    for lyr in signal_layers:
+        m_l = routable[lyr].astype(np.float64)
+        m_sum += m_l
+        m_any |= routable[lyr]
+        u_num_sum += m_l * np.nan_to_num(util[lyr], nan=0.0)
+        v_num_sum += m_l * np.nan_to_num(vacancy[lyr], nan=0.0)
+        free_tracks_combined += free_tracks[lyr]
 
-    uf0 = np.nan_to_num(util["F.Cu"], nan=0.0)
-    ub0 = np.nan_to_num(util["B.Cu"], nan=0.0)
-    vf0 = np.nan_to_num(vacancy["F.Cu"], nan=0.0)
-    vb0 = np.nan_to_num(vacancy["B.Cu"], nan=0.0)
-
-    u_comb_raw = np.clip((m_f_num * uf0 + m_b_num * ub0) / np.maximum(m_sum, 1.0), 0.0, 1.25)
-    v_comb_raw = np.clip((m_f_num * vf0 + m_b_num * vb0) / np.maximum(m_sum, 1.0), 0.0, 1.0)
+    u_comb_raw = np.clip(u_num_sum / np.maximum(m_sum, 1.0), 0.0, 1.25)
+    v_comb_raw = np.clip(v_num_sum / np.maximum(m_sum, 1.0), 0.0, 1.0)
     util_combined = np.where(m_any, u_comb_raw, np.nan)
     vacancy_combined = np.where(m_any, v_comb_raw, np.nan)
-    free_tracks_combined = free_tracks["F.Cu"] + free_tracks["B.Cu"]
 
     # Board-wide routable vacancy & utilization averages
     fcu_vac_pct = (
@@ -1791,11 +1882,8 @@ def analyze_board_channel_heatmap(
 
     # Segment vacant pockets: partition interior component-envelope channel pockets from outer board moat
     # so inter-DRAM / ctrl-to-DRAM pockets never merge into the outer perimeter border ring!
-    pocket_cand = (
-        m_any
-        & (v_comb_raw >= 0.55)
-        & ((edt_mm["F.Cu"] >= pitch_3w) | (edt_mm["B.Cu"] >= pitch_3w))
-    )
+    any_edt_3w = np.logical_or.reduce([edt_mm[lyr] >= pitch_3w for lyr in signal_layers])
+    pocket_cand = m_any & (v_comb_raw >= 0.55) & any_edt_3w
     comp_polys: List[BaseGeometry] = []
     for fp in board.footprints.values():
         cp = _footprint_courtyard_polygon(fp)
@@ -1817,7 +1905,7 @@ def analyze_board_channel_heatmap(
     # Directional Cutline Corridor Analyses (computed prior to pocket tagging so location tags
     # adapt automatically to arbitrary X/Y orientations, 90/180/270 rotations, and 2x2 grids)
     all_sig_segs = [
-        s for lyr in ("F.Cu", "B.Cu") for s in segs_by_layer[lyr] if s.net_id in hs_net_ids
+        s for lyr in signal_layers for s in segs_by_layer[lyr] if s.net_id in hs_net_ids
     ]
     meander_boxes = _detect_meander_boxes(all_sig_segs)
 
@@ -1849,6 +1937,7 @@ def analyze_board_channel_heatmap(
             vac_comb=vacancy_combined,
             free_tracks_comb=free_tracks_combined,
             routable_any=m_any,
+            signal_layers=signal_layers,
         )
         if corr_ab is not None:
             inter_dram_list.append(corr_ab)
@@ -1882,6 +1971,7 @@ def analyze_board_channel_heatmap(
             vac_comb=vacancy_combined,
             free_tracks_comb=free_tracks_combined,
             routable_any=m_any,
+            signal_layers=signal_layers,
         )
 
     dram_x_lo = min((ic_crt_bboxes[r][0] for r in dram_refs), default=min_x + 0.25 * bw)
@@ -1925,7 +2015,7 @@ def analyze_board_channel_heatmap(
         by1 = round(float(ys_mm[np.max(r_idxs)] + 0.5 * grid_mm), 3)
         mv_pct = round(float(np.mean(v_comb_raw[cmask]) * 100.0), 2)
         max_insc = round(
-            float(2.0 * np.max(np.maximum(edt_mm["F.Cu"][cmask], edt_mm["B.Cu"][cmask]))),
+            float(2.0 * np.max(np.maximum.reduce([edt_mm[lyr][cmask] for lyr in signal_layers]))),
             3,
         )
         max_ft_reg = int(round(float(np.max(free_tracks_combined[cmask]))))
@@ -2087,6 +2177,7 @@ def analyze_board_channel_heatmap(
         w_se=w_se,
         pitch_3w=pitch_3w,
         min_clr=min_clr,
+        signal_layers=signal_layers,
     )
 
     return ChannelHeatmapResult(
@@ -2142,6 +2233,7 @@ def analyze_board_channel_heatmap(
         max_middle_gap_3w_fcu=max_mid_fcu,
         max_middle_gap_3w_bcu=max_mid_bcu,
         p15_corridor_free_3w_wires=p15_spare_3w,
+        signal_layers=signal_layers,
     )
 
 
@@ -2589,10 +2681,13 @@ def _compute_single_corridor_gauges(
     w_se: float,
     pitch_3w: float,
     min_clr: float,
+    signal_layers: Tuple[str, ...] = ("F.Cu", "B.Cu"),
 ) -> Tuple[List[CorridorGaugeRung], List[int]]:
     """Unified axis-parameterized macro inter-IC perpendicular capacity gauge ladder solver."""
     if not group_a_refs or not group_b_refs:
         return [], []
+    eff_sig_layers = tuple(dict.fromkeys(("F.Cu", "B.Cu", *signal_layers))) if len(signal_layers) < 2 else signal_layers
+    inner_sig_layers = tuple(lyr for lyr in eff_sig_layers if lyr not in ("F.Cu", "B.Cu"))
 
     squeeze_axis = _select_corridor_squeeze_axis(board, group_a_refs, group_b_refs, ic_crt_bboxes)
     is_x = squeeze_axis == "X"
@@ -2644,12 +2739,10 @@ def _compute_single_corridor_gauges(
         stations_v = np.linspace(st_lo + pad_narrow, st_hi - pad_narrow, n_stations)
 
     lo_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
-        "F.Cu": list(lo_ic_uv),
-        "B.Cu": list(lo_ic_uv),
+        lyr: list(lo_ic_uv) for lyr in eff_sig_layers
     }
     hi_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
-        "F.Cu": list(hi_ic_uv),
-        "B.Cu": list(hi_ic_uv),
+        lyr: list(hi_ic_uv) for lyr in eff_sig_layers
     }
 
     for r_p in lo_refs:
@@ -2658,7 +2751,7 @@ def _compute_single_corridor_gauges(
                 continue
             fp_c = board.footprints[ref]
             cpoly = _footprint_courtyard_polygon(fp_c)
-            if cpoly is not None and fp_c.layer in ("F.Cu", "B.Cu"):
+            if cpoly is not None and fp_c.layer in lo_obs:
                 bu0, bv0, bu1, bv1 = _to_uv_box(cpoly.bounds)
                 in_band = True if is_ctrl_corridor else (bv1 >= v_band_lo - 0.5 and bv0 <= v_band_hi + 0.5)
                 if bu1 >= lo_center_u - 0.5 and in_band:
@@ -2668,8 +2761,8 @@ def _compute_single_corridor_gauges(
             in_band = True if is_ctrl_corridor else (vv + vr >= v_band_lo - 0.5 and vv - vr <= v_band_hi + 0.5)
             if vu + vr >= lo_center_u - 0.5 and in_band:
                 vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
-                lo_obs["F.Cu"].append(vbox)
-                lo_obs["B.Cu"].append(vbox)
+                for lyr in eff_sig_layers:
+                    lo_obs[lyr].append(vbox)
 
     for r_p in hi_refs:
         for ref in cluster_fp_refs.get(r_p, set()):
@@ -2677,7 +2770,7 @@ def _compute_single_corridor_gauges(
                 continue
             fp_c = board.footprints[ref]
             cpoly = _footprint_courtyard_polygon(fp_c)
-            if cpoly is not None and fp_c.layer in ("F.Cu", "B.Cu"):
+            if cpoly is not None and fp_c.layer in hi_obs:
                 bu0, bv0, bu1, bv1 = _to_uv_box(cpoly.bounds)
                 in_band = True if is_ctrl_corridor else (bv1 >= v_band_lo - 0.5 and bv0 <= v_band_hi + 0.5)
                 if bu0 <= hi_center_u + 0.5 and in_band:
@@ -2687,8 +2780,8 @@ def _compute_single_corridor_gauges(
             in_band = True if is_ctrl_corridor else (vv + vr >= v_band_lo - 0.5 and vv - vr <= v_band_hi + 0.5)
             if vu - vr <= hi_center_u + 0.5 and in_band:
                 vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
-                hi_obs["F.Cu"].append(vbox)
-                hi_obs["B.Cu"].append(vbox)
+                for lyr in eff_sig_layers:
+                    hi_obs[lyr].append(vbox)
 
     v_via_lo = (st_lo - 1.0) if is_ctrl_corridor else v_band_lo
     v_via_hi = (st_hi + 1.0) if is_ctrl_corridor else v_band_hi
@@ -2700,10 +2793,12 @@ def _compute_single_corridor_gauges(
         if lo_ic_u1 < vu < hi_ic_u0 and v_via_lo <= vv <= v_via_hi:
             hs_vias_uv.append((v.net_id, vu, vv, v.pad_mm))
 
-    parallel_meander_sids: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
-    perp_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
+    parallel_meander_sids: Dict[str, Set[int]] = {lyr: set() for lyr in eff_sig_layers}
+    perp_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {
+        lyr: [] for lyr in eff_sig_layers
+    }
     for (nid, m_lyr), mlist in meander_boxes.items():
-        if m_lyr not in ("F.Cu", "B.Cu") or nid not in hs_net_ids:
+        if m_lyr not in parallel_meander_sids or nid not in hs_net_ids:
             continue
         for mx0, my0, mx1, my1, cdx, cdy, sids in mlist:
             mu0, mv0, mu1, mv1 = (mx0, my0, mx1, my1) if is_x else (my0, mx0, my1, mx1)
@@ -2726,7 +2821,7 @@ def _compute_single_corridor_gauges(
         used_d: Dict[str, int] = {}
         free_d: Dict[str, int] = {}
 
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in eff_sig_layers:
             u_lo_vk = max(
                 (
                     bu1
@@ -2759,7 +2854,7 @@ def _compute_single_corridor_gauges(
                         used_mm += min(avail, u_span + pitch_3w)
                         seen_nets.add(nid)
 
-            for s in segs_by_layer[lyr]:
+            for s in segs_by_layer.get(lyr, ()):
                 if s.net_id not in hs_net_ids or s.net_id in seen_nets or id(s) in parallel_meander_sids[lyr]:
                     continue
                 su0, sv0 = _pt_uv(s.start.x, s.start.y)
@@ -2777,10 +2872,11 @@ def _compute_single_corridor_gauges(
                     base_c = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
                     used_mm += base_c / max(tv, 0.65)
 
-            for v_nid, vu, vv, vpad in hs_vias_uv:
-                if u_lo_vk < vu < u_hi_vk and abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets:
-                    seen_nets.add(v_nid)
-                    used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
+            if segs_by_layer.get(lyr) or lyr in ("F.Cu", "B.Cu"):
+                for v_nid, vu, vv, vpad in hs_vias_uv:
+                    if u_lo_vk < vu < u_hi_vk and abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets:
+                        seen_nets.add(v_nid)
+                        used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
 
             used_w = min(cap_w, max(0, int(math.ceil(used_mm / pitch_3w - 1e-6))))
             free_w = max(0, cap_w - used_w)
@@ -2793,6 +2889,9 @@ def _compute_single_corridor_gauges(
 
         s_start = min(uh["F.Cu"], max(ul["F.Cu"], ul["B.Cu"]))
         s_end = max(s_start, min(uh["F.Cu"], uh["B.Cu"]))
+        cap_inner = sum(cap_d[ilyr] for ilyr in inner_sig_layers)
+        used_inner = sum(used_d[ilyr] for ilyr in inner_sig_layers)
+        free_inner = sum(free_d[ilyr] for ilyr in inner_sig_layers)
         g_rung = CorridorGaugeRung(
             corridor_id=corridor_id,
             orientation=orientation,
@@ -2811,6 +2910,10 @@ def _compute_single_corridor_gauges(
             cap_bcu_3w=cap_d["B.Cu"],
             used_bcu_3w=used_d["B.Cu"],
             free_bcu_3w=free_d["B.Cu"],
+            num_signal_layers=len(eff_sig_layers),
+            cap_inner_3w=cap_inner,
+            used_inner_3w=used_inner,
+            free_inner_3w=free_inner,
         )
         corridor_gauges.append(g_rung)
         station_spares.append(g_rung.free_total_3w)
@@ -2833,6 +2936,7 @@ def _compute_corridor_gauge_rungs(
     w_se: float,
     pitch_3w: float,
     min_clr: float,
+    signal_layers: Tuple[str, ...] = ("F.Cu", "B.Cu"),
 ) -> Tuple[Tuple[CorridorGaugeRung, ...], int]:
     """Build auto-oriented perpendicular (H/V) inter-DRAM and ctrl-to-DRAM capacity ladders."""
     gauges: List[CorridorGaugeRung] = []
@@ -2856,6 +2960,7 @@ def _compute_corridor_gauge_rungs(
             w_se=w_se,
             pitch_3w=pitch_3w,
             min_clr=min_clr,
+            signal_layers=signal_layers,
         )
         gauges.extend(g_ab)
         dram_station_spares.extend(sp_ab)
@@ -2879,6 +2984,7 @@ def _compute_corridor_gauge_rungs(
             w_se=w_se,
             pitch_3w=pitch_3w,
             min_clr=min_clr,
+            signal_layers=signal_layers,
         )
         gauges.extend(g_ctrl)
         ctrl_station_spares.extend(sp_ctrl)

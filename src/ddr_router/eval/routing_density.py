@@ -46,10 +46,26 @@ from .types import (
     RoutingDensityMetrics,
 )
 
-# Copper layers included in high-speed DDR routing geometry extraction.
-HS_COPPER_LAYERS: Tuple[str, ...] = ("F.Cu", "B.Cu", "In1.Cu", "In2.Cu")
+# Copper layers included in high-speed DDR routing geometry extraction (2L/4L/6L/8L).
+HS_COPPER_LAYERS: Tuple[str, ...] = (
+    "F.Cu",
+    "In1.Cu",
+    "In2.Cu",
+    "In3.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In6.Cu",
+    "B.Cu",
+)
 OUTER_LAYERS: Tuple[str, ...] = ("F.Cu", "B.Cu")
-INNER_LAYERS: Tuple[str, ...] = ("In1.Cu", "In2.Cu")
+INNER_LAYERS: Tuple[str, ...] = (
+    "In1.Cu",
+    "In2.Cu",
+    "In3.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In6.Cu",
+)
 
 # Morphological alpha-outline parameters (closing +2.5 mm, eroding -2.0 mm => +0.5 mm halo).
 ALPHA_DILATE_MM: float = 2.5
@@ -438,11 +454,47 @@ def _collect_hs_copper(
     return all_geoms, fcu_geoms, bcu_geoms, fcu_len, bcu_len, inner_len
 
 
+def _infer_stackup_for_board(
+    pcb_path: Union[str, Path],
+    board: Optional[BoardModel] = None,
+) -> str:
+    if board is not None and board.layers:
+        cu_count = sum(1 for name in board.layers if name in HS_COPPER_LAYERS)
+        if cu_count == 2:
+            return "JLC02161H-2L"
+        if cu_count == 6:
+            return "JLC06161H-3313"
+        if cu_count >= 8:
+            return "JLC08161H-3313"
+    p_low = str(pcb_path).lower()
+    if "02161" in p_low or "bus2l" in p_low:
+        return "JLC02161H-2L"
+    if "08161" in p_low or "ddr8l" in p_low:
+        return "JLC08161H-3313"
+    if "06161" in p_low or "ddr6l" in p_low:
+        return "JLC06161H-3313"
+    if "7628" in p_low:
+        return "JLC04161H-7628"
+    return "JLC04161H-3313"
+
+
 def _load_board(pcb_path: Union[str, Path], spec: Optional[BoardSpec]) -> BoardModel:
     dram_count = 4 if (spec is not None and spec.task == "kintex7") else 2
-    stackup = spec.stackup if spec is not None else "JLC04161H-3313"
+    raw_stackup = spec.stackup if spec is not None else _infer_stackup_for_board(pcb_path)
+    stackup = (
+        raw_stackup
+        if raw_stackup
+        in {
+            "JLC02161H-2L",
+            "JLC04161H-3313",
+            "JLC04161H-7628",
+            "JLC06161H-3313",
+            "JLC08161H-3313",
+        }
+        else "JLC04161H-3313"
+    )
     topology = spec.topology if spec is not None else "fly_by"
-    cfg = build_preset_config(stackup, "50_100", topology, dram_count=dram_count)
+    cfg = build_preset_config(stackup, "50_100", topology, dram_count=dram_count)  # type: ignore[arg-type]
     return read_kicad_pcb(pcb_path, cfg)
 
 
@@ -579,10 +631,8 @@ def evaluate_routing_density(
 
         if spec is not None:
             hm_stackup = spec.stackup
-        elif "7628" in str(pcb_path).lower():
-            hm_stackup = "JLC04161H-7628"
         else:
-            hm_stackup = "JLC04161H-3313"
+            hm_stackup = _infer_stackup_for_board(pcb_path, mdl)
         hm = analyze_board_channel_heatmap(mdl, stackup=hm_stackup)
         mean_vac = round(float(hm.mean_routable_vacancy_pct), 3)
         mid_vac = round(float(hm.middle_channel_vacancy_pct), 3)

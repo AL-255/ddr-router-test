@@ -36,15 +36,16 @@ static constexpr int MAXC = 80000;
 static int W = 720;
 static int H = 640;
 static int N = 720 * 640;
+static int NLAYERS = 2;
+static int LN = 2 * 720 * 640;
 static int MARGIN = 12;
 static int DIRS[8] = {0};
 
 inline int X(int i) { return i % W; }
 inline int Y(int i) { return (i % N) / W; }
 inline int layer_of(int i) { return i / N; }
-inline int flip_layer(int i) { return i < N ? i + N : i - N; }
 inline int idx(int x, int y, int z) { return x + W * y + N * z; }
-inline int via_idx(int i) { return 2 * N + (i % N); }
+inline int via_idx(int i) { return NLAYERS * N + (i % N); }
 inline bool is_jump(int a, int b) { return a / N != b / N; }
 
 inline int octile(int i, int j) {
@@ -150,6 +151,8 @@ static int max_data_vias = 2;
 static int max_acc_vias = 4;
 static int exact_data_vias = 0;
 static int open_r2 = 6;
+static int ortho_bias = 0;
+static int inner_bonus = 0;
 static int min_exact_via_dist2 = 100;  // >= 1.0 mm (10 grid cells)
 static int astar_layers = 1;
 static int current_iter = 0;
@@ -159,13 +162,18 @@ static long long explored = 0;
 static void ensure_astar_layers(int req_layers) {
     if (req_layers <= astar_layers) return;
     astar_layers = req_layers;
-    astar.assign(size_t(astar_layers) * 2 * size_t(N), Node{});
+    astar.assign(size_t(astar_layers) * size_t(LN), Node{});
 }
 
-static void init_grid(int w, int h, int margin) {
+static void init_grid(int w, int h, int margin, int nlayers = 2) {
+    if (nlayers < 2 || nlayers > 6) {
+        throw runtime_error("NLAYERS out of supported range [2..6]: " + to_string(nlayers));
+    }
     W = w;
     H = h;
     N = W * H;
+    NLAYERS = nlayers;
+    LN = NLAYERS * N;
     MARGIN = margin;
     DIRS[0] = 1;
     DIRS[1] = 1 + W;
@@ -175,12 +183,12 @@ static void init_grid(int w, int h, int margin) {
     DIRS[5] = -1 - W;
     DIRS[6] = -W;
     DIRS[7] = 1 - W;
-    cells.assign(3 * N, Cell{});
+    cells.assign(size_t(NLAYERS + 1) * size_t(N), Cell{});
     astar_layers = 1;
-    astar.assign(2 * N, Node{});
-    targets.assign(2 * N, 0);
-    target_base_vias.assign(2 * N, 0);
-    self_soft_pen.assign(2 * N, 0);
+    astar.assign(size_t(LN), Node{});
+    targets.assign(size_t(LN), 0);
+    target_base_vias.assign(size_t(LN), 0);
+    self_soft_pen.assign(size_t(LN), 0);
     disk.clear();
     int max_r2 = max(25, open_r2 + 4);
     int max_r = int(ceil(sqrt(double(max_r2))));
@@ -192,7 +200,7 @@ static void init_grid(int w, int h, int margin) {
             }
         }
     }
-    for (int i = 0; i < 2 * N; ++i) {
+    for (int i = 0; i < LN; ++i) {
         int x = X(i), y = Y(i);
         if (x < MARGIN || x >= W - MARGIN || y < MARGIN || y >= H - MARGIN) {
             cells[i].block(-1);
@@ -221,8 +229,9 @@ static void mark_neck_boxes() {
         for (int y = y0; y <= y1; ++y) {
             for (int x = x0; x <= x1; ++x) {
                 int i = idx(x, y, 0);
-                cells[i].neck = true;
-                cells[i + N].neck = true;
+                for (int z = 0; z < NLAYERS; ++z) {
+                    cells[i + z * N].neck = true;
+                }
                 cells[via_idx(i)].neck = true;
             }
         }
@@ -268,7 +277,8 @@ static inline bool point_in_poly(double px, double py, const vector<pair<double,
 }
 
 static void read_board_file(const string &board_file, int cli_exact_data_vias, int cli_open_r2,
-                            int cli_max_data_vias, int cli_max_acc_vias) {
+                            int cli_max_data_vias, int cli_max_acc_vias,
+                            int cli_ortho_bias, int cli_inner_bonus) {
     ifstream f(board_file);
     if (!f) {
         throw runtime_error("Cannot open board file: " + board_file);
@@ -284,9 +294,17 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
     string tag;
     while (f >> tag) {
         if (tag == "board") {
-            int w, h, m;
-            f >> w >> h >> m;
-            init_grid(w, h, m);
+            string hdr_line;
+            getline(f, hdr_line);
+            istringstream hdr(hdr_line);
+            int w = 0, h = 0, m = 0, nl = 2;
+            if (!(hdr >> w >> h >> m)) {
+                throw runtime_error("Malformed board header in " + board_file);
+            }
+            if (!(hdr >> nl)) {
+                nl = 2;
+            }
+            init_grid(w, h, m, nl);
             initialized = true;
         } else if (tag == "neck") {
             RectBox nb;
@@ -335,6 +353,10 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
             f >> exact_data_vias;
         } else if (tag == "open_r2") {
             f >> open_r2;
+        } else if (tag == "ortho_bias") {
+            f >> ortho_bias;
+        } else if (tag == "inner_bonus") {
+            f >> inner_bonus;
         } else if (tag == "net") {
             if (!initialized) {
                 throw runtime_error("board header must appear before net entries");
@@ -347,7 +369,7 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
                 f >> x >> y >> z;
                 x = clamp(x, MARGIN, W - MARGIN - 1);
                 y = clamp(y, MARGIN, H - MARGIN - 1);
-                z = clamp(z, 0, 1);
+                z = clamp(z, 0, NLAYERS - 1);
                 s.pins.push_back(idx(x, y, z));
             }
             int pos = int(nets.size());
@@ -368,17 +390,20 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
     if (cli_open_r2 >= 0) open_r2 = cli_open_r2;
     if (cli_max_data_vias >= 0) max_data_vias = cli_max_data_vias;
     if (cli_max_acc_vias >= 0) max_acc_vias = cli_max_acc_vias;
+    if (cli_ortho_bias >= 0) ortho_bias = cli_ortho_bias;
+    if (cli_inner_bonus >= 0) inner_bonus = cli_inner_bonus;
     rebuild_disk_for_open_r2();
     mark_neck_boxes();
 
     // Stamp all soft reference-plane void penalties (e.g., In2.Cu voids -> B.Cu penalty)
     for (const auto &vr : pending_void_rects) {
+        const bool all_sig = (vr.layer == -1) || (NLAYERS == 2 && vr.layer == 2);
         int x0 = max(0, vr.x0), x1 = min(W - 1, vr.x1);
         int y0 = max(0, vr.y0), y1 = min(H - 1, vr.y1);
         for (int y = y0; y <= y1; ++y) {
             for (int x = x0; x <= x1; ++x) {
-                for (int z = 0; z < 2; ++z) {
-                    if (vr.layer == 2 || vr.layer == z) {
+                for (int z = 0; z < NLAYERS; ++z) {
+                    if (all_sig || vr.layer == z) {
                         int qi = idx(x, y, z);
                         cells[qi].void_pen = max(cells[qi].void_pen, vr.penalty);
                     }
@@ -387,6 +412,7 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
         }
     }
     for (const auto &vs : pending_void_segs) {
+        const bool all_sig = (vs.layer == -1) || (NLAYERS == 2 && vs.layer == 2);
         double ax = vs.ax * 10.0, ay = vs.ay * 10.0;
         double bx = vs.bx * 10.0, by = vs.by * 10.0;
         double r = vs.r * 10.0;
@@ -401,8 +427,8 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
                 double t = clamp(((x - ax) * dx + (y - ay) * dy) / len2, 0.0, 1.0);
                 double d = hypot(x - ax - t * dx, y - ay - t * dy);
                 if (d <= r) {
-                    for (int z = 0; z < 2; ++z) {
-                        if (vs.layer == 2 || vs.layer == z) {
+                    for (int z = 0; z < NLAYERS; ++z) {
+                        if (all_sig || vs.layer == z) {
                             int qi = idx(x, y, z);
                             cells[qi].void_pen = max(cells[qi].void_pen, vs.penalty);
                         }
@@ -412,6 +438,7 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
         }
     }
     for (const auto &vp : pending_void_polys) {
+        const bool all_sig = (vp.layer == -1) || (NLAYERS == 2 && vp.layer == 2);
         double minx = 1e9, miny = 1e9, maxx = -1e9, maxy = -1e9;
         for (const auto &[px, py] : vp.pts) {
             minx = min(minx, px); maxx = max(maxx, px);
@@ -424,8 +451,8 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
         for (int y = iy0; y <= iy1; ++y) {
             for (int x = ix0; x <= ix1; ++x) {
                 if (point_in_poly(double(x), double(y), vp.pts)) {
-                    for (int z = 0; z < 2; ++z) {
-                        if (vp.layer == 2 || vp.layer == z) {
+                    for (int z = 0; z < NLAYERS; ++z) {
+                        if (all_sig || vp.layer == z) {
                             int qi = idx(x, y, z);
                             cells[qi].void_pen = max(cells[qi].void_pen, vp.penalty);
                         }
@@ -437,6 +464,8 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
 
     // Stamp all fixed obstacles (pads, existing power/ground vias, support traces)
     for (const auto &pf : pending_fixed) {
+        const bool is_all_layers = (pf.layer == -1) || (NLAYERS == 2 && pf.layer == 2);
+        const bool is_via_only = (pf.layer == -2) || (NLAYERS == 2 && pf.layer == 3);
         double ax = pf.ax * 10.0, ay = pf.ay * 10.0;
         double bx = pf.bx * 10.0, by = pf.by * 10.0;
         double r = pf.r * 10.0;
@@ -451,18 +480,20 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
                 int i = idx(x, y, 0);
                 double t = clamp(((x - ax) * dx + (y - ay) * dy) / len2, 0.0, 1.0);
                 double d = hypot(x - ax - t * dx, y - ay - t * dy) - r;
-                if (d < (pf.layer == 2 ? 3.02 : 3.04)) {
+                if (d < (is_all_layers ? 3.02 : 3.04)) {
                     cells[via_idx(i)].block(-1);
                 }
-                if (pf.layer == 3) {
+                if (is_via_only) {
                     continue;
                 }
-                double gap = (cells[i].neck ? 0.44 : 0.70) + (pf.layer == 2 ? 1.00 : 0.90);
+                double gap = (cells[i].neck ? 0.44 : 0.70) + (is_all_layers ? 1.00 : 0.90);
                 if (d < gap - 1e-6) {
-                    for (int z = 0; z < 2; ++z) {
-                        if (pf.layer == 2 || pf.layer == z) {
+                    if (is_all_layers) {
+                        for (int z = 0; z < NLAYERS; ++z) {
                             cells[i + z * N].block(pf.owner);
                         }
+                    } else if (pf.layer >= 0 && pf.layer < NLAYERS) {
+                        cells[i + pf.layer * N].block(pf.owner);
                     }
                 }
             }
@@ -518,8 +549,10 @@ static void stamp_path(const Path &path, int sign) {
             }
             if (hole) {
                 if (r < (either_neck ? 12 : hole_open)) {
-                    cells[q].busy += sign;
-                    cells[flip_layer(q)].busy += sign;
+                    int base_xy = q % N;
+                    for (int z = 0; z < NLAYERS; ++z) {
+                        cells[base_xy + z * N].busy += sign;
+                    }
                 }
                 if (r < 25) {
                     cells[via_idx(q)].busy += sign;
@@ -558,7 +591,7 @@ static void load_routes(const string &filename, bool locked_only) {
         Path p;
         int x, y, z;
         while (in >> x >> y >> z) {
-            if (x < 0 || x >= W || y < 0 || y >= H || z < 0 || z > 1) {
+            if (x < 0 || x >= W || y < 0 || y >= H || z < 0 || z >= NLAYERS) {
                 throw runtime_error("Route point outside board bounds for net " + name);
             }
             int i = idx(x, y, z);
@@ -611,8 +644,10 @@ static void load_routes(const string &filename, bool locked_only) {
                         }
                         if (hole) {
                             if (off.r2 < 14) {
-                                cells[q].block(-1);
-                                cells[flip_layer(q)].block(-1);
+                                int base_xy = q % N;
+                                for (int z = 0; z < NLAYERS; ++z) {
+                                    cells[base_xy + z * N].block(-1);
+                                }
                             }
                             if (off.r2 < 25) {
                                 cells[via_idx(q)].block(-1);
@@ -654,7 +689,7 @@ static inline int corridor_penalty_for(const Net &net, int x, int y, int z) {
 
 static inline bool net_requires_exact_vias(const Net &s) {
     if (exact_data_vias <= 0 || s.locked || !s.data() || s.pins.size() != 2) return false;
-    return (layer_of(s.pins[0]) ^ layer_of(s.pins[1])) == (exact_data_vias & 1);
+    return (layer_of(s.pins[0]) != layer_of(s.pins[1])) == ((exact_data_vias & 1) != 0);
 }
 
 static inline int count_net_vias(const Net &s) {
@@ -827,7 +862,7 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
                           int max_exp = -1,
                           bool use_self_soft = false) {
     ++search_id;
-    const int twoN = 2 * N;
+    const int ln = LN;
     int req_layers = 1;
     if (exact_jumps >= 0) req_layers = max(req_layers, exact_jumps + 1);
     if (max_jumps >= 0) req_layers = max(req_layers, max_jumps + 1);
@@ -881,7 +916,7 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
     touched.clear();
 
     auto push = [&](int cell, int j, int g, int prev_state, int dir, int last_via) {
-        int st = cell + j * twoN;
+        int st = cell + j * ln;
         Node &node = astar[st];
         if (node.seen == search_id && node.dist <= g) return;
         node = {search_id, g, prev_state, dir, 0, last_via};
@@ -917,8 +952,8 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
         bucket[low].pop_back();
         Node &a = astar[st];
         if (a.dist != g || a.done == search_id) continue;
-        int i = use_jump_state ? (st % twoN) : st;
-        int cur_j = use_jump_state ? (st / twoN) : 0;
+        int i = use_jump_state ? (st % ln) : st;
+        int cur_j = use_jump_state ? (st / ln) : 0;
         bool hit_target = (targets[i] == search_id) &&
                           (exact_jumps < 0 || cur_j == exact_jumps) &&
                           (!can_invert_capped || (cur_j + target_base_vias[i] <= orig_max_jumps));
@@ -926,7 +961,7 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
             Path ans;
             int cur = st;
             while (cur >= 0) {
-                ans.push_back(use_jump_state ? (cur % twoN) : cur);
+                ans.push_back(use_jump_state ? (cur % ln) : cur);
                 cur = astar[cur].prev;
             }
             if (!invert) reverse(ans.begin(), ans.end());
@@ -940,41 +975,34 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
 
         int ix = X(i), iy = Y(i), iz = layer_of(i);
         bool out_soft = has_global_soft_box && !global_soft_box.contains(ix, iy);
-        for (int d = 0; d < 9; ++d) {
-            bool drill = (d == 8);
-            int q = 0;
-            int next_j = cur_j;
-            int next_lv = a.last_via;
-            if (drill) {
-                if (use_jump_state) {
-                    next_j = cur_j + 1;
-                    if (exact_jumps >= 0 && next_j > exact_jumps) continue;
-                    if (max_jumps >= 0 && next_j > max_jumps) continue;
-                    if (min_via_dist2 > 0 && a.last_via >= 0) {
-                        int vdx = ix - X(a.last_via);
-                        int vdy = iy - Y(a.last_via);
-                        if (vdx * vdx + vdy * vdy < min_via_dist2) continue;
-                    }
-                    next_lv = i % N;
-                }
-                q = flip_layer(i);
-            } else {
-                int dx = (d == 0 || d == 1 || d == 7) ? 1 : ((d == 3 || d == 4 || d == 5) ? -1 : 0);
-                int dy = (d == 1 || d == 2 || d == 3) ? 1 : ((d == 5 || d == 6 || d == 7) ? -1 : 0);
-                int nx = ix + dx, ny = iy + dy;
-                if (nx < MARGIN || nx >= W - MARGIN || ny < MARGIN || ny >= H - MARGIN) {
-                    continue;
-                }
-                q = idx(nx, ny, iz);
+        for (int d = 0; d < 8; ++d) {
+            int dx = (d == 0 || d == 1 || d == 7) ? 1 : ((d == 3 || d == 4 || d == 5) ? -1 : 0);
+            int dy = (d == 1 || d == 2 || d == 3) ? 1 : ((d == 5 || d == 6 || d == 7) ? -1 : 0);
+            int nx = ix + dx, ny = iy + dy;
+            if (nx < MARGIN || nx >= W - MARGIN || ny < MARGIN || ny >= H - MARGIN) {
+                continue;
             }
-            int qst = use_jump_state ? (q + next_j * twoN) : q;
+            int q = idx(nx, ny, iz);
+            int qst = use_jump_state ? (q + cur_j * ln) : q;
             if (astar[qst].done == search_id) continue;
-            const Cell &c = cells[drill ? via_idx(i) : q];
+            const Cell &c = cells[q];
             if ((c.owner && c.owner != net.id) || (c.busy && strict)) {
                 continue;
             }
-            int cost = drill ? via_cost : ((d & 1) ? 14 : 10);
-            if (!drill && use_self_soft) {
+            int cost = (d & 1) ? 14 : 10;
+            if (ortho_bias > 0) {
+                if (d & 1) {
+                    cost += ortho_bias / 3;
+                } else if ((iz & 1) == 0) {
+                    if (d == 2 || d == 6) cost += ortho_bias;
+                } else {
+                    if (d == 0 || d == 4) cost += ortho_bias;
+                }
+            }
+            if (inner_bonus > 0 && NLAYERS > 2 && !c.neck && (iz == 0 || iz == NLAYERS - 1)) {
+                cost += inner_bonus;
+            }
+            if (use_self_soft) {
                 if (self_soft_pen[q] == self_soft_id) {
                     cost += 260;
                 }
@@ -985,13 +1013,10 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
                     }
                 }
             }
-            if (drill && soft_jump_cap >= 0 && next_j > soft_jump_cap) {
-                cost += soft_jump_pen;
-            }
-            if (!drill && c.void_pen > 0) {
+            if (c.void_pen > 0) {
                 cost += c.void_pen;
             }
-            if (!drill && a.dir != 8 && d != a.dir) {
+            if (a.dir != 8 && d != a.dir) {
                 int dif = abs(a.dir - d);
                 if (dif > 2 && dif < 6) cost += 400;
                 cost += bend_cost + ((dif == 2 || dif == 6) ? (strict ? 650 : 85) : 0);
@@ -1001,25 +1026,73 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
             }
             if (mode_corridor) {
                 if (out_soft) cost += max(20, global_out_penalty * 4);
-                if (drill && !c.neck) cost += 95;
-                if (!drill && c.soft && !c.neck) cost += 2;
+                if (c.soft && !c.neck) cost += 2;
             }
-            if (!drill && net.has_corridor) {
+            if (net.has_corridor) {
                 cost += corridor_penalty_for(net, X(q), Y(q), layer_of(q));
             }
             if (c.busy) {
-                cost += pressure * (drill ? 5 : 1);
+                cost += pressure;
             }
             if (!strict) {
                 cost += c.hist;
             }
-            if (!drill && c.soft && !c.neck) {
+            if (c.soft && !c.neck) {
                 cost += spread_cost;
             }
-            if (mode_compact && strict && !drill && c.soft) {
+            if (mode_compact && strict && c.soft) {
                 cost += min(40, 2 * c.soft);
             }
-            push(q, next_j, g + cost, st, d, next_lv);
+            push(q, cur_j, g + cost, st, d, a.last_via);
+        }
+
+        // Through-hole via transitions to every other signal layer nz != iz
+        {
+            int next_j = cur_j;
+            int next_lv = a.last_via;
+            bool can_drill = true;
+            if (use_jump_state) {
+                next_j = cur_j + 1;
+                if (exact_jumps >= 0 && next_j > exact_jumps) can_drill = false;
+                if (max_jumps >= 0 && next_j > max_jumps) can_drill = false;
+                if (can_drill && min_via_dist2 > 0 && a.last_via >= 0) {
+                    int vdx = ix - X(a.last_via);
+                    int vdy = iy - Y(a.last_via);
+                    if (vdx * vdx + vdy * vdy < min_via_dist2) can_drill = false;
+                }
+                next_lv = i % N;
+            }
+            if (can_drill) {
+                const Cell &vc = cells[via_idx(i)];
+                if ((!vc.owner || vc.owner == net.id) && !(vc.busy && strict)) {
+                    int drill_cost = via_cost;
+                    if (soft_jump_cap >= 0 && next_j > soft_jump_cap) {
+                        drill_cost += soft_jump_pen;
+                    }
+                    if (mode_compact && out_soft) {
+                        drill_cost += global_out_penalty;
+                    }
+                    if (mode_corridor) {
+                        if (out_soft) drill_cost += max(20, global_out_penalty * 4);
+                        if (!vc.neck) drill_cost += 95;
+                    }
+                    if (vc.busy) {
+                        drill_cost += pressure * 5;
+                    }
+                    if (!strict) {
+                        drill_cost += vc.hist;
+                    }
+                    for (int nz = 0; nz < NLAYERS; ++nz) {
+                        if (nz == iz) continue;
+                        int q = idx(ix, iy, nz);
+                        int qst = use_jump_state ? (q + next_j * ln) : q;
+                        if (astar[qst].done == search_id) continue;
+                        const Cell &qc = cells[q];
+                        if ((qc.owner && qc.owner != net.id) || (qc.busy && strict)) continue;
+                        push(q, next_j, g + drill_cost, st, 8, next_lv);
+                    }
+                }
+            }
         }
     }
     return {};
@@ -1083,7 +1156,9 @@ static bool reroute_net(Net &s, bool strict) {
         }
         int cap_exp = post_converge_soft_fwd
                           ? 45000
-                          : (exact_data_vias > 0 ? (strict ? -1 : 180000) : (strict ? 110000 : 90000));
+                          : (exact_data_vias > 0
+                                 ? (strict ? -1 : 180000)
+                                 : (NLAYERS > 2 ? (strict ? 85000 : 40000) : (strict ? 110000 : 90000)));
         Path p_cap = connect_nodes(
             s, roots, goal, strict, -1, eff_cap, init_ptr, 0, soft_cap, soft_pen, cap_exp, use_self_soft
         );
@@ -1153,7 +1228,7 @@ static bool reroute_net(Net &s, bool strict) {
             const vector<Path> &trunk_src = dram_span_paths.empty() ? s.paths : dram_span_paths;
             int h0_x = clamp(s.hubs[0].x, MARGIN, W - MARGIN - 1);
             int h0_y = clamp(s.hubs[0].y, MARGIN, H - MARGIN - 1);
-            int h0_ref = idx(h0_x, h0_y, clamp(s.hubs[0].z, 0, 1));
+            int h0_ref = idx(h0_x, h0_y, clamp(s.hubs[0].z, 0, NLAYERS - 1));
             Path all_trunk;
             all_trunk.push_back(s.pins[1]);
             for (const auto &pp : trunk_src) {
@@ -1289,12 +1364,12 @@ static int net_conflicts(Net &s, bool learn) {
                     if (off.r2 > 16) continue;
                     int qx = bx + off.dx, qy = by + off.dy;
                     if (qx < 0 || qx >= W || qy < 0 || qy >= H) continue;
-                    if (q < 2 * N) {
+                    if (q < LN) {
                         int qi = idx(qx, qy, bz);
                         cells[qi].hist = min(2500, cells[qi].hist + scale * (off.r2 == 0 ? 34 : (off.r2 <= 2 ? 12 : 3)));
                         cells[via_idx(qi)].hist = min(2500, cells[via_idx(qi)].hist + 20);
                     } else {
-                        cells[2 * N + qx + W * qy].hist = min(2500, cells[2 * N + qx + W * qy].hist + 20 * scale);
+                        cells[LN + qx + W * qy].hist = min(2500, cells[LN + qx + W * qy].hist + 20 * scale);
                     }
                 }
             };
@@ -1547,6 +1622,7 @@ int main(int argc, char **argv) {
                     "[--mode fly_by|t_topology|daisy_chain|star|multidrop] "
                     "[--style relaxed|compact|corridor] [--locked LOCKED.txt] "
                     "[--exact-data-vias N] [--open-r2 R] "
+                    "[--ortho-bias N] [--inner-bonus N] "
                     "[--max-data-vias N] [--max-acc-vias N] "
                     "[--refine-input SEED.txt --refine-rounds R]\n";
             return 2;
@@ -1560,6 +1636,8 @@ int main(int argc, char **argv) {
         int cli_open_r2 = stoi(get_arg(argc, argv, "--open-r2", "-1"));
         int cli_max_data_vias = stoi(get_arg(argc, argv, "--max-data-vias", "-1"));
         int cli_max_acc_vias = stoi(get_arg(argc, argv, "--max-acc-vias", "-1"));
+        int cli_ortho_bias = stoi(get_arg(argc, argv, "--ortho-bias", "-1"));
+        int cli_inner_bonus = stoi(get_arg(argc, argv, "--inner-bonus", "-1"));
         string mode = get_arg(argc, argv, "--mode", "fly_by");
         string style = get_arg(argc, argv, "--style", "compact");
         string locked_file = get_arg(argc, argv, "--locked");
@@ -1574,7 +1652,8 @@ int main(int argc, char **argv) {
         use_guided = !locked_file.empty();
 
         read_board_file(board_file, cli_exact_data_vias, cli_open_r2,
-                        cli_max_data_vias, cli_max_acc_vias);
+                        cli_max_data_vias, cli_max_acc_vias,
+                        cli_ortho_bias, cli_inner_bonus);
         if (use_guided) {
             load_routes(locked_file, true);
         }

@@ -19,6 +19,72 @@ from ..model.board import BoardModel, Pad
 from ..model.geometry import Point2D, SpatialIndex, TraceArc, TraceSegment, Via
 from ..model.netlist import SignalClass
 
+_ALL_COPPER_ORDER: Tuple[str, ...] = (
+    "F.Cu",
+    "In1.Cu",
+    "In2.Cu",
+    "In3.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In6.Cu",
+    "B.Cu",
+)
+_COPPER_ORDER_INDEX: Dict[str, int] = {lyr: idx for idx, lyr in enumerate(_ALL_COPPER_ORDER)}
+
+
+def _is_planeless_2layer_board(board: BoardModel, config: RouterConfig) -> bool:
+    """Return True when evaluating a plane-less 2-layer board with no inner copper planes."""
+    if config.stackup.preset == "JLC02161H-2L" or not config.stackup.plane_layers:
+        if len(board.zones) == 0:
+            return True
+    has_inner_cu = any(
+        name.startswith("In") and name.endswith(".Cu") for name in board.layers
+    )
+    return bool(len(board.zones) == 0 and len(board.layers) > 0 and not has_inner_cu)
+
+
+def _adjacent_ref_plane_map(config: RouterConfig) -> Dict[str, str]:
+    """Map each configured signal layer to its nearest reference plane layer in stackup order."""
+    planes = config.stackup.plane_layers
+    if not planes:
+        return {}
+    active_set = set(config.stackup.signal_layers) | set(planes.keys())
+    ordered = [lyr for lyr in _ALL_COPPER_ORDER if lyr in active_set]
+    idx_map = {lyr: idx for idx, lyr in enumerate(ordered)}
+    plane_list = [lyr for lyr in ordered if lyr in planes]
+    if not plane_list:
+        return {}
+    ref_map: Dict[str, str] = {}
+    for sig in config.stackup.signal_layers:
+        s_idx = idx_map.get(sig, 0)
+        best_plane = min(
+            plane_list,
+            key=lambda pl: (
+                abs(idx_map[pl] - s_idx),
+                0 if planes[pl].role == "ground_ref" else 1,
+            ),
+        )
+        ref_map[sig] = best_plane
+    return ref_map
+
+
+def _via_spanned_signal_layers(via: Via, sig_layers: Sequence[str]) -> List[str]:
+    """Return all signal layers spanned between ``via.layers[0]`` and ``via.layers[-1]``."""
+    if not via.layers:
+        return list(sig_layers)
+    if len(via.layers) >= 2:
+        i0 = _COPPER_ORDER_INDEX.get(via.layers[0], 0)
+        i1 = _COPPER_ORDER_INDEX.get(via.layers[-1], len(_ALL_COPPER_ORDER) - 1)
+        lo, hi = min(i0, i1), max(i0, i1)
+        spanned = [
+            lyr
+            for lyr in sig_layers
+            if lo <= _COPPER_ORDER_INDEX.get(lyr, -1) <= hi
+        ]
+        if spanned:
+            return spanned
+    return [lyr for lyr in via.layers if lyr in sig_layers] or list(sig_layers)
+
 
 @dataclass(frozen=True)
 class SpacingViolation:
@@ -366,7 +432,9 @@ def _check_return_path_and_splits(
     board: BoardModel,
     config: RouterConfig,
 ) -> List[ReturnPathViolation]:
-    """Audit L1<->L4 stitching vias / decoupling caps and L3 plane-split crossings."""
+    """Audit return-path stitching vias / decoupling caps and reference plane-split crossings."""
+    if _is_planeless_2layer_board(board, config):
+        return []
     violations: List[ReturnPathViolation] = []
     ddr_ids = board.ddr_groups.all_ddr_net_ids
 
@@ -410,8 +478,8 @@ def _check_return_path_and_splits(
                 )
 
     if config.via_rules.return_path.forbid_plane_split_crossing:
-        # Map each signal layer to its adjacent reference plane
-        ref_map = {"F.Cu": "In1.Cu", "B.Cu": "In2.Cu"}
+        # Map each signal layer (F.Cu, In2.Cu, In3.Cu, In5.Cu, B.Cu) to its adjacent reference plane
+        ref_map = _adjacent_ref_plane_map(config)
         for sig_layer, plane_layer in ref_map.items():
             zones = board.get_zones_on_layer(plane_layer)
             if not zones:
@@ -479,16 +547,21 @@ def _build_net_graph(
     is_diff: bool,
     snap_tol_mm: float = 0.025,
 ) -> Tuple[nx.Graph, Dict[str, List[Tuple[str, int, int]]], Dict[str, float], int]:
-    """Build a per-net copper connectivity graph across layers + vias.
+    """Build a per-net copper connectivity graph across all 2/4/6/8-layer signal layers + vias.
 
     Nodes are ``(layer, gx, gy)``; edges store ``length_mm``, ``delay_ps``, and ``is_via``.
-    Splits segments at interior T-junctions and bridges close vertices (<=0.06mm) so
-    graph connectivity matches physical copper and ``DelayModel`` identically.
+    Connects through-hole and blind/buried vias across all spanned signal layers (including
+    ``In2.Cu``, ``In3.Cu``, and ``In5.Cu`` on 6L/8L stackups), splits segments at interior
+    T-junctions, and bridges close vertices (<=0.06mm) so graph connectivity matches physical
+    copper identically.
     Returns ``(graph, ref_to_nodes, layer_lengths_mm, via_count)``.
     """
     g = nx.Graph()
     layer_lengths: Dict[str, float] = {}
-    sig_layers = set(config.stackup.signal_layers)
+    sig_layer_list = [
+        lyr for lyr in _ALL_COPPER_ORDER if lyr in config.stackup.signal_layers
+    ] or list(config.stackup.signal_layers)
+    sig_layers = set(sig_layer_list)
 
     def _add_edge(u: Tuple[str, int, int], v: Tuple[str, int, int], length_mm: float, delay_ps: float, is_via: bool) -> None:
         if u == v:
@@ -528,9 +601,13 @@ def _build_net_graph(
     )
     for via in net_vias:
         k = _snap_key(via.pos, snap_tol_mm)
-        u = (via.layers[0], k[0], k[1])
-        v = (via.layers[1], k[0], k[1])
-        _add_edge(u, v, 0.0, via_delay, True)
+        spanned = _via_spanned_signal_layers(via, sig_layer_list)
+        for i in range(len(spanned)):
+            u = (spanned[i], k[0], k[1])
+            g.add_node(u)
+            for j in range(i + 1, len(spanned)):
+                v = (spanned[j], k[0], k[1])
+                _add_edge(u, v, 0.0, via_delay, True)
 
     ref_to_nodes: Dict[str, List[Tuple[str, int, int]]] = {}
     layer_nodes: Dict[str, List[Tuple[str, int, int]]] = {}
@@ -554,11 +631,11 @@ def _build_net_graph(
                 if math.hypot(dx, dy) <= merge_tol:
                     _add_edge(u, v, 0.0, 0.0, False)
 
-    # Snap vias to nearby same-layer nodes within via pad radius
+    # Snap vias to nearby same-layer nodes within via pad radius across all spanned signal layers
     for via in net_vias:
         k = _snap_key(via.pos, snap_tol_mm)
         via_snap_r = via.pad_mm / 2.0 + 0.03
-        for lyr in via.layers:
+        for lyr in _via_spanned_signal_layers(via, sig_layer_list):
             vnode = (lyr, k[0], k[1])
             for existing in layer_nodes.get(lyr, ()):
                 if existing == vnode:
@@ -571,11 +648,11 @@ def _build_net_graph(
     for pad in net_pads:
         pad_layers = [
             lyr
-            for lyr in config.stackup.signal_layers
+            for lyr in sig_layer_list
             if lyr in pad.layers or "*.Cu" in pad.layers
         ]
         if not pad_layers:
-            pad_layers = ["F.Cu"]
+            pad_layers = [sig_layer_list[0]]
         k = _snap_key(pad.pos, snap_tol_mm)
         for lyr in pad_layers:
             pnode = (lyr, k[0], k[1])
@@ -630,8 +707,41 @@ def _check_timing_and_topology(
     package_delays_ps: Dict[str, float],
 ) -> Tuple[Dict[str, NetTimingMetrics], List[SkewCheckResult], List[StubViolation]]:
     """Compute per-net flight times and evaluate SK-1..SK-6 + topology stub/branch rules."""
+    ddr_ids = board.ddr_groups.all_ddr_net_ids
     src_ref = config.topology.addr_cmd_ctrl_clock.source_ref
-    dram_refs = list(config.topology.addr_cmd_ctrl_clock.dram_order)
+    if src_ref not in board.footprints and board.footprints:
+        if "U_SRC" in board.footprints:
+            src_ref = "U_SRC"
+        else:
+            fp_hs = {
+                ref: len({p.net_id for p in fp.pads if p.net_id in ddr_ids})
+                for ref, fp in board.footprints.items()
+            }
+            active_fps = [ref for ref, cnt in fp_hs.items() if cnt > 0]
+            if active_fps:
+                src_ref = max(active_fps, key=lambda r: (fp_hs[r], len(board.footprints[r].pads), r))
+
+    dram_refs = [r for r in config.topology.addr_cmd_ctrl_clock.dram_order if r in board.footprints]
+    if not dram_refs and board.footprints:
+        dram_refs = sorted(
+            {
+                bl.dram_ref
+                for bl in board.ddr_groups.byte_lanes.values()
+                if bl.dram_ref in board.footprints and bl.dram_ref != src_ref
+            }
+        )
+    if not dram_refs and board.footprints:
+        dram_refs = sorted(
+            [
+                ref
+                for ref, fp in board.footprints.items()
+                if ref != src_ref
+                and not fp.is_vtt_resistor
+                and not fp.is_decoupling_cap
+                and any(p.net_id in ddr_ids for p in fp.pads)
+                and len(fp.pads) >= 4
+            ]
+        )
     vtt_prefix = config.topology.addr_cmd_ctrl_clock.vtt_termination.resistor_prefix.upper()
     topo_mode = config.topology.addr_cmd_ctrl_clock.mode
 

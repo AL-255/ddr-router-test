@@ -31,13 +31,16 @@ VIA_RING_COLOR = "#D4AF37"
 TEXT_PRIMARY = "#F1F5F9"
 TEXT_MUTED = "#94A3B8"
 
-# Mode 1: By-layer colors (F.Cu Red, B.Cu Blue, In2.Cu Gold)
+# Mode 1: By-layer colors (F.Cu Red, B.Cu Blue, distinct inner stripline & plane colors)
 LAYER_STYLES: Dict[str, Tuple[str, float, str, int]] = {
     # layer_name -> (hex_color, alpha, legend_label, z_order)
-    "In1.Cu": ("#94A3B8", 0.55, "In1.Cu", 10),
-    "In2.Cu": ("#F59E0B", 0.80, "In2.Cu (Gold)", 20),
-    "In3.Cu": ("#A78BFA", 0.65, "In3.Cu", 22),
-    "B.Cu": ("#3B82F6", 0.84, "B.Cu (Blue)", 30),
+    "In1.Cu": ("#94A3B8", 0.55, "In1.Cu (Slate)", 10),
+    "In4.Cu": ("#64748B", 0.58, "In4.Cu (Slate)", 12),
+    "In6.Cu": ("#F59E0B", 0.65, "In6.Cu (Amber)", 14),
+    "In2.Cu": ("#10B981", 0.84, "In2.Cu (Emerald)", 20),
+    "In3.Cu": ("#A78BFA", 0.84, "In3.Cu (Violet)", 22),
+    "In5.Cu": ("#06B6D4", 0.84, "In5.Cu (Cyan)", 24),
+    "B.Cu": ("#3B82F6", 0.86, "B.Cu (Blue)", 30),
     "F.Cu": ("#E04644", 0.96, "F.Cu (Red)", 40),
 }
 
@@ -75,8 +78,12 @@ GROUP_STYLES: Dict[str, Tuple[str, str, int, float]] = {
 
 _GROUP_LAYER_ALPHA: Dict[str, float] = {
     "F.Cu": 0.96,
-    "B.Cu": 0.80,
-    "In2.Cu": 0.72,
+    "B.Cu": 0.82,
+    "In2.Cu": 0.76,
+    "In3.Cu": 0.74,
+    "In5.Cu": 0.72,
+    "In6.Cu": 0.55,
+    "In4.Cu": 0.52,
     "In1.Cu": 0.50,
 }
 
@@ -471,7 +478,16 @@ def _render_board_svg(
     cursor_y += int(row_h * 0.90)
 
     if mode == "layer":
-        for lname in ("F.Cu", "B.Cu", "In2.Cu", "In1.Cu", "In3.Cu"):
+        for lname in (
+            "F.Cu",
+            "B.Cu",
+            "In2.Cu",
+            "In3.Cu",
+            "In5.Cu",
+            "In1.Cu",
+            "In4.Cu",
+            "In6.Cu",
+        ):
             cnt = layer_counts.get(lname, 0)
             if cnt == 0:
                 continue
@@ -518,7 +534,7 @@ def _render_board_svg(
         parts.append(
             f'<text x="{inner_x}" y="{cursor_y}" fill="{TEXT_MUTED}" '
             f'font-family="Segoe UI, Arial, sans-serif" font-size="{font_sub}">'
-            f'Opacity: F.Cu 96%  |  B.Cu 80%  |  In2.Cu 72%</text>'
+            f'Opacity: F.Cu 96%  |  B.Cu 82%  |  In2–5 72–76%</text>'
         )
         cursor_y += int(row_h * 0.75)
 
@@ -934,12 +950,14 @@ def render_pcb_channel_heatmap(
         analyze_board_channel_heatmap,
     )
 
+    from ..eval.em_solver import normalize_stackup_name
+
     pcb = Path(pcb_path)
     out = Path(png_path)
     out.parent.mkdir(parents=True, exist_ok=True)
 
-    canon_stackup = "JLC04161H-7628" if "7628" in str(stackup) else "JLC04161H-3313"
-    cfg = build_preset_config(canon_stackup, "50_100", "fly_by")  # type: ignore[arg-type]
+    canon_stackup = normalize_stackup_name(str(stackup))
+    cfg = build_preset_config(canon_stackup, "50_100", "fly_by")
     board = read_kicad_pcb(pcb, cfg)
     hm = analyze_board_channel_heatmap(board, stackup=canon_stackup)
     hs_net_ids, _diff_net_ids = _classify_signal_and_diff_nets(board)

@@ -86,6 +86,15 @@ from .native_router import NativeRouteResult, route_with_native_octilinear
 from .ordered_escape import run_ordered_escape
 from .post_optimize import (
     DualDrcReport,
+    NON_CU_LAYER,
+    THROUGH_ALL_LAYERS,
+    _LAYERS,
+    _LAYER_IDX,
+    _board_plane_layers,
+    _board_signal_layers,
+    _expand_vias_for_delay_model,
+    _nominal_width_for_net,
+    _pad_layer_code,
     lp_channel_spread_and_pretune,
     maximize_safe_trace_widths,
     prune_and_merge_barrels,
@@ -125,6 +134,8 @@ class XPPipelineOptions:
     native_retry_seeds: Tuple[int, ...] = (7, 19)
     native_via_cost: int = 420
     native_spread: int = 6
+    native_ortho_bias: int = 0
+    native_inner_bonus: int = 0
     native_max_iters: int = 150
     native_refine_rounds: int = 0
     native_timeout_sec: float = 160.0
@@ -306,6 +317,49 @@ def _pad_exact_geometry(pad: Pad, fp_rot_deg: float = 0.0) -> BaseGeometry:
     return affinity.translate(rect, xoff=pad.pos.x, yoff=pad.pos.y)
 
 
+def _detect_stackup_preset_from_board(
+    board: BoardModel,
+) -> str:
+    """Auto-detect JLCPCB 2/4/6/8-layer stackup preset from ``board.layers`` when ``config=None``."""
+    cu_layers = [
+        name
+        for name in board.layers
+        if name in ("F.Cu", "B.Cu") or (name.startswith("In") and name.endswith(".Cu"))
+    ]
+    n_cu = len(cu_layers)
+    if n_cu > 0 and n_cu <= 2:
+        return "JLC02161H-2L"
+    if n_cu == 6:
+        return "JLC06161H-3313"
+    if n_cu >= 8:
+        return "JLC08161H-3313"
+    return "JLC04161H-3313"
+
+
+def _is_planeless_2l_board(
+    board: BoardModel,
+    cfg: Optional[RouterConfig] = None,
+) -> bool:
+    """Return True when ``board`` is a 2-layer board with no inner power planes and 0 GND plane zones."""
+    has_inner_cu = any(
+        name.startswith("In") and name.endswith(".Cu") for name in board.layers
+    )
+    gnd_ids = set(board.ddr_groups.gnd_net_ids)
+    has_gnd_zone = any(
+        (
+            z.net_id in gnd_ids
+            or "GND" in (z.net_name or "").upper()
+            or "VSS" in (z.net_name or "").upper()
+        )
+        for z in board.zones
+    )
+    if len(board.layers) > 0 and not has_inner_cu and not has_gnd_zone:
+        return True
+    if cfg is not None and (cfg.stackup.preset == "JLC02161H-2L" or not cfg.stackup.plane_layers) and not has_gnd_zone:
+        return True
+    return False
+
+
 def _iter_board_pads_with_rot(board: BoardModel) -> List[Tuple[Pad, float]]:
     out: List[Tuple[Pad, float]] = []
     for fp in board.footprints.values():
@@ -422,11 +476,13 @@ def _filter_clean_stitching_vias(
             if not ok:
                 continue
 
-        # All copper segments (outer F.Cu/B.Cu AND inner In1.Cu/In2.Cu tracks like VREF_DDR/VTT/ZQ!)
+        # All copper segments: inner plane tracks use inner_hole_clr; outer & inner SIGNAL layers
+        # (F.Cu, In2.Cu, In3.Cu, In5.Cu, B.Cu) enforce full via copper pad + drill hole clearance!
+        actual_plane_layers = _board_plane_layers(board)
         for seg in all_existing_segs:
             if seg.net_id in gnd_ids:
                 continue
-            if seg.layer in ("In1.Cu", "In2.Cu"):
+            if seg.layer in actual_plane_layers:
                 req = dr + 0.5 * seg.width_mm + inner_hole_clr
             else:
                 eff_hw = (
@@ -557,12 +613,20 @@ def _segments_vias_to_path_map(
 ) -> Dict[int, List[List[Tuple[Point2D, str]]]]:
     """Convert flat segments + vias into ``prune_and_merge_barrels`` path map format."""
     paths: Dict[int, List[List[Tuple[Point2D, str]]]] = {}
+    layers_by_net: Dict[int, Set[str]] = defaultdict(set)
     for s in segments:
-        if s.layer not in ("F.Cu", "B.Cu"):
+        if s.layer not in _LAYER_IDX:
             continue
+        layers_by_net[s.net_id].add(s.layer)
         paths.setdefault(s.net_id, []).append([(s.start, s.layer), (s.end, s.layer)])
     for v in vias:
-        paths.setdefault(v.net_id, []).append([(v.pos, "F.Cu"), (v.pos, "B.Cu")])
+        v_lyrs = sorted(
+            layers_by_net.get(v.net_id, set()) | set(v.layers),
+            key=lambda lyr: _LAYER_IDX.get(lyr, 0),
+        )
+        for i_l in range(len(v_lyrs)):
+            for j_l in range(i_l + 1, len(v_lyrs)):
+                paths.setdefault(v.net_id, []).append([(v.pos, v_lyrs[i_l]), (v.pos, v_lyrs[j_l])])
     return paths
 
 
@@ -579,6 +643,7 @@ def _snap_endpoints_to_pad_centers(
     straight across 0402 pads like ``R_VTT14@(44.60, 10.91)``) with ZERO added bends!
     """
     locked_set = locked_net_ids or set()
+    sig_set = set(_board_signal_layers(board))
     pads_by_net: Dict[int, List[Pad]] = {}
     for pad in _iter_board_pads(board):
         if pad.net_id > 0:
@@ -586,7 +651,7 @@ def _snap_endpoints_to_pad_centers(
 
     split_segs: List[TraceSegment] = []
     for s in segments:
-        if s.layer not in ("F.Cu", "B.Cu") or s.net_id in locked_set:
+        if s.layer not in sig_set or s.net_id in locked_set:
             split_segs.append(s)
             continue
         dx, dy = s.end.x - s.start.x, s.end.y - s.start.y
@@ -632,20 +697,22 @@ def _pin_terminal_endpoints_to_pads(
 ) -> List[TraceSegment]:
     """Ensure 0.10 mm-grid quantized pad endpoints (e.g. 55.80 -> 55.79 on R_VTT 0402) anchor at exact pad centers."""
     locked_set = locked_net_ids or set()
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
     segs = list(_snap_endpoints_to_pad_centers(segments, board, snap_tol_mm=snap_tol_mm, locked_net_ids=locked_set))
     by_nl: Dict[Tuple[int, str], List[int]] = defaultdict(list)
     for idx, s in enumerate(segs):
-        if s.layer in ("F.Cu", "B.Cu") and s.net_id not in locked_set:
+        if s.layer in sig_set and s.net_id not in locked_set:
             by_nl[(s.net_id, s.layer)].append(idx)
 
     anchors: List[TraceSegment] = []
     for fp in board.footprints.values():
-        fp_lyr = fp.layer if fp.layer in ("F.Cu", "B.Cu") else "F.Cu"
+        fp_lyr = fp.layer if fp.layer in sig_set else "F.Cu"
         for pad in fp.pads:
             if pad.net_id <= 0 or pad.net_id in locked_set:
                 continue
             cand_lyrs = [
-                l for l in ("F.Cu", "B.Cu") if (l in pad.layers or "*.Cu" in pad.layers)
+                l for l in sig_layers if (l in pad.layers or "*.Cu" in pad.layers)
             ] or [fp_lyr]
             for lyr in cand_lyrs:
                 idxs = by_nl.get((pad.net_id, lyr))
@@ -718,10 +785,11 @@ def _collapse_degenerate_micro_segments(
     def _is_fixed(pt: Point2D) -> bool:
         return any(pt.distance_to(fp) < 0.025 for fp in fixed_pts)
 
+    sig_set = set(_board_signal_layers(board))
     for _ in range(2):
         changed = False
         for idx, s in enumerate(list(segs)):
-            if s.net_id in locked_set or s.layer not in ("F.Cu", "B.Cu"):
+            if s.net_id in locked_set or s.layer not in sig_set:
                 continue
             cur = segs[idx]
             if cur.length_mm < 1e-6 or cur.length_mm >= min_len_mm:
@@ -768,14 +836,16 @@ def _heal_broken_same_layer_micro_gaps(
     min_hole = xcfg.min_via_hole_clearance_mm + 0.002
     min_w = max(0.090, min(xcfg.dram_neck_width_mm, xcfg.u1_neck_width_mm))
 
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
     anchors_by_nl: Dict[Tuple[int, str], List[Tuple[Point2D, float]]] = defaultdict(list)
     for pad, _ in pads_with_rot:
         r_tol = max(0.08, 0.48 * min(pad.size_mm))
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in sig_layers:
             if lyr in pad.layers or "*.Cu" in pad.layers or board.footprints[pad.footprint_ref].layer == lyr:
                 anchors_by_nl[(pad.net_id, lyr)].append((pad.pos, r_tol))
     for v in vias:
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in sig_layers:
             anchors_by_nl[(v.net_id, lyr)].append((v.pos, 0.06))
 
     def _vk(pt: Point2D) -> Tuple[int, int]:
@@ -783,7 +853,7 @@ def _heal_broken_same_layer_micro_gaps(
 
     by_nl: Dict[Tuple[int, str], List[TraceSegment]] = defaultdict(list)
     for s in segs:
-        if s.layer in ("F.Cu", "B.Cu") and s.net_id not in locked_set and s.length_mm >= 1e-4:
+        if s.layer in sig_set and s.net_id not in locked_set and s.length_mm >= 1e-4:
             by_nl[(s.net_id, s.layer)].append(s)
 
     bridges: List[TraceSegment] = []
@@ -902,18 +972,25 @@ def _subdivide_necked_long_segments(
     segments: Sequence[TraceSegment],
     xcfg: XPConfig,
     *,
+    board: Optional[BoardModel] = None,
     locked_net_ids: Optional[Set[int]] = None,
     chunk_mm: float = 0.26,
 ) -> List[TraceSegment]:
     """Split necked colinear segments into <= 0.26 mm pieces so open-board runs widen back to nominal Z0."""
     locked_set = locked_net_ids or set()
+    sig_set = set(_board_signal_layers(board)) if board is not None else set(_LAYER_IDX.keys())
     out: List[TraceSegment] = []
     min_split_len = max(0.42, 1.55 * chunk_mm)
     for s in segments:
+        nom_w = (
+            _nominal_width_for_net(board, s.net_id, xcfg, s.layer)
+            if board is not None
+            else xcfg.se_width_mm
+        )
         if (
             s.net_id in locked_set
-            or s.layer not in ("F.Cu", "B.Cu")
-            or s.width_mm >= xcfg.se_width_mm - 1e-4
+            or s.layer not in sig_set
+            or s.width_mm >= nom_w - 1e-4
             or s.length_mm <= min_split_len
         ):
             out.append(s)
@@ -955,16 +1032,18 @@ def _prune_dangling_outer_stubs(
     if not segs:
         return segs
 
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
     anchors_by_nl: Dict[Tuple[int, str], List[Tuple[Point2D, float]]] = defaultdict(list)
     for fp in board.footprints.values():
-        fp_lyr = fp.layer if fp.layer in ("F.Cu", "B.Cu") else "F.Cu"
+        fp_lyr = fp.layer if fp.layer in sig_set else "F.Cu"
         for pad in fp.pads:
             r_tol = max(0.085, 0.48 * min(pad.size_mm) + 0.025)
-            for lyr in ("F.Cu", "B.Cu"):
+            for lyr in sig_layers:
                 if lyr in pad.layers or "*.Cu" in pad.layers or fp_lyr == lyr:
                     anchors_by_nl[(pad.net_id, lyr)].append((pad.pos, r_tol))
     for v in list(board.vias) + list(vias):
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in sig_layers:
             anchors_by_nl[(v.net_id, lyr)].append((v.pos, 0.065))
 
     def _vk(pt: Point2D) -> Tuple[int, int]:
@@ -973,32 +1052,27 @@ def _prune_dangling_outer_stubs(
     for _pass in range(6):
         by_nl: Dict[Tuple[int, str], List[int]] = defaultdict(list)
         for idx, s in enumerate(segs):
-            if s.layer in ("F.Cu", "B.Cu") and s.net_id not in locked_set and s.length_mm >= 1e-5:
+            if s.layer in sig_set and s.net_id not in locked_set and s.length_mm >= 1e-5:
                 by_nl[(s.net_id, s.layer)].append(idx)
 
         drop_indices: Set[int] = set()
         for (nid, lyr), idxs in by_nl.items():
-            deg: Dict[Tuple[int, int], int] = defaultdict(int)
-            for idx in idxs:
-                sg = segs[idx]
-                deg[_vk(sg.start)] += 1
-                deg[_vk(sg.end)] += 1
             anchors = anchors_by_nl.get((nid, lyr), ())
             for idx in idxs:
                 sg = segs[idx]
                 for ep in (sg.start, sg.end):
-                    if deg[_vk(ep)] != 1:
-                        continue
                     if any(ep.distance_to(ap) <= atol for ap, atol in anchors):
                         continue
-                    on_t = any(
+                    # Endpoint is connected if ANY other segment on (nid, lyr) touches it (endpoint or T-junction)
+                    connected = any(
                         j != idx
-                        and ep.distance_to(segs[j].start) > 0.02
-                        and ep.distance_to(segs[j].end) > 0.02
-                        and _point_seg_dist(ep.x, ep.y, segs[j].start.x, segs[j].start.y, segs[j].end.x, segs[j].end.y) <= max(0.032, 0.5 * segs[j].width_mm)
+                        and _point_seg_dist(
+                            ep.x, ep.y, segs[j].start.x, segs[j].start.y, segs[j].end.x, segs[j].end.y
+                        )
+                        <= max(0.032, 0.5 * segs[j].width_mm)
                         for j in idxs
                     )
-                    if not on_t:
+                    if not connected:
                         drop_indices.add(idx)
                         break
         if not drop_indices:
@@ -1379,7 +1453,9 @@ def _enforce_pairwise_clearance_widths(
     hole_clr = (xcfg.min_via_hole_clearance_mm + 0.008) if min_hole_clr_mm is None else min_hole_clr_mm
     r_step = max(0.0005, 0.5 * float(width_step_mm))
     r_floor = 0.5 * max(0.090, min(xcfg.dram_neck_width_mm, xcfg.u1_neck_width_mm))
-    lyr_map = {"F.Cu": 0, "B.Cu": 1}
+    sig_set = set(_board_signal_layers(board))
+    plane_set = _board_plane_layers(board)
+    n_cu = len(_LAYERS)
     ddr_net_ids = {s.net_id for s in segs} | {v.net_id for v in vias}
 
     obj_nets: List[int] = []
@@ -1391,20 +1467,9 @@ def _enforce_pairwise_clearance_widths(
 
     for fp in board.footprints.values():
         fp_rot = float(getattr(fp, "rotation_deg", 0.0) or 0.0)
-        fp_lyr = lyr_map.get(fp.layer, 3)
         for p in fp.pads:
             pgeom = _pad_exact_geometry(p, fp_rot)
-            p_lyrs: List[int] = []
-            if "*.Cu" in p.layers:
-                p_lyrs = [0, 1]
-            else:
-                if "F.Cu" in p.layers:
-                    p_lyrs.append(0)
-                if "B.Cu" in p.layers:
-                    p_lyrs.append(1)
-            if not p_lyrs and fp_lyr in (0, 1):
-                p_lyrs = [fp_lyr]
-            lcode = 2 if len(p_lyrs) == 2 else (p_lyrs[0] if p_lyrs else 3)
+            lcode = _pad_layer_code(p, fp.layer)
             is_pth = getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
             p_dr = 0.5 * float(getattr(p, "drill_mm", 0.0) or 0.0) if is_pth else 0.0
             obj_nets.append(p.net_id)
@@ -1415,10 +1480,10 @@ def _enforce_pairwise_clearance_widths(
             obj_drill_r.append(p_dr)
 
     for s in board.segments:
-        if s.net_id in ddr_net_ids:
+        if s.net_id in ddr_net_ids or s.layer in plane_set:
             continue
         obj_nets.append(-1)
-        obj_layers.append(lyr_map.get(s.layer, 3))
+        obj_layers.append(_LAYER_IDX.get(s.layer, NON_CU_LAYER))
         obj_geos.append(s.to_centerline())
         obj_radii.append(0.5 * s.width_mm)
         obj_is_via.append(False)
@@ -1427,7 +1492,7 @@ def _enforce_pairwise_clearance_widths(
     for v in list(board.vias) + list(vias):
         v_nid = v.net_id if v.net_id in ddr_net_ids else -1
         obj_nets.append(v_nid)
-        obj_layers.append(2)
+        obj_layers.append(THROUGH_ALL_LAYERS)
         obj_geos.append(Point(v.pos.x, v.pos.y))
         obj_radii.append(0.5 * v.pad_mm)
         obj_is_via.append(True)
@@ -1435,12 +1500,12 @@ def _enforce_pairwise_clearance_widths(
 
     cut = len(obj_geos)
     n_segs = len(segs)
-    is_locked = np.array([s.net_id in locked_set or s.layer not in lyr_map for s in segs], dtype=bool)
+    is_locked = np.array([s.net_id in locked_set or s.layer not in sig_set for s in segs], dtype=bool)
     cur_r = np.array([0.5 * s.width_mm for s in segs], dtype=float)
 
     for s, cr in zip(segs, cur_r):
         obj_nets.append(s.net_id)
-        obj_layers.append(lyr_map.get(s.layer, 3))
+        obj_layers.append(_LAYER_IDX.get(s.layer, NON_CU_LAYER))
         obj_geos.append(s.to_centerline())
         obj_radii.append(float(cr))
         obj_is_via.append(False)
@@ -1458,8 +1523,8 @@ def _enforce_pairwise_clearance_widths(
     q_i = q_s + cut
 
     layer_conflict = (
-        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < 2))
-        | ((layers_arr[q_j] == 2) & (layers_arr[q_i] < 2))
+        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < n_cu))
+        | ((layers_arr[q_j] == THROUGH_ALL_LAYERS) & (layers_arr[q_i] < n_cu))
     )
     mask = layer_conflict & (nets_arr[q_i] != nets_arr[q_j])
     q_i, q_j = q_i[mask], q_j[mask]
@@ -1557,29 +1622,42 @@ def _nudge_segments_clear_of_via_holes(
     min_clr = xcfg.min_clearance_mm + 0.003
     min_hole = xcfg.min_via_hole_clearance_mm + 0.007
 
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
     fixed_vkeys: Set[Tuple[int, str, Tuple[int, int]]] = set()
     for pad, _ in pads_with_rot:
         pk = (int(round(pad.pos.x * 1000)), int(round(pad.pos.y * 1000)))
-        for lyr in ("F.Cu", "B.Cu"):
-            fixed_vkeys.add((pad.net_id, lyr, pk))
+        for lyr in sig_layers:
+            if lyr in pad.layers or "*.Cu" in pad.layers or board.footprints[pad.footprint_ref].layer == lyr:
+                fixed_vkeys.add((pad.net_id, lyr, pk))
     for v in all_vias:
         vk = (int(round(v.pos.x * 1000)), int(round(v.pos.y * 1000)))
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in sig_layers:
             fixed_vkeys.add((v.net_id, lyr, vk))
 
     def _vk(pt: Point2D) -> Tuple[int, int]:
         return (int(round(pt.x * 1000)), int(round(pt.y * 1000)))
 
-    for _pass in range(4):
-        adj: Dict[Tuple[int, str, Tuple[int, int]], List[Tuple[int, bool]]] = defaultdict(list)
-        for idx, s in enumerate(segs):
-            if s.layer in ("F.Cu", "B.Cu") and s.net_id not in locked_set:
-                adj[(s.net_id, s.layer, _vk(s.start))].append((idx, True))
-                adj[(s.net_id, s.layer, _vk(s.end))].append((idx, False))
+    def _is_interior_tjunction(nid: int, lyr: str, pt: Point2D) -> bool:
+        for osg in segs:
+            if osg.net_id != nid or osg.layer != lyr:
+                continue
+            if osg.start.distance_to(pt) <= 0.022 or osg.end.distance_to(pt) <= 0.022:
+                continue
+            if _point_seg_dist(pt.x, pt.y, osg.start.x, osg.start.y, osg.end.x, osg.end.y) <= 0.025:
+                return True
+        return False
 
+    min_w_v = max(0.090, min(xcfg.dram_neck_width_mm, xcfg.u1_neck_width_mm))
+
+    for _pass in range(12):
+        dirty_nets: Set[int] = set()
+        extra_tail: List[TraceSegment] = []
         moved_any = False
-        for idx, s in enumerate(list(segs)):
-            if s.layer not in ("F.Cu", "B.Cu") or s.net_id in locked_set:
+        n_base = len(segs)
+        for idx in range(n_base):
+            s = segs[idx]
+            if s.net_id in dirty_nets or s.layer not in sig_set or s.net_id in locked_set:
                 continue
             cur_s = segs[idx]
             hw = 0.5 * cur_s.width_mm
@@ -1615,24 +1693,38 @@ def _nudge_segments_clear_of_via_holes(
 
             k_start = (cur_s.net_id, cur_s.layer, _vk(cur_s.start))
             k_end = (cur_s.net_id, cur_s.layer, _vk(cur_s.end))
-            free_start = k_start not in fixed_vkeys and all(
-                pad.pos.distance_to(cur_s.start) > 0.12
-                for pad, _ in pads_with_rot
-                if pad.net_id == cur_s.net_id
-            ) and all(
-                v.pos.distance_to(cur_s.start) > 0.08
-                for v in all_vias
-                if v.net_id == cur_s.net_id
+            def _is_v_anchor(pt: Point2D) -> bool:
+                return (
+                    any(pad.pos.distance_to(pt) <= 0.014 for pad, _ in pads_with_rot if pad.net_id == cur_s.net_id)
+                    or any(v.pos.distance_to(pt) <= 0.014 for v in all_vias if v.net_id == cur_s.net_id)
+                )
+
+            free_start = (
+                k_start not in fixed_vkeys
+                and not _is_interior_tjunction(cur_s.net_id, cur_s.layer, cur_s.start)
+                and not _is_v_anchor(cur_s.start)
             )
-            free_end = k_end not in fixed_vkeys and all(
-                pad.pos.distance_to(cur_s.end) > 0.12
-                for pad, _ in pads_with_rot
-                if pad.net_id == cur_s.net_id
-            ) and all(
-                v.pos.distance_to(cur_s.end) > 0.08
-                for v in all_vias
-                if v.net_id == cur_s.net_id
+            free_end = (
+                k_end not in fixed_vkeys
+                and not _is_interior_tjunction(cur_s.net_id, cur_s.layer, cur_s.end)
+                and not _is_v_anchor(cur_s.end)
             )
+            inc_start = [
+                (si_o, is_st)
+                for si_o in range(n_base)
+                if segs[si_o].net_id == cur_s.net_id and segs[si_o].layer == cur_s.layer
+                for is_st, ept in ((True, segs[si_o].start), (False, segs[si_o].end))
+                if ept.distance_to(cur_s.start) <= 0.008 and not _is_v_anchor(ept)
+            ]
+            inc_end = [
+                (si_o, is_st)
+                for si_o in range(n_base)
+                if segs[si_o].net_id == cur_s.net_id and segs[si_o].layer == cur_s.layer
+                for is_st, ept in ((True, segs[si_o].start), (False, segs[si_o].end))
+                if ept.distance_to(cur_s.end) <= 0.008 and not _is_v_anchor(ept)
+            ]
+            if any(segs[si_o].net_id in dirty_nets for si_o, _ in inc_start + inc_end):
+                continue
 
             shift_modes: List[Tuple[bool, bool]] = []
             if free_start and free_end:
@@ -1660,9 +1752,10 @@ def _nudge_segments_clear_of_via_holes(
                         if float(cls.distance(pgeom)) < chw + min_clr - 1e-4:
                             return False
                     for o_idx, o_sg in enumerate(segs):
-                        if o_idx in ignore_indices or o_sg.layer != c_sg.layer or o_sg.net_id == c_sg.net_id:
+                        if o_idx in ignore_indices or o_sg.layer != c_sg.layer or o_sg.net_id == c_sg.net_id or o_sg.length_mm < 1e-4:
                             continue
-                        req_t = chw + 0.5 * o_sg.width_mm + min_clr
+                        eff_ohw = (0.5 * o_sg.width_mm) if (o_sg.net_id in locked_set) else min(0.5 * o_sg.width_mm, 0.5 * min_w_v)
+                        req_t = chw + eff_ohw + min_clr
                         if (
                             max(c_sg.start.x, c_sg.end.x) < min(o_sg.start.x, o_sg.end.x) - req_t
                             or min(c_sg.start.x, c_sg.end.x) > max(o_sg.start.x, o_sg.end.x) + req_t
@@ -1672,38 +1765,64 @@ def _nudge_segments_clear_of_via_holes(
                             continue
                         if float(cls.distance(LineString([(o_sg.start.x, o_sg.start.y), (o_sg.end.x, o_sg.end.y)]))) < req_t - 1e-4:
                             return False
+                    for o_sg in extra_tail:
+                        if o_sg.layer != c_sg.layer or o_sg.net_id == c_sg.net_id:
+                            continue
+                        eff_ohw = (0.5 * o_sg.width_mm) if (o_sg.net_id in locked_set) else min(0.5 * o_sg.width_mm, 0.5 * min_w_v)
+                        req_t = chw + eff_ohw + min_clr
+                        if float(cls.distance(LineString([(o_sg.start.x, o_sg.start.y), (o_sg.end.x, o_sg.end.y)]))) < req_t - 1e-4:
+                            return False
                 return True
+
+            # Neck cur_s first if width > min_w_v reduces or clears via deficit
+            if cur_s.width_mm > min_w_v + 1e-4:
+                gain = 0.5 * (cur_s.width_mm - min_w_v)
+                if gain >= hit_deficit - 1e-5:
+                    segs[idx] = TraceSegment(
+                        cur_s.net_id, cur_s.layer, cur_s.start, cur_s.end, min_w_v,
+                        is_neckdown=True, is_meander=cur_s.is_meander,
+                    )
+                    dirty_nets.add(cur_s.net_id)
+                    moved_any = True
+                    continue
+                cur_s = TraceSegment(
+                    cur_s.net_id, cur_s.layer, cur_s.start, cur_s.end, min_w_v,
+                    is_neckdown=True, is_meander=cur_s.is_meander,
+                )
+                segs[idx] = cur_s
+                hw = 0.5 * min_w_v
+                hit_deficit = max(0.002, hit_deficit - gain)
 
             applied = False
             for mv_s, mv_e in shift_modes:
-                for step in (hit_deficit + 0.008, hit_deficit + 0.016, 2.0 * hit_deficit + 0.012):
-                    if step > 0.085:
+                for step in (hit_deficit + 0.008, hit_deficit + 0.016, 2.0 * hit_deficit + 0.012, hit_deficit + 0.028):
+                    if step > 0.110:
                         continue
                     aff: Dict[int, TraceSegment] = {}
                     new_s_pt = Point2D(round(cur_s.start.x + nx * step, 5), round(cur_s.start.y + ny * step, 5)) if mv_s else cur_s.start
                     new_e_pt = Point2D(round(cur_s.end.x + nx * step, 5), round(cur_s.end.y + ny * step, 5)) if mv_e else cur_s.end
                     if mv_s:
-                        for si_inc, is_st in adj.get(k_start, ()):
+                        for si_inc, is_st in inc_start:
                             base_sg = aff.get(si_inc, segs[si_inc])
                             aff[si_inc] = TraceSegment(
                                 base_sg.net_id,
                                 base_sg.layer,
                                 new_s_pt if is_st else base_sg.start,
                                 base_sg.end if is_st else new_s_pt,
-                                base_sg.width_mm,
-                                is_neckdown=base_sg.is_neckdown,
+                                min(base_sg.width_mm, min_w_v),
+                                is_neckdown=True,
                                 is_meander=base_sg.is_meander,
                             )
                     if mv_e:
-                        for si_inc, is_st in adj.get(k_end, ()):
+                        for si_inc, is_st in inc_end:
                             base_sg = aff.get(si_inc, segs[si_inc])
                             aff[si_inc] = TraceSegment(
                                 base_sg.net_id,
                                 base_sg.layer,
                                 new_e_pt if is_st else base_sg.start,
                                 base_sg.end if is_st else new_e_pt,
-                                base_sg.width_mm,
-                                is_neckdown=base_sg.is_neckdown,
+                                min(base_sg.width_mm, min_w_v),
+                                is_neckdown=True,
                                 is_meander=base_sg.is_meander,
                             )
                     if idx not in aff:
@@ -1711,43 +1830,1270 @@ def _nudge_segments_clear_of_via_holes(
                     if _cand_segs_clear(list(aff.values()), set(aff.keys())):
                         for si_inc, new_sg in aff.items():
                             segs[si_inc] = new_sg
+                        dirty_nets.add(cur_s.net_id)
                         moved_any = True
                         applied = True
                         break
                 if applied:
                     break
 
+            # 2D lattice fallback on free endpoint(s) when 1D perpendicular shift hits an adjacent BGA pad
+            if not applied and shift_modes:
+                for mv_s, mv_e in shift_modes:
+                    for kx in range(-6, 7):
+                        ddx = kx * 0.020
+                        for ky in range(-6, 7):
+                            ddy = ky * 0.020
+                            if (ddx * nx + ddy * ny) <= 0.004:
+                                continue
+                            aff = {}
+                            new_s_pt = Point2D(round(cur_s.start.x + ddx, 5), round(cur_s.start.y + ddy, 5)) if mv_s else cur_s.start
+                            new_e_pt = Point2D(round(cur_s.end.x + ddx, 5), round(cur_s.end.y + ddy, 5)) if mv_e else cur_s.end
+                            if mv_s:
+                                for si_inc, is_st in inc_start:
+                                    base_sg = aff.get(si_inc, segs[si_inc])
+                                    aff[si_inc] = TraceSegment(
+                                        base_sg.net_id, base_sg.layer,
+                                        new_s_pt if is_st else base_sg.start,
+                                        base_sg.end if is_st else new_s_pt,
+                                        min(base_sg.width_mm, min_w_v),
+                                        is_neckdown=True, is_meander=base_sg.is_meander,
+                                    )
+                            if mv_e:
+                                for si_inc, is_st in inc_end:
+                                    base_sg = aff.get(si_inc, segs[si_inc])
+                                    aff[si_inc] = TraceSegment(
+                                        base_sg.net_id, base_sg.layer,
+                                        new_e_pt if is_st else base_sg.start,
+                                        base_sg.end if is_st else new_e_pt,
+                                        min(base_sg.width_mm, min_w_v),
+                                        is_neckdown=True, is_meander=base_sg.is_meander,
+                                    )
+                            if idx in aff and _cand_segs_clear(list(aff.values()), set(aff.keys())):
+                                for si_inc, new_sg in aff.items():
+                                    segs[si_inc] = new_sg
+                                dirty_nets.add(cur_s.net_id)
+                                moved_any = True
+                                applied = True
+                                break
+                        if applied:
+                            break
+                    if applied:
+                        break
+
             # Fallback: local 135-deg octilinear trapezoid bypass right opposite hit_via (leaves endpoints pinned!)
-            if not applied and slen >= 0.36:
+            if not applied and slen >= 0.08:
                 tx, ty = sdx / slen, sdy / slen
                 s_v = (hit_via.pos.x - cur_s.start.x) * tx + (hit_via.pos.y - cur_s.start.y) * ty
-                w_byp = max(0.090, min(cur_s.width_mm, xcfg.dram_neck_width_mm))
-                for half_flat in (0.14, 0.10, 0.18, 0.24):
+                w_byp = min_w_v
+                for half_flat in (0.14, 0.10, 0.06, 0.03, 0.18, 0.24):
                     for h in (hit_deficit + 0.006, hit_deficit + 0.012, hit_deficit + 0.020, hit_deficit + 0.028):
-                        s0 = s_v - half_flat - h
-                        s3 = s_v + half_flat + h
-                        if s0 < 0.03 or s3 > slen - 0.03:
+                        h_eff = max(0.014, h)
+                        s0 = max(0.0, s_v - half_flat - h_eff)
+                        s3 = min(slen, s_v + half_flat + h_eff)
+                        if s0 < 0.022:
+                            s0 = 0.0
+                        if slen - s3 < 0.022:
+                            s3 = slen
+                        q0_s = s0 + h_eff
+                        q1_s = s3 - h_eff
+                        if q1_s - q0_s < 0.022:
                             continue
                         p0 = Point2D(round(cur_s.start.x + tx * s0, 5), round(cur_s.start.y + ty * s0, 5))
-                        q0 = Point2D(round(cur_s.start.x + tx * (s_v - half_flat) + nx * h, 5), round(cur_s.start.y + ty * (s_v - half_flat) + ny * h, 5))
-                        q1 = Point2D(round(cur_s.start.x + tx * (s_v + half_flat) + nx * h, 5), round(cur_s.start.y + ty * (s_v + half_flat) + ny * h, 5))
+                        q0 = Point2D(round(cur_s.start.x + tx * q0_s + nx * h_eff, 5), round(cur_s.start.y + ty * q0_s + ny * h_eff, 5))
+                        q1 = Point2D(round(cur_s.start.x + tx * q1_s + nx * h_eff, 5), round(cur_s.start.y + ty * q1_s + ny * h_eff, 5))
                         p1 = Point2D(round(cur_s.start.x + tx * s3, 5), round(cur_s.start.y + ty * s3, 5))
-                        byp_segs = [
-                            TraceSegment(cur_s.net_id, cur_s.layer, cur_s.start, p0, cur_s.width_mm, is_neckdown=cur_s.is_neckdown, is_meander=cur_s.is_meander),
-                            TraceSegment(cur_s.net_id, cur_s.layer, p0, q0, w_byp, is_neckdown=True, is_meander=cur_s.is_meander),
-                            TraceSegment(cur_s.net_id, cur_s.layer, q0, q1, w_byp, is_neckdown=True, is_meander=cur_s.is_meander),
-                            TraceSegment(cur_s.net_id, cur_s.layer, q1, p1, w_byp, is_neckdown=True, is_meander=cur_s.is_meander),
-                            TraceSegment(cur_s.net_id, cur_s.layer, p1, cur_s.end, cur_s.width_mm, is_neckdown=cur_s.is_neckdown, is_meander=cur_s.is_meander),
-                        ]
+                        byp_segs: List[TraceSegment] = []
+                        if s0 > 1e-4:
+                            byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, cur_s.start, p0, w_byp, is_neckdown=True, is_meander=cur_s.is_meander))
+                        byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, p0, q0, w_byp, is_neckdown=True, is_meander=cur_s.is_meander))
+                        byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, q0, q1, w_byp, is_neckdown=True, is_meander=cur_s.is_meander))
+                        byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, q1, p1, w_byp, is_neckdown=True, is_meander=cur_s.is_meander))
+                        if slen - s3 > 1e-4:
+                            byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, p1, cur_s.end, w_byp, is_neckdown=True, is_meander=cur_s.is_meander))
                         if _cand_segs_clear(byp_segs, {idx}):
-                            segs = segs[:idx] + byp_segs + segs[idx + 1 :]
+                            segs[idx] = byp_segs[0]
+                            extra_tail.extend(byp_segs[1:])
+                            dirty_nets.add(cur_s.net_id)
                             moved_any = True
                             applied = True
                             break
                     if applied:
                         break
-            if moved_any:
-                break
+        if extra_tail:
+            segs.extend(extra_tail)
+        if not moved_any:
+            break
+    return _deduplicate_segments(segs)
+
+
+def _center_offgrid_bga_vias(
+    board: BoardModel,
+    segments: Sequence[TraceSegment],
+    vias: Sequence[Via],
+    xcfg: XPConfig,
+    *,
+    locked_net_ids: Optional[Set[int]] = None,
+) -> Tuple[List[TraceSegment], List[Via]]:
+    """Center 0.10 mm-quantized signal vias onto exact continuous-mm max-min clearance centroids.
+
+    Only triggers on vias whose clearance to a foreign pad, via, or track is ``< min_clr + 0.003``
+    (or hole clearance ``< min_hole_clr + 0.003``), making it a 100% no-op on on-grid 4-layer
+    catalog boards while restoring full ``>= 0.095..0.105 mm`` copper clearance on off-grid
+    compacted BGAs AFTER ``prune_and_merge_barrels``.
+    """
+    if not vias:
+        return list(segments), list(vias)
+
+    locked_set = locked_net_ids or set()
+    min_clr = xcfg.min_clearance_mm
+    min_hole = xcfg.min_via_hole_clearance_mm
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
+    plane_set = _board_plane_layers(board)
+    min_neck_r = 0.5 * max(0.090, min(xcfg.dram_neck_width_mm, xcfg.u1_neck_width_mm))
+
+    pads_with_rot = _iter_board_pads_with_rot(board)
+    pad_records: List[Tuple[Pad, bool, float, BaseGeometry, Tuple[float, float, float, float], bool, float]] = []
+    for pad, frot in pads_with_rot:
+        w, h = pad.size_mm
+        is_circ = getattr(pad, "shape", "circle") == "circle" or (abs(w - h) < 1e-4 and w <= 0.56)
+        prad = 0.5 * max(w, h)
+        pgeom = _pad_exact_geometry(pad, frot)
+        is_pth = getattr(pad, "pad_type", "") in ("thru_hole", "np_thru_hole")
+        p_dr = 0.5 * float(getattr(pad, "drill_mm", 0.0) or 0.0) if is_pth else 0.0
+        pad_records.append((pad, is_circ, prad, pgeom, pgeom.bounds, is_pth, p_dr))
+
+    ddr_ids = {s.net_id for s in segments} | {v.net_id for v in vias}
+    support_vias = list(board.vias)
+    support_segs = [s for s in board.segments if s.net_id not in ddr_ids]
+
+    cur_segs = list(segments)
+    updated_vias = list(vias)
+    via_shifts: List[Tuple[int, Point2D, Point2D]] = []
+
+    for idx_v, v in enumerate(updated_vias):
+        if v.net_id in locked_set:
+            continue
+        vr = 0.5 * v.pad_mm
+        dr = 0.5 * v.drill_mm
+        vx0, vy0 = v.pos.x, v.pos.y
+
+        near_pads = [
+            rec
+            for rec in pad_records
+            if rec[0].net_id != v.net_id
+            and rec[4][2] >= vx0 - 1.35
+            and rec[4][0] <= vx0 + 1.35
+            and rec[4][3] >= vy0 - 1.35
+            and rec[4][1] <= vy0 + 1.35
+        ]
+        near_sig_segs = [
+            osg
+            for osg in cur_segs
+            if osg.net_id != v.net_id
+            and osg.layer in sig_set
+            and max(osg.start.x, osg.end.x) >= vx0 - 1.35
+            and min(osg.start.x, osg.end.x) <= vx0 + 1.35
+            and max(osg.start.y, osg.end.y) >= vy0 - 1.35
+            and min(osg.start.y, osg.end.y) <= vy0 + 1.35
+        ]
+        near_sup_segs = [
+            ssg
+            for ssg in support_segs
+            if (ssg.layer in sig_set or ssg.layer in plane_set)
+            and max(ssg.start.x, ssg.end.x) >= vx0 - 1.35
+            and min(ssg.start.x, ssg.end.x) <= vx0 + 1.35
+            and max(ssg.start.y, ssg.end.y) >= vy0 - 1.35
+            and min(ssg.start.y, ssg.end.y) <= vy0 + 1.35
+        ]
+
+        def _eval_at(cx: float, cy: float) -> Tuple[float, float]:
+            fixed_w = 99.0
+            unlocked_w = 99.0
+            pt_obj: Optional[Point] = None
+            for pad, is_circ, prad, pgeom, _pb, is_pth, p_dr in near_pads:
+                if is_circ:
+                    d_center = math.hypot(cx - pad.pos.x, cy - pad.pos.y)
+                    d_edge = d_center - prad
+                else:
+                    if pt_obj is None:
+                        pt_obj = Point(cx, cy)
+                    d_edge = float(pt_obj.distance(pgeom))
+                    d_center = math.hypot(cx - pad.pos.x, cy - pad.pos.y)
+                fixed_w = min(fixed_w, d_edge - vr - min_clr, d_edge - dr - min_hole)
+                if is_pth:
+                    fixed_w = min(fixed_w, d_center - dr - p_dr - min_hole)
+            for j_v, ov in enumerate(updated_vias):
+                if j_v == idx_v or abs(ov.pos.x - cx) > 1.35 or abs(ov.pos.y - cy) > 1.35:
+                    continue
+                d = math.hypot(cx - ov.pos.x, cy - ov.pos.y)
+                fixed_w = min(fixed_w, d - dr - 0.5 * ov.drill_mm - min_hole)
+                if ov.net_id != v.net_id:
+                    fixed_w = min(
+                        fixed_w,
+                        d - vr - 0.5 * ov.pad_mm - min_clr,
+                        d - dr - 0.5 * ov.pad_mm - min_hole,
+                        d - vr - 0.5 * ov.drill_mm - min_hole,
+                    )
+            for ov in support_vias:
+                if abs(ov.pos.x - cx) > 1.35 or abs(ov.pos.y - cy) > 1.35:
+                    continue
+                d = math.hypot(cx - ov.pos.x, cy - ov.pos.y)
+                fixed_w = min(fixed_w, d - dr - 0.5 * ov.drill_mm - min_hole)
+                if ov.net_id != v.net_id:
+                    fixed_w = min(
+                        fixed_w,
+                        d - vr - 0.5 * ov.pad_mm - min_clr,
+                        d - dr - 0.5 * ov.pad_mm - min_hole,
+                        d - vr - 0.5 * ov.drill_mm - min_hole,
+                    )
+            pv_w = fixed_w
+            req_v_cu = max(vr + min_clr, dr + min_hole)
+            for osg in near_sig_segs:
+                d = _point_seg_dist(cx, cy, osg.start.x, osg.start.y, osg.end.x, osg.end.y)
+                if osg.net_id in locked_set:
+                    fixed_w = min(fixed_w, d - 0.5 * osg.width_mm - req_v_cu)
+                else:
+                    eff_r = min(0.5 * osg.width_mm, min_neck_r)
+                    m_hard = d - eff_r - req_v_cu
+                    m_soft = m_hard - 0.02 * max(0.0, 0.5 * osg.width_mm - eff_r)
+                    unlocked_w = min(unlocked_w, m_hard if m_hard < 0.003 else max(0.003, m_soft))
+            for ssg in near_sup_segs:
+                d = _point_seg_dist(cx, cy, ssg.start.x, ssg.start.y, ssg.end.x, ssg.end.y)
+                if ssg.layer in plane_set:
+                    fixed_w = min(fixed_w, d - 0.5 * ssg.width_mm - dr - 0.255)
+                else:
+                    fixed_w = min(fixed_w, d - 0.5 * ssg.width_mm - req_v_cu)
+            return fixed_w, unlocked_w, pv_w
+
+        def _score_from(fw: float, uw: float) -> Tuple[int, float, float]:
+            # Tier 2: clears all immovable pads/vias (>= +0.002 mm) AND all unlocked tracks (>= +0.001 mm)
+            # Tier 1: clears all immovable pads/vias (>= +0.002 mm), leaving <= 0.035 mm nudge for _nudge_segments_clear_of_via_holes
+            # Tier 0: fallback maximizing worst immovable margin
+            if fw >= 0.002 and uw >= 0.001:
+                return (2, min(fw, uw), fw)
+            if fw >= 0.002 and uw >= -0.038:
+                return (1, uw, fw)
+            return (0, min(fw, uw), fw)
+
+        cur_fw, cur_uw, cur_pv = _eval_at(vx0, vy0)
+        if min(cur_fw, cur_uw) >= 0.003:
+            continue
+
+        min_cand_fw = 0.002 if cur_fw >= 0.002 else cur_fw - 1e-4
+        min_cand_pv = 0.002 if cur_pv >= 0.002 else cur_pv - 1e-4
+        best_x, best_y = vx0, vy0
+        init_sc = _score_from(cur_fw, cur_uw)
+        best_sc = init_sc
+        for k_step in range(-13, 14):
+            cx = vx0 + k_step * 0.010
+            for m_step in range(-13, 14):
+                cy = vy0 + m_step * 0.010
+                cand_fw, cand_uw, cand_pv = _eval_at(cx, cy)
+                if cand_fw < min_cand_fw or cand_pv < min_cand_pv:
+                    continue
+                sc = _score_from(cand_fw, cand_uw)
+                if sc > best_sc:
+                    best_x, best_y, best_sc = cx, cy, sc
+        cx0, cy0 = best_x, best_y
+        for k_step in range(-5, 6):
+            cx = cx0 + k_step * 0.002
+            for m_step in range(-5, 6):
+                cy = cy0 + m_step * 0.002
+                cand_fw, cand_uw, cand_pv = _eval_at(cx, cy)
+                if cand_fw < min_cand_fw or cand_pv < min_cand_pv:
+                    continue
+                sc = _score_from(cand_fw, cand_uw)
+                if sc > best_sc:
+                    best_x, best_y, best_sc = cx, cy, sc
+
+        new_pos = Point2D(round(best_x, 5), round(best_y, 5))
+        new_fw, _, new_pv = _eval_at(new_pos.x, new_pos.y)
+        if (
+            new_pos.distance_to(v.pos) > 1e-4
+            and best_sc > init_sc
+            and new_fw >= (0.002 if cur_fw >= 0.002 else cur_fw)
+            and new_pv >= (0.002 if cur_pv >= 0.002 else cur_pv)
+        ):
+            via_shifts.append((v.net_id, v.pos, new_pos))
+            updated_vias[idx_v] = Via(
+                net_id=v.net_id,
+                pos=new_pos,
+                pad_mm=v.pad_mm,
+                drill_mm=v.drill_mm,
+                layers=v.layers,
+                role=v.role,
+            )
+
+    if not via_shifts:
+        return cur_segs, updated_vias
+
+    # Split any interior pass-through segment at old via center so T-junction vias never detach
+    shifts_by_net: Dict[int, List[Tuple[Point2D, Point2D]]] = defaultdict(list)
+    for nid_v, old_p, new_p in via_shifts:
+        shifts_by_net[nid_v].append((old_p, new_p))
+
+    split_segs: List[TraceSegment] = []
+    for s in cur_segs:
+        net_sh = shifts_by_net.get(s.net_id)
+        if not net_sh or s.layer not in sig_set or s.net_id in locked_set:
+            split_segs.append(s)
+            continue
+        dx_s, dy_s = s.end.x - s.start.x, s.end.y - s.start.y
+        l2_s = dx_s * dx_s + dy_s * dy_s
+        if l2_s <= 1e-10:
+            continue
+        cuts: List[Tuple[float, Point2D]] = []
+        for old_p, _new_p in net_sh:
+            if s.start.distance_to(old_p) < 0.015 or s.end.distance_to(old_p) < 0.015:
+                continue
+            if _point_seg_dist(old_p.x, old_p.y, s.start.x, s.start.y, s.end.x, s.end.y) < 0.015:
+                t = ((old_p.x - s.start.x) * dx_s + (old_p.y - s.start.y) * dy_s) / l2_s
+                if 1e-4 < t < 1.0 - 1e-4:
+                    cuts.append((t, old_p))
+        if not cuts:
+            split_segs.append(s)
+        else:
+            cuts.sort(key=lambda it: it[0])
+            pts_c = [s.start] + [pt for _, pt in cuts] + [s.end]
+            for pa, pb in zip(pts_c, pts_c[1:]):
+                if pa.distance_to(pb) >= 1e-4:
+                    split_segs.append(
+                        TraceSegment(s.net_id, s.layer, pa, pb, s.width_mm, is_neckdown=s.is_neckdown, is_meander=s.is_meander)
+                    )
+
+    all_check_vias = list(support_vias) + list(updated_vias)
+
+    def _score_cand_chain(chain: Sequence[TraceSegment]) -> float:
+        worst_c = 99.0
+        for csg in chain:
+            chw = min(0.5 * csg.width_mm, min_neck_r)
+            cls = LineString([(csg.start.x, csg.start.y), (csg.end.x, csg.end.y)])
+            cx0, cx1 = min(csg.start.x, csg.end.x) - 0.9, max(csg.start.x, csg.end.x) + 0.9
+            cy0, cy1 = min(csg.start.y, csg.end.y) - 0.9, max(csg.start.y, csg.end.y) + 0.9
+            for pad, _ic, _pr, pgeom, pb, _ip, _pdr in pad_records:
+                if pad.net_id == csg.net_id or (csg.layer not in pad.layers and "*.Cu" not in pad.layers):
+                    continue
+                if pb[2] < cx0 or pb[0] > cx1 or pb[3] < cy0 or pb[1] > cy1:
+                    continue
+                worst_c = min(worst_c, float(cls.distance(pgeom)) - chw - min_clr)
+            for ov in all_check_vias:
+                if ov.net_id == csg.net_id:
+                    continue
+                if ov.pos.x < cx0 or ov.pos.x > cx1 or ov.pos.y < cy0 or ov.pos.y > cy1:
+                    continue
+                d_v = _point_seg_dist(ov.pos.x, ov.pos.y, csg.start.x, csg.start.y, csg.end.x, csg.end.y)
+                worst_c = min(worst_c, d_v - chw - max(0.5 * ov.pad_mm + min_clr, 0.5 * ov.drill_mm + min_hole))
+        return worst_c
+
+    def _octilinear_reanchor(p_from: Point2D, p_to: Point2D, nid: int, lyr: str, w: float) -> List[TraceSegment]:
+        dx, dy = p_to.x - p_from.x, p_to.y - p_from.y
+        adx, ady = abs(dx), abs(dy)
+        if math.hypot(dx, dy) < 1e-5:
+            return []
+        w_eff = min(w, 2.0 * min_neck_r)
+        if adx < 1e-4 or ady < 1e-4 or abs(adx - ady) < 1e-4 or min(adx, ady) < 0.013:
+            return [TraceSegment(nid, lyr, p_from, p_to, w_eff, is_neckdown=True)]
+        diag = min(adx, ady)
+        sx = 1.0 if dx >= 0 else -1.0
+        sy = 1.0 if dy >= 0 else -1.0
+        mid1 = Point2D(round(p_from.x + sx * diag, 5), round(p_from.y + sy * diag, 5))
+        mid2 = Point2D(round(p_to.x - sx * diag, 5), round(p_to.y - sy * diag, 5))
+        c1 = [
+            TraceSegment(nid, lyr, a, b, w_eff, is_neckdown=True)
+            for a, b in ((p_from, mid1), (mid1, p_to))
+            if a.distance_to(b) >= 1e-4
+        ]
+        c2 = [
+            TraceSegment(nid, lyr, a, b, w_eff, is_neckdown=True)
+            for a, b in ((p_from, mid2), (mid2, p_to))
+            if a.distance_to(b) >= 1e-4
+        ]
+        return c1 if _score_cand_chain(c1) >= _score_cand_chain(c2) else c2
+
+    reanchored: List[TraceSegment] = []
+    for s in split_segs:
+        net_sh = shifts_by_net.get(s.net_id)
+        if not net_sh or s.layer not in sig_set or s.net_id in locked_set:
+            reanchored.append(s)
+            continue
+        new_s, new_e = s.start, s.end
+        for old_p, new_p in net_sh:
+            if new_s.distance_to(old_p) < 0.015:
+                new_s = new_p
+            if new_e.distance_to(old_p) < 0.015:
+                new_e = new_p
+        if new_s == s.start and new_e == s.end:
+            reanchored.append(s)
+        else:
+            reanchored.extend(_octilinear_reanchor(new_s, new_e, s.net_id, s.layer, s.width_mm))
+
+    return _deduplicate_segments(reanchored), updated_vias
+
+
+def _nudge_segments_clear_of_foreign_pads(
+    segments: Sequence[TraceSegment],
+    vias: Sequence[Via],
+    board: BoardModel,
+    xcfg: XPConfig,
+    *,
+    locked_net_ids: Optional[Set[int]] = None,
+) -> List[TraceSegment]:
+    """Micro-nudge or octilinear-bypass any unlocked segment grazing a foreign pad (< min_clr + 0.0015 mm).
+
+    100% no-op on boards whose segments already satisfy ``>= min_clr + 0.0015 mm`` pad clearance,
+    while centering 0.10 mm-grid BGA escape & channel segments onto off-grid BGA channel midpoints.
+    """
+    locked_set = locked_net_ids or set()
+    segs = list(segments)
+    if not segs:
+        return segs
+
+    all_vias = list(board.vias) + list(vias)
+    pads_with_rot = _iter_board_pads_with_rot(board)
+    pad_geoms = [_pad_exact_geometry(p, frot) for p, frot in pads_with_rot]
+    pad_bounds = [g.bounds for g in pad_geoms]
+    trigger_clr = xcfg.min_clearance_mm + 0.0004
+    min_clr = xcfg.min_clearance_mm + 0.0018
+    min_hole = xcfg.min_via_hole_clearance_mm + 0.0020
+    min_w = max(0.090, min(xcfg.dram_neck_width_mm, xcfg.u1_neck_width_mm))
+
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
+
+    same_net_anchors: Dict[Tuple[int, str], List[Point2D]] = defaultdict(list)
+    for pad, _ in pads_with_rot:
+        fp_lyr = board.footprints[pad.footprint_ref].layer if pad.footprint_ref in board.footprints else "F.Cu"
+        for lyr in sig_layers:
+            if lyr in pad.layers or "*.Cu" in pad.layers or lyr == fp_lyr:
+                same_net_anchors[(pad.net_id, lyr)].append(pad.pos)
+    for v in all_vias:
+        for lyr in sig_layers:
+            same_net_anchors[(v.net_id, lyr)].append(v.pos)
+
+    def _vk(pt: Point2D) -> Tuple[int, int]:
+        return (int(round(pt.x * 1000)), int(round(pt.y * 1000)))
+
+    def _is_pin_or_via(nid: int, lyr: str, pt: Point2D) -> bool:
+        return any(pt.distance_to(ap) <= 0.014 for ap in same_net_anchors.get((nid, lyr), ()))
+
+    def _is_true_anchor(nid: int, lyr: str, pt: Point2D) -> bool:
+        if _is_pin_or_via(nid, lyr, pt):
+            return True
+        # Protect interior T-junction taps onto colinear fly-by trunks from detaching
+        for osg in segs:
+            if osg.net_id != nid or osg.layer != lyr:
+                continue
+            if osg.start.distance_to(pt) <= 0.014 or osg.end.distance_to(pt) <= 0.014:
+                continue
+            if _point_seg_dist(pt.x, pt.y, osg.start.x, osg.start.y, osg.end.x, osg.end.y) <= 0.025:
+                return True
+        return False
+
+    for _pass in range(8):
+        dirty_nets: Set[int] = set()
+        extra_tail: List[TraceSegment] = []
+        moved_any = False
+        n_base = len(segs)
+        for idx in range(n_base):
+            s = segs[idx]
+            if s.net_id in dirty_nets or s.layer not in sig_set or s.net_id in locked_set or s.length_mm < 1e-4:
+                continue
+            cur_s = segs[idx]
+            hw = 0.5 * cur_s.width_mm
+            ls_cur = LineString([(cur_s.start.x, cur_s.start.y), (cur_s.end.x, cur_s.end.y)])
+            sx0, sx1 = min(cur_s.start.x, cur_s.end.x), max(cur_s.start.x, cur_s.end.x)
+            sy0, sy1 = min(cur_s.start.y, cur_s.end.y), max(cur_s.start.y, cur_s.end.y)
+
+            hit_pad: Optional[Pad] = None
+            hit_deficit = 0.0
+            actual_gap = 99.0
+            for (pad, _), pgeom, pb in zip(pads_with_rot, pad_geoms, pad_bounds):
+                if pad.net_id == cur_s.net_id or (cur_s.layer not in pad.layers and "*.Cu" not in pad.layers):
+                    continue
+                req_trig = hw + trigger_clr
+                if pb[2] < sx0 - req_trig or pb[0] > sx1 + req_trig or pb[3] < sy0 - req_trig or pb[1] > sy1 + req_trig:
+                    continue
+                d_edge = float(ls_cur.distance(pgeom))
+                if d_edge < req_trig - 1e-5 and (d_edge - hw) < actual_gap:
+                    actual_gap = d_edge - hw
+                    hit_deficit = (hw + min_clr) - d_edge
+                    hit_pad = pad
+            if hit_pad is None:
+                continue
+
+            # If necking down to min_w (0.090 mm) alone resolves pad clearance, neck first!
+            if cur_s.width_mm > min_w + 1e-4 and (0.5 * cur_s.width_mm - 0.5 * min_w) >= hit_deficit - 1e-5:
+                segs[idx] = TraceSegment(
+                    cur_s.net_id, cur_s.layer, cur_s.start, cur_s.end, min_w,
+                    is_neckdown=True, is_meander=cur_s.is_meander,
+                )
+                dirty_nets.add(cur_s.net_id)
+                moved_any = True
+                continue
+
+            if cur_s.width_mm > min_w + 1e-4:
+                cur_s = TraceSegment(
+                    cur_s.net_id, cur_s.layer, cur_s.start, cur_s.end, min_w,
+                    is_neckdown=True, is_meander=cur_s.is_meander,
+                )
+                segs[idx] = cur_s
+                hw = 0.5 * min_w
+                hit_deficit = max(0.002, hit_deficit - 0.5 * (s.width_mm - min_w))
+
+            sdx, sdy = cur_s.end.x - cur_s.start.x, cur_s.end.y - cur_s.start.y
+            slen = math.hypot(sdx, sdy)
+            if slen < 1e-5:
+                continue
+            nx, ny = -sdy / slen, sdx / slen
+            mx, my = 0.5 * (cur_s.start.x + cur_s.end.x), 0.5 * (cur_s.start.y + cur_s.end.y)
+            if (mx - hit_pad.pos.x) * nx + (my - hit_pad.pos.y) * ny < 0.0:
+                nx, ny = -nx, -ny
+
+            # Outward directions: perpendicular, radial from hit_pad, and cardinal X/Y channel slides!
+            t_cl = max(0.0, min(1.0, ((hit_pad.pos.x - cur_s.start.x) * sdx + (hit_pad.pos.y - cur_s.start.y) * sdy) / (slen * slen)))
+            cpx, cpy = cur_s.start.x + t_cl * sdx, cur_s.start.y + t_cl * sdy
+            rdx, rdy = cpx - hit_pad.pos.x, cpy - hit_pad.pos.y
+            rlen = math.hypot(rdx, rdy)
+            dirs = [(nx, ny)]
+            if rlen > 1e-5:
+                rx, ry = rdx / rlen, rdy / rlen
+                if abs(rx - nx) > 0.08 or abs(ry - ny) > 0.08:
+                    dirs.append((rx, ry))
+            for cx_d, cy_d in ((1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)):
+                if (cx_d * nx + cy_d * ny) > 0.25 and all(abs(cx_d - dx0) > 0.08 or abs(cy_d - dy0) > 0.08 for dx0, dy0 in dirs):
+                    dirs.append((cx_d, cy_d))
+
+            free_start = not _is_true_anchor(cur_s.net_id, cur_s.layer, cur_s.start)
+            free_end = not _is_true_anchor(cur_s.net_id, cur_s.layer, cur_s.end)
+            inc_start = [
+                (si_o, is_st)
+                for si_o in range(n_base)
+                if segs[si_o].net_id == cur_s.net_id and segs[si_o].layer == cur_s.layer
+                for is_st, ept in ((True, segs[si_o].start), (False, segs[si_o].end))
+                if ept.distance_to(cur_s.start) <= 0.008 and not _is_pin_or_via(cur_s.net_id, cur_s.layer, ept)
+            ]
+            inc_end = [
+                (si_o, is_st)
+                for si_o in range(n_base)
+                if segs[si_o].net_id == cur_s.net_id and segs[si_o].layer == cur_s.layer
+                for is_st, ept in ((True, segs[si_o].start), (False, segs[si_o].end))
+                if ept.distance_to(cur_s.end) <= 0.008 and not _is_pin_or_via(cur_s.net_id, cur_s.layer, ept)
+            ]
+            if any(segs[si_o].net_id in dirty_nets for si_o, _ in inc_start + inc_end):
+                continue
+
+            shift_modes: List[Tuple[bool, bool]] = []
+            if free_start and free_end:
+                shift_modes.append((True, True))
+            if free_start:
+                shift_modes.append((True, False))
+            if free_end:
+                shift_modes.append((False, True))
+
+            def _cand_margin(
+                cand_list: Sequence[TraceSegment],
+                ignore_indices: Set[int],
+                *,
+                pad_floor_cutoff: float = -0.0001,
+                clr_override: Optional[float] = None,
+                hole_override: Optional[float] = None,
+            ) -> float:
+                eff_clr = min_clr if clr_override is None else clr_override
+                eff_hole = min_hole if hole_override is None else hole_override
+                worst_m = 99.0
+                for c_sg in cand_list:
+                    if c_sg.length_mm < 0.015:
+                        return -99.0
+                    chw = 0.5 * c_sg.width_mm
+                    cls = LineString([(c_sg.start.x, c_sg.start.y), (c_sg.end.x, c_sg.end.y)])
+                    cx0, cx1 = min(c_sg.start.x, c_sg.end.x), max(c_sg.start.x, c_sg.end.x)
+                    cy0, cy1 = min(c_sg.start.y, c_sg.end.y), max(c_sg.start.y, c_sg.end.y)
+                    for ov in all_vias:
+                        if ov.net_id == c_sg.net_id:
+                            continue
+                        req_v = chw + max(0.5 * ov.drill_mm + eff_hole, 0.5 * ov.pad_mm + eff_clr)
+                        if ov.pos.x < cx0 - req_v - 0.1 or ov.pos.x > cx1 + req_v + 0.1 or ov.pos.y < cy0 - req_v - 0.1 or ov.pos.y > cy1 + req_v + 0.1:
+                            continue
+                        m_v = _point_seg_dist(ov.pos.x, ov.pos.y, c_sg.start.x, c_sg.start.y, c_sg.end.x, c_sg.end.y) - req_v
+                        if m_v < -0.0001:
+                            return -99.0
+                        worst_m = min(worst_m, m_v)
+                    for (pad_o, _), pgeom_o, pb_o in zip(pads_with_rot, pad_geoms, pad_bounds):
+                        if pad_o.net_id == c_sg.net_id or (c_sg.layer not in pad_o.layers and "*.Cu" not in pad_o.layers):
+                            continue
+                        req_p = chw + eff_clr
+                        if pb_o[2] < cx0 - req_p - 0.1 or pb_o[0] > cx1 + req_p + 0.1 or pb_o[3] < cy0 - req_p - 0.1 or pb_o[1] > cy1 + req_p + 0.1:
+                            continue
+                        m_p = float(cls.distance(pgeom_o)) - req_p
+                        if m_p < pad_floor_cutoff:
+                            return -99.0
+                        worst_m = min(worst_m, m_p)
+                    for o_idx, o_sg in enumerate(segs):
+                        if o_idx in ignore_indices or o_sg.layer != c_sg.layer or o_sg.net_id == c_sg.net_id or o_sg.length_mm < 1e-4:
+                            continue
+                        eff_ohw = (0.5 * o_sg.width_mm) if (o_sg.net_id in locked_set) else min(0.5 * o_sg.width_mm, 0.5 * min_w)
+                        req_t = chw + eff_ohw + eff_clr
+                        if (
+                            cx1 < min(o_sg.start.x, o_sg.end.x) - req_t - 0.1
+                            or cx0 > max(o_sg.start.x, o_sg.end.x) + req_t + 0.1
+                            or cy1 < min(o_sg.start.y, o_sg.end.y) - req_t - 0.1
+                            or cy0 > max(o_sg.start.y, o_sg.end.y) + req_t + 0.1
+                        ):
+                            continue
+                        m_t = float(cls.distance(LineString([(o_sg.start.x, o_sg.start.y), (o_sg.end.x, o_sg.end.y)]))) - req_t
+                        if m_t < -0.0001:
+                            return -99.0
+                        worst_m = min(worst_m, m_t)
+                    for o_sg in extra_tail:
+                        if o_sg.layer != c_sg.layer or o_sg.net_id == c_sg.net_id or o_sg.length_mm < 1e-4:
+                            continue
+                        eff_ohw = (0.5 * o_sg.width_mm) if (o_sg.net_id in locked_set) else min(0.5 * o_sg.width_mm, 0.5 * min_w)
+                        req_t = chw + eff_ohw + eff_clr
+                        m_t = float(cls.distance(LineString([(o_sg.start.x, o_sg.start.y), (o_sg.end.x, o_sg.end.y)]))) - req_t
+                        if m_t < -0.0001:
+                            return -99.0
+                        worst_m = min(worst_m, m_t)
+                return worst_m
+
+            def _build_aff(mv_s: bool, mv_e: bool, ddx: float, ddy: float) -> Dict[int, TraceSegment]:
+                aff_loc: Dict[int, TraceSegment] = {}
+                new_s_pt = Point2D(round(cur_s.start.x + ddx, 5), round(cur_s.start.y + ddy, 5)) if mv_s else cur_s.start
+                new_e_pt = Point2D(round(cur_s.end.x + ddx, 5), round(cur_s.end.y + ddy, 5)) if mv_e else cur_s.end
+                if mv_s:
+                    for si_inc, is_st in inc_start:
+                        base_sg = aff_loc.get(si_inc, segs[si_inc])
+                        aff_loc[si_inc] = TraceSegment(
+                            base_sg.net_id,
+                            base_sg.layer,
+                            new_s_pt if is_st else base_sg.start,
+                            base_sg.end if is_st else new_s_pt,
+                            min(base_sg.width_mm, min_w),
+                            is_neckdown=True,
+                            is_meander=base_sg.is_meander,
+                        )
+                if mv_e:
+                    for si_inc, is_st in inc_end:
+                        base_sg = aff_loc.get(si_inc, segs[si_inc])
+                        aff_loc[si_inc] = TraceSegment(
+                            base_sg.net_id,
+                            base_sg.layer,
+                            new_e_pt if is_st else base_sg.start,
+                            base_sg.end if is_st else new_e_pt,
+                            min(base_sg.width_mm, min_w),
+                            is_neckdown=True,
+                            is_meander=base_sg.is_meander,
+                        )
+                return aff_loc
+
+            best_aff: Optional[Dict[int, TraceSegment]] = None
+            best_aff_m = -1.0
+            for clr_1d, hole_1d, deltas_1d in (
+                (min_clr, min_hole, (0.002, 0.006, 0.011, 0.018, 0.028, 0.042, 0.058)),
+                (
+                    xcfg.min_clearance_mm + 0.0005,
+                    xcfg.min_via_hole_clearance_mm + 0.0005,
+                    (-0.0012, -0.0006, 0.0, 0.0006, 0.0012, 0.0022, 0.004, 0.008, 0.014, 0.022),
+                ),
+            ):
+                for mv_s, mv_e in shift_modes:
+                    for ux, uy in dirs:
+                        proj_scale = max(0.35, ux * nx + uy * ny)
+                        req_step = hit_deficit / proj_scale
+                        for delta_s in deltas_1d:
+                            step = req_step + delta_s
+                            if step <= 0.0005 or step > 0.135:
+                                continue
+                            aff = _build_aff(mv_s, mv_e, ux * step, uy * step)
+                            if idx not in aff:
+                                continue
+                            cm = _cand_margin(list(aff.values()), set(aff.keys()), clr_override=clr_1d, hole_override=hole_1d)
+                            if cm >= 0.0 and cm > best_aff_m:
+                                best_aff_m = cm
+                                best_aff = aff
+                    if best_aff is not None:
+                        break
+                if best_aff is not None:
+                    break
+
+            # 2D elbow lattice search when 1D shift is pinched between two BGA pads (e.g. channel + 45-deg turn)
+            if best_aff is None and shift_modes:
+                for clr_try, hole_try in (
+                    (min_clr, min_hole),
+                    (xcfg.min_clearance_mm + 0.0006, xcfg.min_via_hole_clearance_mm + 0.0006),
+                ):
+                    for mv_s, mv_e in shift_modes:
+                        base_aff = _build_aff(mv_s, mv_e, 0.0, 0.0)
+                        if idx not in base_aff:
+                            continue
+                        best_ddx, best_ddy = 0.0, 0.0
+                        found_clean = False
+                        for kx in range(-7, 8):
+                            ddx = kx * 0.020
+                            for ky in range(-7, 8):
+                                ddy = ky * 0.020
+                                if kx == 0 and ky == 0:
+                                    continue
+                                aff = _build_aff(mv_s, mv_e, ddx, ddy)
+                                cm = _cand_margin(list(aff.values()), set(aff.keys()), clr_override=clr_try, hole_override=hole_try)
+                                if cm >= 0.0 and cm > best_aff_m:
+                                    best_aff_m = cm
+                                    best_aff = aff
+                                    best_ddx, best_ddy = ddx, ddy
+                                    found_clean = True
+                        if found_clean:
+                            for fx_k in (-3, -2, -1, 0, 1, 2, 3):
+                                for fy_k in (-3, -2, -1, 0, 1, 2, 3):
+                                    if fx_k == 0 and fy_k == 0:
+                                        continue
+                                    aff = _build_aff(mv_s, mv_e, best_ddx + fx_k * 0.003, best_ddy + fy_k * 0.003)
+                                    cm = _cand_margin(list(aff.values()), set(aff.keys()), clr_override=clr_try, hole_override=hole_try)
+                                    if cm > best_aff_m:
+                                        best_aff_m = cm
+                                        best_aff = aff
+                            break
+                    if best_aff is not None:
+                        break
+
+                # Compact Joint 2-endpoint 2D solve (+/-0.18 mm, 8 best start candidates x 11x11 end grid)
+                if best_aff is None and free_start and free_end:
+                    inc_s_only = [(si_o, is_st) for si_o, is_st in inc_start if si_o != idx]
+                    s_cands: List[Tuple[float, float, float]] = []
+                    d0_pad = cur_s.start.distance_to(hit_pad.pos)
+                    tight_clr = xcfg.min_clearance_mm + 0.0006
+                    tight_hole = xcfg.min_via_hole_clearance_mm + 0.0006
+                    for kx in range(-5, 6):
+                        ddx1 = kx * 0.032
+                        for ky in range(-5, 6):
+                            ddy1 = ky * 0.032
+                            ns1 = Point2D(round(cur_s.start.x + ddx1, 5), round(cur_s.start.y + ddy1, 5))
+                            s_list = [
+                                TraceSegment(
+                                    segs[si_o].net_id, segs[si_o].layer,
+                                    ns1 if is_st else segs[si_o].start,
+                                    segs[si_o].end if is_st else ns1,
+                                    min(segs[si_o].width_mm, min_w),
+                                    is_neckdown=True, is_meander=segs[si_o].is_meander,
+                                )
+                                for si_o, is_st in inc_s_only
+                            ]
+                            sm = 0.05 if not s_list else _cand_margin(
+                                s_list, {si_o for si_o, _ in inc_s_only} | {idx},
+                                clr_override=tight_clr, hole_override=tight_hole,
+                            )
+                            if sm >= 0.0:
+                                pad_gain = ns1.distance_to(hit_pad.pos) - d0_pad + 0.5 * (ddx1 * nx + ddy1 * ny)
+                                s_cands.append((pad_gain + 0.25 * min(sm, 0.05), ddx1, ddy1))
+                    s_cands.sort(key=lambda it: -it[0])
+                    for _sc_s, ddx1, ddy1 in s_cands[:8]:
+                        ns1 = Point2D(round(cur_s.start.x + ddx1, 5), round(cur_s.start.y + ddy1, 5))
+                        for kx2 in range(-5, 6):
+                            ddx2 = kx2 * 0.032
+                            for ky2 in range(-5, 6):
+                                ddy2 = ky2 * 0.032
+                                ne2 = Point2D(round(cur_s.end.x + ddx2, 5), round(cur_s.end.y + ddy2, 5))
+                                aff_j: Dict[int, TraceSegment] = {}
+                                for si_o, is_st in inc_start:
+                                    bsg = aff_j.get(si_o, segs[si_o])
+                                    aff_j[si_o] = TraceSegment(
+                                        bsg.net_id, bsg.layer,
+                                        ns1 if is_st else bsg.start,
+                                        bsg.end if is_st else ns1,
+                                        min(bsg.width_mm, min_w),
+                                        is_neckdown=True, is_meander=bsg.is_meander,
+                                    )
+                                for si_o, is_st in inc_end:
+                                    bsg = aff_j.get(si_o, segs[si_o])
+                                    aff_j[si_o] = TraceSegment(
+                                        bsg.net_id, bsg.layer,
+                                        ne2 if is_st else bsg.start,
+                                        bsg.end if is_st else ne2,
+                                        min(bsg.width_mm, min_w),
+                                        is_neckdown=True, is_meander=bsg.is_meander,
+                                    )
+                                if idx not in aff_j:
+                                    continue
+                                cm = _cand_margin(list(aff_j.values()), set(aff_j.keys()), clr_override=tight_clr, hole_override=tight_hole)
+                                if cm >= 0.0 and cm > best_aff_m:
+                                    best_aff_m = cm
+                                    best_aff = aff_j
+                        if best_aff is not None:
+                            break
+
+            if best_aff is not None:
+                for si_inc, new_sg in best_aff.items():
+                    segs[si_inc] = new_sg
+                dirty_nets.add(cur_s.net_id)
+                moved_any = True
+                continue
+
+            # Fallback 0: 2-hop / 3-hop chain octilinear re-knee (e.g. early 45-deg turn cutting a BGA pad corner
+            # before entering the net's own adjacent BGA pad -> re-knee through exact quad center!)
+            applied = False
+            chain_trials: List[Tuple[Point2D, Point2D, Set[int]]] = []
+            prev_only = [(si_o, is_st) for si_o, is_st in inc_start if si_o != idx] if free_start else []
+            next_only = [(si_o, is_st) for si_o, is_st in inc_end if si_o != idx] if free_end else []
+            p_prev_pt: Optional[Point2D] = None
+            prev_si = -1
+            if len(prev_only) == 1:
+                prev_si, prev_is_st = prev_only[0]
+                p_prev_pt = segs[prev_si].end if prev_is_st else segs[prev_si].start
+                chain_trials.append((p_prev_pt, cur_s.end, {prev_si, idx}))
+            p_next_pt: Optional[Point2D] = None
+            next_si = -1
+            if len(next_only) == 1:
+                next_si, next_is_st = next_only[0]
+                p_next_pt = segs[next_si].end if next_is_st else segs[next_si].start
+                chain_trials.append((cur_s.start, p_next_pt, {idx, next_si}))
+            if p_prev_pt is not None and p_next_pt is not None and prev_si != next_si:
+                chain_trials.insert(0, (p_prev_pt, p_next_pt, {prev_si, idx, next_si}))
+
+            for pa_c, pb_c, rem_set in chain_trials:
+                cdx, cdy = pb_c.x - pa_c.x, pb_c.y - pa_c.y
+                cadx, cady = abs(cdx), abs(cdy)
+                if math.hypot(cdx, cdy) < 0.05 or math.hypot(cdx, cdy) > 2.40:
+                    continue
+                cand_knees: List[List[Point2D]] = [[pa_c, pb_c]]
+                if cadx > 0.015 and cady > 0.015:
+                    cdiag = min(cadx, cady)
+                    csx = 1.0 if cdx >= 0 else -1.0
+                    csy = 1.0 if cdy >= 0 else -1.0
+                    ck1 = Point2D(round(pa_c.x + csx * cdiag, 5), round(pa_c.y + csy * cdiag, 5))
+                    ck2 = Point2D(round(pb_c.x - csx * cdiag, 5), round(pb_c.y - csy * cdiag, 5))
+                    for base_k in (ck1, ck2):
+                        for jx in (0.0, -0.025, 0.025, -0.050, 0.050):
+                            for jy in (0.0, -0.025, 0.025, -0.050, 0.050):
+                                cand_knees.append([pa_c, Point2D(round(base_k.x + jx, 5), round(base_k.y + jy, 5)), pb_c])
+                best_chain_segs: Optional[List[TraceSegment]] = None
+                best_chain_m = -1.0
+                for pts_ck in cand_knees:
+                    ck_segs = [
+                        TraceSegment(cur_s.net_id, cur_s.layer, a_p, b_p, min_w, is_neckdown=True, is_meander=cur_s.is_meander)
+                        for a_p, b_p in zip(pts_ck, pts_ck[1:])
+                        if a_p.distance_to(b_p) >= 0.016
+                    ]
+                    if not ck_segs:
+                        continue
+                    cm = _cand_margin(ck_segs, rem_set)
+                    if cm >= 0.0 and cm > best_chain_m:
+                        best_chain_m = cm
+                        best_chain_segs = ck_segs
+                if best_chain_segs is not None:
+                    rem_sorted = sorted(rem_set)
+                    segs[rem_sorted[0]] = best_chain_segs[0]
+                    for r_drop in rem_sorted[1:]:
+                        # Zero-length placeholder dropped by _deduplicate_segments at end
+                        segs[r_drop] = TraceSegment(cur_s.net_id, cur_s.layer, pa_c, pa_c, min_w)
+                    extra_tail.extend(best_chain_segs[1:])
+                    dirty_nets.add(cur_s.net_id)
+                    moved_any = True
+                    applied = True
+                    break
+
+            if applied:
+                continue
+
+            # Fallback 0.5: 1-hop unlocked neighbor track micro-plow across ALL outward dirs (including cardinal
+            # channel slides like DDR_A11/DDR_A6 and DDR_DQ19/DDR_DQ17 inside a 4-ball BGA quad!), moving ONLY
+            # the colliding vertices of blk_nid so far channel vertices stay centered!
+            if shift_modes:
+                tight_clr = xcfg.min_clearance_mm + 0.0003
+                tight_hole = xcfg.min_via_hole_clearance_mm + 0.0004
+                plow_vecs: List[Tuple[float, float]] = []
+                for ux_p, uy_p in dirs:
+                    ps = max(0.35, ux_p * nx + uy_p * ny)
+                    rs = hit_deficit / ps
+                    for ds_p in (0.004, 0.015, 0.030, 0.050, 0.075, 0.105, 0.140):
+                        st_p = rs + ds_p
+                        if st_p <= 0.240:
+                            for orth_off in (0.0, -0.006, 0.006, -0.016, 0.016, -0.026, 0.026):
+                                plow_vecs.append((ux_p * st_p - orth_off * uy_p, uy_p * st_p + orth_off * ux_p))
+                for mv_s, mv_e in shift_modes:
+                    for ddx_c, ddy_c in plow_vecs:
+                        aff_c = _build_aff(mv_s, mv_e, ddx_c, ddy_c)
+                        if idx not in aff_c:
+                            continue
+                        pads_vias_ok = True
+                        blocking_indices: List[int] = []
+                        for c_sg in aff_c.values():
+                            if c_sg.length_mm < 0.015:
+                                pads_vias_ok = False
+                                break
+                            chw = 0.5 * c_sg.width_mm
+                            cls = LineString([(c_sg.start.x, c_sg.start.y), (c_sg.end.x, c_sg.end.y)])
+                            for ov in all_vias:
+                                if ov.net_id != c_sg.net_id and _point_seg_dist(ov.pos.x, ov.pos.y, c_sg.start.x, c_sg.start.y, c_sg.end.x, c_sg.end.y) < chw + max(0.5 * ov.drill_mm + tight_hole, 0.5 * ov.pad_mm + tight_clr) - 1e-4:
+                                    pads_vias_ok = False
+                                    break
+                            if not pads_vias_ok:
+                                break
+                            for (pad_o, _), pgeom_o, pb_o in zip(pads_with_rot, pad_geoms, pad_bounds):
+                                if pad_o.net_id == c_sg.net_id or (c_sg.layer not in pad_o.layers and "*.Cu" not in pad_o.layers):
+                                    continue
+                                if pb_o[2] < min(c_sg.start.x, c_sg.end.x) - 0.3 or pb_o[0] > max(c_sg.start.x, c_sg.end.x) + 0.3 or pb_o[3] < min(c_sg.start.y, c_sg.end.y) - 0.3 or pb_o[1] > max(c_sg.start.y, c_sg.end.y) + 0.3:
+                                    continue
+                                if float(cls.distance(pgeom_o)) < chw + tight_clr - 1e-4:
+                                    pads_vias_ok = False
+                                    break
+                            if not pads_vias_ok:
+                                break
+                            for o_idx, o_sg in enumerate(segs):
+                                if o_idx in aff_c or o_sg.layer != c_sg.layer or o_sg.net_id == c_sg.net_id or o_sg.length_mm < 1e-4:
+                                    continue
+                                eff_ohw = (0.5 * o_sg.width_mm) if (o_sg.net_id in locked_set) else min(0.5 * o_sg.width_mm, 0.5 * min_w)
+                                req_t = chw + eff_ohw + tight_clr
+                                if (
+                                    max(c_sg.start.x, c_sg.end.x) < min(o_sg.start.x, o_sg.end.x) - req_t
+                                    or min(c_sg.start.x, c_sg.end.x) > max(o_sg.start.x, o_sg.end.x) + req_t
+                                    or max(c_sg.start.y, c_sg.end.y) < min(o_sg.start.y, o_sg.end.y) - req_t
+                                    or min(c_sg.start.y, c_sg.end.y) > max(o_sg.start.y, o_sg.end.y) + req_t
+                                ):
+                                    continue
+                                if float(cls.distance(LineString([(o_sg.start.x, o_sg.start.y), (o_sg.end.x, o_sg.end.y)]))) < req_t - 1e-4:
+                                    if o_sg.net_id in locked_set or o_sg.net_id in dirty_nets:
+                                        pads_vias_ok = False
+                                        break
+                                    blocking_indices.append(o_idx)
+                            if not pads_vias_ok:
+                                break
+                        if not pads_vias_ok or not blocking_indices:
+                            continue
+                        blk_nets = {segs[bi].net_id for bi in blocking_indices}
+                        if len(blk_nets) != 1:
+                            continue
+                        blk_nid = next(iter(blk_nets))
+                        cand_blk_pts: List[Point2D] = []
+                        for bi in set(blocking_indices):
+                            for bpt in (segs[bi].start, segs[bi].end):
+                                if not _is_true_anchor(blk_nid, cur_s.layer, bpt) and all(bpt.distance_to(ep0) > 0.008 for ep0 in cand_blk_pts):
+                                    cand_blk_pts.append(bpt)
+                        if not cand_blk_pts:
+                            continue
+                        blk_set = set(blocking_indices)
+                        for b_ux, b_uy in dirs:
+                            for p_step in (0.020, 0.038, 0.060, 0.085, 0.115):
+                                active_blk_pts: List[Point2D] = []
+                                for bpt in cand_blk_pts:
+                                    bpt_new = Point2D(round(bpt.x + b_ux * p_step, 5), round(bpt.y + b_uy * p_step, 5))
+                                    bpt_ok = True
+                                    for si_nb in range(n_base):
+                                        if si_nb in blk_set:
+                                            continue
+                                        nbsg = segs[si_nb]
+                                        if nbsg.net_id != blk_nid or nbsg.layer != cur_s.layer or nbsg.length_mm < 1e-4:
+                                            continue
+                                        if nbsg.start.distance_to(bpt) <= 0.008:
+                                            t_ls = LineString([(bpt_new.x, bpt_new.y), (nbsg.end.x, nbsg.end.y)])
+                                        elif nbsg.end.distance_to(bpt) <= 0.008:
+                                            t_ls = LineString([(nbsg.start.x, nbsg.start.y), (bpt_new.x, bpt_new.y)])
+                                        else:
+                                            continue
+                                        for (pad_o, _), pgeom_o, pb_o in zip(pads_with_rot, pad_geoms, pad_bounds):
+                                            if pad_o.net_id == blk_nid or (cur_s.layer not in pad_o.layers and "*.Cu" not in pad_o.layers):
+                                                continue
+                                            if pb_o[2] < bpt_new.x - 0.6 or pb_o[0] > bpt_new.x + 0.6 or pb_o[3] < bpt_new.y - 0.6 or pb_o[1] > bpt_new.y + 0.6:
+                                                continue
+                                            if float(t_ls.distance(pgeom_o)) < 0.5 * min_w + tight_clr - 1e-4:
+                                                bpt_ok = False
+                                                break
+                                        if not bpt_ok:
+                                            break
+                                    if bpt_ok:
+                                        active_blk_pts.append(bpt)
+                                if not active_blk_pts:
+                                    continue
+                                comb_aff = dict(aff_c)
+                                for si_b in range(n_base):
+                                    bsg = segs[si_b]
+                                    if bsg.net_id != blk_nid or bsg.layer != cur_s.layer:
+                                        continue
+                                    ns_b = Point2D(round(bsg.start.x + b_ux * p_step, 5), round(bsg.start.y + b_uy * p_step, 5)) if any(bsg.start.distance_to(bp) <= 0.008 for bp in active_blk_pts) else bsg.start
+                                    ne_b = Point2D(round(bsg.end.x + b_ux * p_step, 5), round(bsg.end.y + b_uy * p_step, 5)) if any(bsg.end.distance_to(bp) <= 0.008 for bp in active_blk_pts) else bsg.end
+                                    if ns_b != bsg.start or ne_b != bsg.end:
+                                        comb_aff[si_b] = TraceSegment(
+                                            bsg.net_id, bsg.layer, ns_b, ne_b, min(bsg.width_mm, min_w),
+                                            is_neckdown=True, is_meander=bsg.is_meander,
+                                        )
+                                if _cand_margin(list(comb_aff.values()), set(comb_aff.keys()), clr_override=tight_clr, hole_override=tight_hole) >= 0.0:
+                                    cross_ok = True
+                                    cur_vals = [sg_x for sg_x in comb_aff.values() if sg_x.net_id == cur_s.net_id]
+                                    blk_vals = [sg_x for sg_x in comb_aff.values() if sg_x.net_id == blk_nid]
+                                    for sg_a in cur_vals:
+                                        lsa = LineString([(sg_a.start.x, sg_a.start.y), (sg_a.end.x, sg_a.end.y)])
+                                        for sg_b in blk_vals:
+                                            if float(lsa.distance(LineString([(sg_b.start.x, sg_b.start.y), (sg_b.end.x, sg_b.end.y)]))) < 0.5 * (sg_a.width_mm + sg_b.width_mm) + tight_clr - 1e-4:
+                                                cross_ok = False
+                                                break
+                                        if not cross_ok:
+                                            break
+                                    if cross_ok:
+                                        for si_inc, new_sg in comb_aff.items():
+                                            segs[si_inc] = new_sg
+                                        dirty_nets.add(cur_s.net_id)
+                                        dirty_nets.add(blk_nid)
+                                        moved_any = True
+                                        applied = True
+                                        break
+                            if applied:
+                                break
+                        if applied:
+                            break
+                    if applied:
+                        break
+
+            if applied:
+                continue
+
+            # Fallback 0.6: 1-hop unlocked signal-via micro-plow when cur_s is pinched between immovable
+            # hit_pad and a single unlocked signal via (e.g. VIA [DDR_A13] at 0.742 mm from Pad T2)!
+            if isinstance(vias, list) and slen >= 0.10:
+                tight_clr_v = xcfg.min_clearance_mm + 0.0005
+                tight_hole_v = xcfg.min_via_hole_clearance_mm + 0.0005
+                n_board_vias = len(board.vias)
+                via_plow_cands: List[Tuple[Dict[int, TraceSegment], List[TraceSegment]]] = []
+                tx_v, ty_v = sdx / slen, sdy / slen
+                # Prefer pinned-endpoint 135-deg octilinear trapezoid on cur_s first (zero neighbor-segment disturbance!)
+                for h_tv in (max(0.013, hit_deficit + 0.003), max(0.016, hit_deficit + 0.009), max(0.022, hit_deficit + 0.016)):
+                    if slen >= 2.0 * h_tv + 0.025:
+                        q0_tv = Point2D(round(cur_s.start.x + tx_v * h_tv + nx * h_tv, 5), round(cur_s.start.y + ty_v * h_tv + ny * h_tv, 5))
+                        q1_tv = Point2D(round(cur_s.start.x + tx_v * (slen - h_tv) + nx * h_tv, 5), round(cur_s.start.y + ty_v * (slen - h_tv) + ny * h_tv, 5))
+                        t1 = TraceSegment(cur_s.net_id, cur_s.layer, cur_s.start, q0_tv, min_w, is_neckdown=True, is_meander=cur_s.is_meander)
+                        t2 = TraceSegment(cur_s.net_id, cur_s.layer, q0_tv, q1_tv, min_w, is_neckdown=True, is_meander=cur_s.is_meander)
+                        t3 = TraceSegment(cur_s.net_id, cur_s.layer, q1_tv, cur_s.end, min_w, is_neckdown=True, is_meander=cur_s.is_meander)
+                        via_plow_cands.append(({idx: t1}, [t2, t3]))
+                for mv_s, mv_e in shift_modes:
+                    for step_cv in (hit_deficit + 0.003, hit_deficit + 0.010):
+                        aff_cv = _build_aff(mv_s, mv_e, nx * step_cv, ny * step_cv)
+                        if idx in aff_cv:
+                            via_plow_cands.append((aff_cv, []))
+
+                for aff_cv, extra_cv in via_plow_cands:
+                    cand_segs_cv = list(aff_cv.values()) + extra_cv
+                    pt_ok = True
+                    hit_sig_vi: Set[int] = set()
+                    for c_sg in cand_segs_cv:
+                        if c_sg.length_mm < 0.015:
+                            pt_ok = False
+                            break
+                        chw = 0.5 * c_sg.width_mm
+                        cls = LineString([(c_sg.start.x, c_sg.start.y), (c_sg.end.x, c_sg.end.y)])
+                        for (pad_o, _), pgeom_o, pb_o in zip(pads_with_rot, pad_geoms, pad_bounds):
+                            if pad_o.net_id == c_sg.net_id or (c_sg.layer not in pad_o.layers and "*.Cu" not in pad_o.layers):
+                                continue
+                            if pb_o[2] < min(c_sg.start.x, c_sg.end.x) - 0.3 or pb_o[0] > max(c_sg.start.x, c_sg.end.x) + 0.3 or pb_o[3] < min(c_sg.start.y, c_sg.end.y) - 0.3 or pb_o[1] > max(c_sg.start.y, c_sg.end.y) + 0.3:
+                                continue
+                            if float(cls.distance(pgeom_o)) < chw + tight_clr_v - 1e-4:
+                                pt_ok = False
+                                break
+                        if not pt_ok:
+                            break
+                        for o_idx, o_sg in enumerate(segs):
+                            if o_idx in aff_cv or o_sg.layer != c_sg.layer or o_sg.net_id == c_sg.net_id or o_sg.length_mm < 1e-4:
+                                continue
+                            eff_ohw = (0.5 * o_sg.width_mm) if (o_sg.net_id in locked_set) else min(0.5 * o_sg.width_mm, 0.5 * min_w)
+                            if float(cls.distance(LineString([(o_sg.start.x, o_sg.start.y), (o_sg.end.x, o_sg.end.y)]))) < chw + eff_ohw + tight_clr_v - 1e-4:
+                                pt_ok = False
+                                break
+                        if not pt_ok:
+                            break
+                        for idx_av, ov in enumerate(all_vias):
+                            if ov.net_id == c_sg.net_id:
+                                continue
+                            req_v = chw + max(0.5 * ov.drill_mm + tight_hole_v, 0.5 * ov.pad_mm + tight_clr_v)
+                            if _point_seg_dist(ov.pos.x, ov.pos.y, c_sg.start.x, c_sg.start.y, c_sg.end.x, c_sg.end.y) < req_v - 1e-4:
+                                if idx_av < n_board_vias or ov.net_id in locked_set or ov.net_id in dirty_nets or ov.net_id in board.ddr_groups.gnd_net_ids:
+                                    pt_ok = False
+                                    break
+                                hit_sig_vi.add(idx_av - n_board_vias)
+                        if not pt_ok:
+                            break
+                    if not pt_ok or len(hit_sig_vi) != 1:
+                        continue
+                    svi = next(iter(hit_sig_vi))
+                    bv = vias[svi]
+                    bvr, bdr = 0.5 * bv.pad_mm, 0.5 * bv.drill_mm
+                    for v_step in (0.022, 0.036, 0.052):
+                        nv_pos = Point2D(round(bv.pos.x + nx * v_step, 5), round(bv.pos.y + ny * v_step, 5))
+                        nv_pt = Point(nv_pos.x, nv_pos.y)
+                        v_ok = True
+                        for (pad_o, _), pgeom_o, pb_o in zip(pads_with_rot, pad_geoms, pad_bounds):
+                            if pad_o.net_id == bv.net_id:
+                                continue
+                            if pb_o[2] < nv_pos.x - 0.6 or pb_o[0] > nv_pos.x + 0.6 or pb_o[3] < nv_pos.y - 0.6 or pb_o[1] > nv_pos.y + 0.6:
+                                continue
+                            de = float(nv_pt.distance(pgeom_o))
+                            if de < max(bvr + tight_clr_v, bdr + tight_hole_v) - 1e-4:
+                                v_ok = False
+                                break
+                        if not v_ok:
+                            continue
+                        for idx_av, ov in enumerate(all_vias):
+                            if idx_av == n_board_vias + svi:
+                                continue
+                            dv = nv_pos.distance_to(ov.pos)
+                            if dv < bdr + 0.5 * ov.drill_mm + tight_hole_v - 1e-4:
+                                v_ok = False
+                                break
+                            if ov.net_id != bv.net_id and dv < max(bvr + 0.5 * ov.pad_mm + tight_clr_v, bdr + 0.5 * ov.pad_mm + tight_hole_v, bvr + 0.5 * ov.drill_mm + tight_hole_v) - 1e-4:
+                                v_ok = False
+                                break
+                        if not v_ok:
+                            continue
+                        via_stubs: List[TraceSegment] = []
+                        touched_lyrs = {
+                            bsg.layer
+                            for bsg in segs
+                            if bsg.net_id == bv.net_id
+                            and bsg.layer in sig_set
+                            and _point_seg_dist(bv.pos.x, bv.pos.y, bsg.start.x, bsg.start.y, bsg.end.x, bsg.end.y) <= 0.025
+                        }
+                        for t_lyr in sorted(touched_lyrs):
+                            via_stubs.append(TraceSegment(bv.net_id, t_lyr, bv.pos, nv_pos, min_w, is_neckdown=True))
+                        for o_idx, o_sg in enumerate(segs):
+                            if o_idx in aff_cv:
+                                continue
+                            if o_sg.net_id == bv.net_id or o_sg.layer not in sig_set or o_sg.length_mm < 1e-4:
+                                continue
+                            eff_ohw = (0.5 * o_sg.width_mm) if (o_sg.net_id in locked_set) else min(0.5 * o_sg.width_mm, 0.5 * min_w)
+                            if _point_seg_dist(nv_pos.x, nv_pos.y, o_sg.start.x, o_sg.start.y, o_sg.end.x, o_sg.end.y) < eff_ohw + max(bvr + tight_clr_v, bdr + tight_hole_v) - 1e-4:
+                                v_ok = False
+                                break
+                        if not v_ok:
+                            continue
+                        for c_sg in cand_segs_cv:
+                            if _point_seg_dist(nv_pos.x, nv_pos.y, c_sg.start.x, c_sg.start.y, c_sg.end.x, c_sg.end.y) < 0.5 * c_sg.width_mm + max(bvr + tight_clr_v, bdr + tight_hole_v) - 1e-4:
+                                v_ok = False
+                                break
+                        if not v_ok:
+                            continue
+                        old_v_obj = vias[svi]
+                        new_v_obj = Via(bv.net_id, nv_pos, bv.pad_mm, bv.drill_mm, bv.layers, bv.role)
+                        all_vias[n_board_vias + svi] = new_v_obj
+                        cm_v = _cand_margin(cand_segs_cv + via_stubs, set(aff_cv.keys()), clr_override=tight_clr_v, hole_override=tight_hole_v)
+                        if cm_v >= 0.0:
+                            vias[svi] = new_v_obj
+                            for lyr_u in sig_layers:
+                                same_net_anchors[(bv.net_id, lyr_u)].append(nv_pos)
+                            for si_inc, new_sg in aff_cv.items():
+                                segs[si_inc] = new_sg
+                            extra_tail.extend(extra_cv)
+                            extra_tail.extend(via_stubs)
+                            dirty_nets.add(cur_s.net_id)
+                            dirty_nets.add(bv.net_id)
+                            moved_any = True
+                            applied = True
+                            break
+                        else:
+                            all_vias[n_board_vias + svi] = old_v_obj
+                    if applied:
+                        break
+
+            if applied:
+                continue
+            adx, ady = abs(sdx), abs(sdy)
+            if adx > 0.018 and ady > 0.018 and abs(adx - ady) > 0.018:
+                diag = min(adx, ady)
+                sx_k = 1.0 if sdx >= 0 else -1.0
+                sy_k = 1.0 if sdy >= 0 else -1.0
+                k1 = Point2D(round(cur_s.start.x + sx_k * diag, 5), round(cur_s.start.y + sy_k * diag, 5))
+                k2 = Point2D(round(cur_s.end.x - sx_k * diag, 5), round(cur_s.end.y - sy_k * diag, 5))
+                for knee in (k1, k2):
+                    k_segs = [
+                        TraceSegment(cur_s.net_id, cur_s.layer, cur_s.start, knee, min_w, is_neckdown=True, is_meander=cur_s.is_meander),
+                        TraceSegment(cur_s.net_id, cur_s.layer, knee, cur_s.end, min_w, is_neckdown=True, is_meander=cur_s.is_meander),
+                    ]
+                    if _cand_margin(k_segs, {idx}) >= 0.0:
+                        segs[idx] = k_segs[0]
+                        extra_tail.extend(k_segs[1:])
+                        dirty_nets.add(cur_s.net_id)
+                        moved_any = True
+                        applied = True
+                        break
+
+            # Fallback B: local 135-deg octilinear trapezoid bypass around hit_pad (leaves endpoints 100% pinned!)
+            if not applied and slen >= 0.08:
+                tx, ty = sdx / slen, sdy / slen
+                s_p = (hit_pad.pos.x - cur_s.start.x) * tx + (hit_pad.pos.y - cur_s.start.y) * ty
+                best_byp: Optional[List[TraceSegment]] = None
+                best_byp_m = -1.0
+                for half_flat in (0.12, 0.08, 0.05, 0.03, 0.16, 0.22):
+                    for h in (
+                        hit_deficit + 0.003,
+                        hit_deficit + 0.007,
+                        hit_deficit + 0.013,
+                        hit_deficit + 0.021,
+                        hit_deficit + 0.032,
+                        hit_deficit + 0.045,
+                    ):
+                        h_eff = max(0.013, h)
+                        s0 = max(0.0, s_p - half_flat - h_eff)
+                        s3 = min(slen, s_p + half_flat + h_eff)
+                        if s0 < 0.020:
+                            s0 = 0.0
+                        if slen - s3 < 0.020:
+                            s3 = slen
+                        q0_s = s0 + h_eff
+                        q1_s = s3 - h_eff
+                        if q1_s - q0_s < 0.020:
+                            continue
+                        p0 = Point2D(round(cur_s.start.x + tx * s0, 5), round(cur_s.start.y + ty * s0, 5))
+                        q0 = Point2D(round(cur_s.start.x + tx * q0_s + nx * h_eff, 5), round(cur_s.start.y + ty * q0_s + ny * h_eff, 5))
+                        q1 = Point2D(round(cur_s.start.x + tx * q1_s + nx * h_eff, 5), round(cur_s.start.y + ty * q1_s + ny * h_eff, 5))
+                        p1 = Point2D(round(cur_s.start.x + tx * s3, 5), round(cur_s.start.y + ty * s3, 5))
+                        byp_segs = []
+                        if s0 > 1e-4:
+                            byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, cur_s.start, p0, min_w, is_neckdown=True, is_meander=cur_s.is_meander))
+                        byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, p0, q0, min_w, is_neckdown=True, is_meander=cur_s.is_meander))
+                        byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, q0, q1, min_w, is_neckdown=True, is_meander=cur_s.is_meander))
+                        byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, q1, p1, min_w, is_neckdown=True, is_meander=cur_s.is_meander))
+                        if slen - s3 > 1e-4:
+                            byp_segs.append(TraceSegment(cur_s.net_id, cur_s.layer, p1, cur_s.end, min_w, is_neckdown=True, is_meander=cur_s.is_meander))
+                        cm = _cand_margin(byp_segs, {idx})
+                        if cm >= 0.0 and cm > best_byp_m:
+                            best_byp_m = cm
+                            best_byp = byp_segs
+                    if best_byp is not None:
+                        break
+                if best_byp is not None:
+                    segs[idx] = best_byp[0]
+                    extra_tail.extend(best_byp[1:])
+                    dirty_nets.add(cur_s.net_id)
+                    moved_any = True
+                    applied = True
+
+            # Fallback C: gentle 2-segment bow at hit_pad projection (threads staggered via + pad squeezes!)
+            if not applied and slen >= 0.12:
+                tx, ty = sdx / slen, sdy / slen
+                s_p = max(0.25 * slen, min(0.75 * slen, (hit_pad.pos.x - cur_s.start.x) * tx + (hit_pad.pos.y - cur_s.start.y) * ty))
+                tight_c = xcfg.min_clearance_mm + 0.0005
+                tight_h = xcfg.min_via_hole_clearance_mm + 0.0005
+                best_bow: Optional[List[TraceSegment]] = None
+                best_bow_m = -1.0
+                for s_piv in (s_p, 0.35 * slen, 0.50 * slen, 0.65 * slen):
+                    for h_b in (hit_deficit + 0.0015, hit_deficit + 0.004, hit_deficit + 0.008, hit_deficit + 0.015, hit_deficit + 0.025):
+                        piv = Point2D(
+                            round(cur_s.start.x + tx * s_piv + nx * h_b, 5),
+                            round(cur_s.start.y + ty * s_piv + ny * h_b, 5),
+                        )
+                        bow_segs = [
+                            TraceSegment(cur_s.net_id, cur_s.layer, cur_s.start, piv, min_w, is_neckdown=True, is_meander=cur_s.is_meander),
+                            TraceSegment(cur_s.net_id, cur_s.layer, piv, cur_s.end, min_w, is_neckdown=True, is_meander=cur_s.is_meander),
+                        ]
+                        cm = _cand_margin(bow_segs, {idx}, clr_override=tight_c, hole_override=tight_h)
+                        if cm >= 0.0 and cm > best_bow_m:
+                            best_bow_m = cm
+                            best_bow = bow_segs
+                    if best_bow is not None:
+                        break
+                if best_bow is not None:
+                    segs[idx] = best_bow[0]
+                    extra_tail.extend(best_bow[1:])
+                    dirty_nets.add(cur_s.net_id)
+                    moved_any = True
+                    applied = True
+        if extra_tail:
+            segs.extend(extra_tail)
         if not moved_any:
             break
     return _deduplicate_segments(segs)
@@ -1765,7 +3111,7 @@ def _clamp_same_net_meander_widths(
     segs = list(segments)
     by_nl: Dict[Tuple[int, str], List[int]] = defaultdict(list)
     for idx, s in enumerate(segs):
-        if s.layer in ("F.Cu", "B.Cu") and s.net_id not in locked_set and s.length_mm >= 1e-4:
+        if s.layer in _LAYER_IDX and s.net_id not in locked_set and s.length_mm >= 1e-4:
             by_nl[(s.net_id, s.layer)].append(idx)
 
     width_caps: Dict[int, float] = {}
@@ -1898,12 +3244,18 @@ def _close_diff_pair_sk1_with_accordions(
         pair = bl.dqs_pair
         if pair is None:
             continue
+        pair_segs = segs_by_net.get(pair.pos_net_id, []) + segs_by_net.get(pair.neg_net_id, [])
+        pair_vias = _expand_vias_for_delay_model(
+            board,
+            pair_segs,
+            [v for v in solution.vias if v.net_id in (pair.pos_net_id, pair.neg_net_id)],
+        )
         fts = dm.compute_solution_flight_times(
             board,
             RoutingSolution(
                 routed_net_ids={pair.pos_net_id, pair.neg_net_id},
-                segments=segs_by_net.get(pair.pos_net_id, []) + segs_by_net.get(pair.neg_net_id, []),
-                vias=[v for v in solution.vias if v.net_id in (pair.pos_net_id, pair.neg_net_id)],
+                segments=pair_segs,
+                vias=pair_vias,
             ),
             net_ids=(pair.pos_net_id, pair.neg_net_id),
         )
@@ -1918,12 +3270,18 @@ def _close_diff_pair_sk1_with_accordions(
 
     for pair in board.ddr_groups.clock_pairs:
         for dref in dram_refs:
+            pair_segs = segs_by_net.get(pair.pos_net_id, []) + segs_by_net.get(pair.neg_net_id, [])
+            pair_vias = _expand_vias_for_delay_model(
+                board,
+                pair_segs,
+                [v for v in solution.vias if v.net_id in (pair.pos_net_id, pair.neg_net_id)],
+            )
             fts = dm.compute_solution_flight_times(
                 board,
                 RoutingSolution(
                     routed_net_ids={pair.pos_net_id, pair.neg_net_id},
-                    segments=segs_by_net.get(pair.pos_net_id, []) + segs_by_net.get(pair.neg_net_id, []),
-                    vias=[v for v in solution.vias if v.net_id in (pair.pos_net_id, pair.neg_net_id)],
+                    segments=pair_segs,
+                    vias=pair_vias,
                 ),
                 net_ids=(pair.pos_net_id, pair.neg_net_id),
             )
@@ -1991,15 +3349,17 @@ def _bevel_residual_right_angle_bends(
     if len(segs) < 2:
         return segs
 
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
     fixed_pts: Set[Tuple[int, str, Tuple[int, int]]] = set()
     for pad in _iter_board_pads(board):
         pk = (int(round(pad.pos.x * 200)), int(round(pad.pos.y * 200)))
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in sig_layers:
             if lyr in pad.layers or "*.Cu" in pad.layers:
                 fixed_pts.add((pad.net_id, lyr, pk))
     for v in vias:
         vk = (int(round(v.pos.x * 200)), int(round(v.pos.y * 200)))
-        for lyr in v.layers:
+        for lyr in sig_layers:
             fixed_pts.add((v.net_id, lyr, vk))
 
     def _vkey(pt: Point2D) -> Tuple[int, int]:
@@ -2007,7 +3367,7 @@ def _bevel_residual_right_angle_bends(
 
     adj: Dict[Tuple[int, str, Tuple[int, int]], List[Tuple[int, bool]]] = defaultdict(list)
     for idx, s in enumerate(segs):
-        if s.layer not in ("F.Cu", "B.Cu") or s.net_id in locked_set:
+        if s.layer not in sig_set or s.net_id in locked_set:
             continue
         adj[(s.net_id, s.layer, _vkey(s.start))].append((idx, True))
         adj[(s.net_id, s.layer, _vkey(s.end))].append((idx, False))
@@ -2142,12 +3502,15 @@ def _net_touches_all_pads_and_vias(
 ) -> bool:
     """Return True iff every pad & signal via attached in ``pre_segs`` remains attached AND in ONE connected graph."""
 
+    sig_layers = _board_signal_layers(board)
+    sig_set = set(sig_layers)
+
     def _pad_matching_seg_indices(pad: Pad, segs: Sequence[TraceSegment], strict_post: bool) -> List[int]:
         fp_lyr = board.footprints[pad.footprint_ref].layer if pad.footprint_ref in board.footprints else "F.Cu"
         tol = (0.44 * min(pad.size_mm)) if strict_post else (0.50 * min(pad.size_mm) + 0.03)
         hits: List[int] = []
         for idx, s in enumerate(segs):
-            if s.layer not in ("F.Cu", "B.Cu"):
+            if s.layer not in sig_set:
                 continue
             if s.layer not in pad.layers and "*.Cu" not in pad.layers and s.layer != fp_lyr:
                 continue
@@ -2166,7 +3529,7 @@ def _net_touches_all_pads_and_vias(
             post_pad_hits.append(ph)
 
     for v in vias_for_net:
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in sig_layers:
             pre_has = any(
                 s.layer == lyr and _point_seg_dist(v.pos.x, v.pos.y, s.start.x, s.start.y, s.end.x, s.end.y) <= 0.045
                 for s in pre_segs
@@ -2180,8 +3543,8 @@ def _net_touches_all_pads_and_vias(
             if not post_has:
                 return False
 
-    # Full copper-graph BFS check: all active pads AND all outer segments must form 1 connected component
-    outer_post = [s for s in post_segs if s.layer in ("F.Cu", "B.Cu")]
+    # Full copper-graph BFS check: all active pads AND all signal-layer segments must form 1 connected component
+    outer_post = [s for s in post_segs if s.layer in sig_set]
     n_out = len(outer_post)
     if n_out == 0:
         return len(active_pads) == 0
@@ -2220,7 +3583,7 @@ def _net_touches_all_pads_and_vias(
                 adj[u].append(w)
                 adj[w].append(u)
 
-    outer_idx_map = {orig_i: new_i for new_i, (orig_i, s) in enumerate((k, s) for k, s in enumerate(post_segs) if s.layer in ("F.Cu", "B.Cu"))}
+    outer_idx_map = {orig_i: new_i for new_i, (orig_i, s) in enumerate((k, s) for k, s in enumerate(post_segs) if s.layer in sig_set)}
     for ph in post_pad_hits:
         mapped = [outer_idx_map[k] for k in ph if k in outer_idx_map]
         for a_idx in range(len(mapped)):
@@ -2298,13 +3661,14 @@ def _guard_lp_spread_connectivity(
                 reverted_nets.add(partners[nid])
 
     if reverted_nets:
+        sig_set = set(_board_signal_layers(board))
         frontier: Set[int] = set(reverted_nets)
         while frontier:
             check_segs = [
                 (nid, s, LineString([(s.start.x, s.start.y), (s.end.x, s.end.y)]))
                 for nid in frontier
                 for s in pre_by_net.get(nid, ())
-                if s.layer in ("F.Cu", "B.Cu")
+                if s.layer in sig_set
             ]
             check_vias = [v for nid in frontier for v in vias_by_net.get(nid, ())]
             next_frontier: Set[int] = set()
@@ -2313,7 +3677,7 @@ def _guard_lp_spread_connectivity(
                     continue
                 hit = False
                 for osg in osegs:
-                    if osg.layer not in ("F.Cu", "B.Cu"):
+                    if osg.layer not in sig_set:
                         continue
                     ohw = 0.5 * osg.width_mm
                     ox0, ox1 = min(osg.start.x, osg.end.x), max(osg.start.x, osg.end.x)
@@ -2398,7 +3762,8 @@ def _guard_accordions_against_drc(
     all_pads = [p for p, _ in pads_with_rot]
     pad_geoms = [_pad_exact_geometry(p, frot) for p, frot in pads_with_rot]
     pad_bounds = [g.bounds for g in pad_geoms]
-    support_segs = [s for s in board.segments if s.layer in ("F.Cu", "B.Cu")]
+    sig_set = set(_board_signal_layers(board))
+    support_segs = [s for s in board.segments if s.layer in sig_set]
 
     min_clr = xcfg.min_clearance_mm + 0.001
     min_hole = xcfg.min_via_hole_clearance_mm + 0.001
@@ -2419,7 +3784,7 @@ def _guard_accordions_against_drc(
     ) -> Tuple[bool, List[TraceSegment]]:
         new_indices: Set[int] = set()
         for idx, s in enumerate(nsegs):
-            if s.layer in ("F.Cu", "B.Cu") and _seg_geom_key(s) not in pre_keys:
+            if s.layer in sig_set and _seg_geom_key(s) not in pre_keys:
                 new_indices.add(idx)
         if not new_indices:
             return True, nsegs
@@ -2494,7 +3859,7 @@ def _guard_accordions_against_drc(
         # Same-net clearance involving newly added segments; skip <= 5 graph hops unless crossing/overlapping
         by_lyr: Dict[str, List[Tuple[int, TraceSegment]]] = {}
         for idx, s in enumerate(adjusted):
-            if s.layer in ("F.Cu", "B.Cu"):
+            if s.layer in sig_set:
                 by_lyr.setdefault(s.layer, []).append((idx, s))
 
         for litems in by_lyr.values():
@@ -2594,7 +3959,7 @@ def _guard_accordions_against_drc(
                 (rnid, rsg, LineString([(rsg.start.x, rsg.start.y), (rsg.end.x, rsg.end.y)]))
                 for rnid in frontier
                 for rsg in current.get(rnid, ())
-                if rsg.layer in ("F.Cu", "B.Cu")
+                if rsg.layer in sig_set
             ]
             next_frontier: Set[int] = set()
             for onid, osegs in list(current.items()):
@@ -2605,7 +3970,7 @@ def _guard_accordions_against_drc(
                     continue
                 hit = False
                 for osg in osegs:
-                    if osg.layer not in ("F.Cu", "B.Cu"):
+                    if osg.layer not in sig_set:
                         continue
                     ohw = 0.5 * osg.width_mm
                     ox0, ox1 = min(osg.start.x, osg.end.x), max(osg.start.x, osg.end.x)
@@ -3087,14 +4452,21 @@ def run_xp_pipeline(
     t_start = time.perf_counter()
     in_path = Path(input_pcb)
     out_path = Path(output_pcb)
-    cfg = config.model_copy(deep=True) if config is not None else build_preset_config()
     opts = options if options is not None else XPPipelineOptions()
     timings: Dict[str, float] = {}
     elastic_reports: Dict[str, ElasticOptimizationReport] = {}
 
-    # Stage 0: Load board & auto-resolve dynamic source_ref, 2D DRAM chain order, and VTT prefix
+    # Stage 0: Load board & auto-resolve stackup preset (when config=None), dynamic source_ref, DRAM chain, VTT prefix
     t0 = time.perf_counter()
-    board = read_kicad_pcb(in_path, cfg)
+    if config is not None:
+        cfg = config.model_copy(deep=True)
+        board = read_kicad_pcb(in_path, cfg)
+    else:
+        board = read_kicad_pcb(in_path)
+        detected_preset = _detect_stackup_preset_from_board(board)
+        cfg = build_preset_config(detected_preset)  # type: ignore[arg-type]
+    is_2l_board = _is_planeless_2l_board(board, cfg)
+    eff_avoid_in2_voids = False if is_2l_board else opts.avoid_in2_voids
     source_ref, resolved_drams = _sync_topology_refs_on_config(board, cfg)
     xcfg = XPConfig.from_router_config(cfg)
     topo = cfg.topology.addr_cmd_ctrl_clock.mode
@@ -3109,15 +4481,20 @@ def run_xp_pipeline(
         print(
             f"[XP-HYBRID] Loaded {in_path.name}: {len(board.ddr_groups.all_ddr_net_ids)} HS nets, "
             f"{len(board.ddr_groups.byte_lanes)} byte lanes, src={source_ref}, DRAMs={resolved_drams}, "
-            f"topo={topo}, stackup={cfg.stackup.preset}, kappa={cap_kappa:.2f}, open_r2={eff_open_r2}, "
-            f"sp0={cal_sp0}, via_cost={eff_via_cost}",
+            f"topo={topo}, stackup={cfg.stackup.preset}, sig_layers={cfg.stackup.signal_layers}, "
+            f"kappa={cap_kappa:.2f}, open_r2={eff_open_r2}, sp0={cal_sp0}, via_cost={eff_via_cost}",
             flush=True,
         )
 
     use_diff_backbones = (
         opts.enable_coupled_diff_backbones
         if opts.enable_coupled_diff_backbones is not None
-        else (len(resolved_drams) >= 1 and len(board.ddr_groups.all_ddr_net_ids) >= 15)
+        else (
+            not is_2l_board
+            and len(cfg.stackup.signal_layers) == 2
+            and len(resolved_drams) >= 1
+            and len(board.ddr_groups.all_ddr_net_ids) >= 15
+        )
     )
 
     # Stage 1: Target-Aware Ordered BGA Escape + Joint Intra-Byte DQ Pin-Swap
@@ -3349,6 +4726,9 @@ def run_xp_pipeline(
                     )
                     nres = route_with_native_octilinear(
                         board,
+                        signal_layers=cfg.stackup.signal_layers,
+                        ortho_bias=opts.native_ortho_bias,
+                        inner_bonus=opts.native_inner_bonus,
                         escape_result=eff_esc,
                         sketch_plan=eff_sketch,
                         xcfg=xcfg,
@@ -3368,7 +4748,7 @@ def run_xp_pipeline(
                         max_acc_vias=eff_max_acc_vias,
                         exact_data_vias=tr_exact_data_vias,
                         open_r2=tr_r2,
-                        avoid_in2_voids=opts.avoid_in2_voids,
+                        avoid_in2_voids=eff_avoid_in2_voids,
                         in2_void_penalty=opts.in2_void_penalty,
                         timeout_sec=tr_timeout,
                     )
@@ -3488,6 +4868,15 @@ def run_xp_pipeline(
                     flush=True,
                 )
 
+        # Center any off-grid BGA vias AFTER prune_and_merge_barrels (zero re-quantization!)
+        signal_segs, signal_vias = _center_offgrid_bga_vias(
+            board,
+            signal_segs,
+            signal_vias,
+            xcfg,
+            locked_net_ids=locked_net_ids,
+        )
+
         # Pin 0.10 mm-grid terminal endpoints onto exact off-grid pad centers (e.g. R_VTT 0402) BEFORE LP!
         signal_segs = _pin_terminal_endpoints_to_pads(
             signal_segs,
@@ -3512,6 +4901,13 @@ def run_xp_pipeline(
             xcfg,
             locked_net_ids=locked_net_ids,
             width_step_mm=0.005,
+        )
+        signal_segs = _nudge_segments_clear_of_foreign_pads(
+            signal_segs,
+            signal_vias,
+            board,
+            xcfg,
+            locked_net_ids=locked_net_ids,
         )
 
         # Step E1: Pre-Target Elastic Tautening & Channel Opening (vias fixed to preserve 100% connectivity)
@@ -4063,9 +5459,17 @@ def run_xp_pipeline(
             xcfg,
             locked_net_ids=locked_net_ids,
         )
+        nudged_segs = _nudge_segments_clear_of_foreign_pads(
+            nudged_segs,
+            solution.vias,
+            board,
+            xcfg,
+            locked_net_ids=locked_net_ids,
+        )
         subdiv_segs = _subdivide_necked_long_segments(
             nudged_segs,
             xcfg,
+            board=board,
             locked_net_ids=locked_net_ids,
             chunk_mm=0.26,
         )
@@ -4141,6 +5545,54 @@ def run_xp_pipeline(
             locked_net_ids=locked_net_ids,
             width_step_mm=0.005,
         )
+        final_safe_segs, solution.vias = _center_offgrid_bga_vias(
+            board,
+            final_safe_segs,
+            solution.vias,
+            xcfg,
+            locked_net_ids=locked_net_ids,
+        )
+        final_safe_segs = _collapse_degenerate_micro_segments(
+            final_safe_segs,
+            solution.vias,
+            board,
+            min_len_mm=0.026,
+            locked_net_ids=locked_net_ids,
+        )
+        final_safe_segs = _pin_terminal_endpoints_to_pads(
+            final_safe_segs,
+            board,
+            locked_net_ids=locked_net_ids,
+        )
+        final_safe_segs = _subdivide_necked_long_segments(
+            final_safe_segs,
+            xcfg,
+            board=board,
+            locked_net_ids=locked_net_ids,
+            chunk_mm=0.26,
+        )
+        final_safe_segs = _nudge_segments_clear_of_via_holes(
+            final_safe_segs,
+            solution.vias,
+            board,
+            xcfg,
+            locked_net_ids=locked_net_ids,
+        )
+        final_safe_segs = _nudge_segments_clear_of_foreign_pads(
+            final_safe_segs,
+            solution.vias,
+            board,
+            xcfg,
+            locked_net_ids=locked_net_ids,
+        )
+        final_safe_segs = _enforce_pairwise_clearance_widths(
+            final_safe_segs,
+            solution.vias,
+            board,
+            xcfg,
+            locked_net_ids=locked_net_ids,
+            width_step_mm=0.005,
+        )
         if is_7628 and locked_net_ids:
             final_safe_segs = _widen_7628_coupled_diff_in_place(
                 final_safe_segs,
@@ -4155,13 +5607,15 @@ def run_xp_pipeline(
     timings["stage_5a_accordions"] = time.perf_counter() - t0
 
     # Step E6 (Stage 5B): Dense 0.15 mm-Lattice + Polar-Rescue Inner-Plane-Safe GND Stitching Vias
+    # Automatically skipped on 2-layer boards with 0 GND reference planes (zero floating GND vias!).
     t0 = time.perf_counter()
     gnd_stitch_added = 0
-    if opts.enable_gnd_stitching and solution.vias:
+    if opts.enable_gnd_stitching and (not is_2l_board) and solution.vias:
         gnd_nid = _find_gnd_net_id(board)
         if gnd_nid is not None:
             bounds_hint = board.outline.bounds if board.outline is not None else None
-            inner_segs = [s for s in board.segments if s.layer in ("In1.Cu", "In2.Cu")]
+            plane_lyrs = _board_plane_layers(board)
+            inner_segs = [s for s in board.segments if s.layer in plane_lyrs]
             cand_stitch = place_gnd_stitching_vias(
                 solution.vias,
                 list(board.segments) + list(solution.segments),
@@ -4341,13 +5795,18 @@ def tune_routed_pcb_inplace(
     in_unrouted = Path(unrouted_pcb)
     in_routed = Path(routed_pcb)
     out_path = Path(output_pcb)
-    cfg = config.model_copy(deep=True) if config is not None else build_preset_config()
     opts = options if options is not None else XPPipelineOptions()
     timings: Dict[str, float] = {}
     elastic_reports: Dict[str, ElasticOptimizationReport] = {}
 
     t0 = time.perf_counter()
-    unrouted_board = read_kicad_pcb(in_unrouted, cfg)
+    if config is not None:
+        cfg = config.model_copy(deep=True)
+        unrouted_board = read_kicad_pcb(in_unrouted, cfg)
+    else:
+        unrouted_board = read_kicad_pcb(in_unrouted)
+        cfg = build_preset_config(_detect_stackup_preset_from_board(unrouted_board))  # type: ignore[arg-type]
+    is_2l_board = _is_planeless_2l_board(unrouted_board, cfg)
     _sync_topology_refs_on_config(unrouted_board, cfg)
     routed_board = read_kicad_pcb(in_routed, cfg)
     pin_swap_map = _extract_pin_swaps_between_boards(unrouted_board, routed_board)
@@ -4624,9 +6083,14 @@ def tune_routed_pcb_inplace(
         nudged_segs = _nudge_segments_clear_of_via_holes(
             pre_necked_segs, solution.vias, clean_board, xcfg, locked_net_ids=diff_net_ids
         )
+        eff_nudge_locked = diff_net_ids if len(cfg.stackup.signal_layers) == 2 else set()
+        nudged_segs = _nudge_segments_clear_of_foreign_pads(
+            nudged_segs, solution.vias, clean_board, xcfg, locked_net_ids=eff_nudge_locked
+        )
         subdiv_segs = _subdivide_necked_long_segments(
             nudged_segs,
             xcfg,
+            board=clean_board,
             locked_net_ids=diff_net_ids,
             chunk_mm=0.26,
         )
@@ -4679,14 +6143,15 @@ def tune_routed_pcb_inplace(
         solution.segments = _deduplicate_segments(final_safe)
     timings["stage_5a_accordions"] = time.perf_counter() - t0
 
-    # Stage 5B: Clean inner-plane-safe GND stitching vias
+    # Stage 5B: Clean inner-plane-safe GND stitching vias (skipped on 2-layer planeless boards)
     t0 = time.perf_counter()
     gnd_stitch_added = 0
-    if opts.enable_gnd_stitching and solution.vias:
+    if opts.enable_gnd_stitching and (not is_2l_board) and solution.vias:
         gnd_nid = _find_gnd_net_id(clean_board)
         if gnd_nid is not None:
             bounds_hint = clean_board.outline.bounds if clean_board.outline is not None else None
-            inner_segs = [s for s in clean_board.segments if s.layer in ("In1.Cu", "In2.Cu")]
+            plane_lyrs = _board_plane_layers(clean_board)
+            inner_segs = [s for s in clean_board.segments if s.layer in plane_lyrs]
             cand_stitch = place_gnd_stitching_vias(
                 solution.vias,
                 list(clean_board.segments) + list(solution.segments),

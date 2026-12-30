@@ -29,6 +29,9 @@ class DielectricConfig(BaseModel):
     inner_copper_mm: float = Field(0.0152, gt=0)
     soldermask_thickness_mm: float = Field(0.0180, ge=0)
     soldermask_er: float = Field(3.80, gt=1.0)
+    stripline_h_lower_mm: Dict[str, float] = Field(default_factory=dict)
+    stripline_h_upper_mm: Dict[str, float] = Field(default_factory=dict)
+    stripline_er: Optional[float] = Field(default=None, gt=1.0)
 
 
 class PropagationConfig(BaseModel):
@@ -44,9 +47,16 @@ class PropagationConfig(BaseModel):
 
 
 class StackupConfig(BaseModel):
-    """4-layer PCB stackup specification."""
+    """2/4/6/8-layer PCB stackup specification."""
 
-    preset: Literal["JLC04161H-3313", "JLC04161H-7628", "custom"] = "JLC04161H-3313"
+    preset: Literal[
+        "JLC02161H-2L",
+        "JLC04161H-3313",
+        "JLC04161H-7628",
+        "JLC06161H-3313",
+        "JLC08161H-3313",
+        "custom",
+    ] = "JLC04161H-3313"
     board_thickness_mm: float = Field(1.60, gt=0)
     signal_layers: List[str] = Field(default_factory=lambda: ["F.Cu", "B.Cu"])
     plane_layers: Dict[str, PlaneLayerConfig] = Field(
@@ -332,17 +342,29 @@ class RouterConfig(BaseModel):
     def se_width(self, layer: str = "F.Cu") -> float:
         """Return target single-ended trace width (mm) on the given layer."""
         widths = self.impedance.single_ended.width_mm
-        return widths.get(layer, next(iter(widths.values())))
+        if layer in widths:
+            return widths[layer]
+        if "F.Cu" in widths:
+            return widths["F.Cu"]
+        return next(iter(widths.values()), 0.140)
 
     def diff_width(self, layer: str = "F.Cu") -> float:
         """Return target differential trace width (mm) on the given layer."""
         widths = self.impedance.differential.width_mm
-        return widths.get(layer, next(iter(widths.values())))
+        if layer in widths:
+            return widths[layer]
+        if "F.Cu" in widths:
+            return widths["F.Cu"]
+        return next(iter(widths.values()), 0.120)
 
     def diff_gap(self, layer: str = "F.Cu") -> float:
         """Return target intra-pair differential gap (mm) on the given layer."""
         gaps = self.impedance.differential.gap_mm
-        return gaps.get(layer, next(iter(gaps.values())))
+        if layer in gaps:
+            return gaps[layer]
+        if "F.Cu" in gaps:
+            return gaps["F.Cu"]
+        return next(iter(gaps.values()), 0.180)
 
     def delay_ps_per_mm(self, layer: str = "F.Cu", is_diff: bool = False) -> float:
         """Return propagation delay (ps/mm) for the given layer and signaling mode."""
@@ -351,7 +373,11 @@ class RouterConfig(BaseModel):
             if is_diff
             else self.stackup.propagation.se_ps_per_mm
         )
-        return table.get(layer, next(iter(table.values())))
+        if layer in table:
+            return table[layer]
+        if "F.Cu" in table:
+            return table["F.Cu"]
+        return next(iter(table.values()), 6.06 if not is_diff else 5.90)
 
     def max_vias_for_class(self, signal_class: str) -> int:
         """Return maximum permitted vias for a DDR net class."""

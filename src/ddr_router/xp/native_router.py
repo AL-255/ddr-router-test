@@ -15,8 +15,9 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
+from ..config.presets import build_preset_config
 from ..io.kicad_reader import _classify_jedec_stem, _strip_net_hierarchy_and_prefix
 from ..model.board import BoardModel
 from ..model.geometry import Point2D, TraceSegment, Via
@@ -25,8 +26,52 @@ from ..topology.base import resolve_dram_order, resolve_source_ref
 from .types import OrderedEscapeResult, SketchPlan, XPConfig, count_non_obtuse_bends
 
 _CPP_SOURCE = Path(__file__).resolve().parent / "native_octilinear.cpp"
+_ALL_CU_ORDER = ("F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "B.Cu")
+_CU_SORT_RANK = {lyr: idx for idx, lyr in enumerate(_ALL_CU_ORDER)}
 _LAYER_NAMES = ("F.Cu", "B.Cu")
 _LAYER_TO_IDX = {"F.Cu": 0, "B.Cu": 1}
+
+
+def _resolve_signal_layers(
+    board: BoardModel,
+    signal_layers: Optional[Sequence[str]] = None,
+) -> Tuple[str, ...]:
+    """Resolve ordered signal layers (`F.Cu`, `In*.Cu`, `B.Cu`) for 2/4/6/8-layer stackups."""
+    if signal_layers:
+        dedup: List[str] = []
+        for lyr in signal_layers:
+            if lyr and lyr not in dedup:
+                dedup.append(str(lyr))
+        if len(dedup) >= 2:
+            return tuple(dedup)
+
+    detected = [
+        name
+        for name, linfo in board.layers.items()
+        if linfo.layer_type == "signal" and (name in _CU_SORT_RANK or name.endswith(".Cu"))
+    ]
+    if len(detected) >= 2:
+        detected.sort(key=lambda nm: (_CU_SORT_RANK.get(nm, 50), board.layers[nm].layer_id))
+        return tuple(detected)
+    return _LAYER_NAMES
+
+
+def _resolve_ordered_copper_layers(
+    board: BoardModel,
+    sig_layers: Sequence[str],
+) -> Tuple[str, ...]:
+    """Return all copper layers present on ``board`` in physical top-to-bottom stackup order."""
+    present = [
+        name
+        for name in board.layers
+        if name in _CU_SORT_RANK or name.endswith(".Cu")
+    ]
+    if present:
+        present.sort(key=lambda nm: (_CU_SORT_RANK.get(nm, 50), board.layers[nm].layer_id))
+        return tuple(present)
+    if tuple(sig_layers) == _LAYER_NAMES:
+        return ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+    return tuple(sorted(set(sig_layers), key=lambda nm: _CU_SORT_RANK.get(nm, 50)))
 
 _VCVARS_CANDIDATES = (
     Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
@@ -252,8 +297,10 @@ def _order_net_pins(
     origin_xy: Tuple[float, float] = (0.0, 0.0),
     ctrl_ref: Optional[str] = None,
     dram_order: Optional[Sequence[str]] = None,
+    layer_to_idx: Optional[Mapping[str, int]] = None,
 ) -> List[Tuple[int, int, int]]:
     """Order pads as local (x_grid, y_grid, layer_idx): ctrl first, 2D-ordered DRAMs, passive tail last."""
+    lmap = layer_to_idx if layer_to_idx is not None else _LAYER_TO_IDX
     ox, oy = origin_xy
     src_ref = ctrl_ref if ctrl_ref is not None else resolve_source_ref(board)
     drams = list(dram_order) if dram_order is not None else resolve_dram_order(board)
@@ -300,7 +347,12 @@ def _order_net_pins(
     out: List[Tuple[int, int, int]] = []
     for p in ordered:
         fp_layer = board.footprints[p.footprint_ref].layer if p.footprint_ref in board.footprints else "F.Cu"
-        li = _LAYER_TO_IDX.get(fp_layer, 0)
+        if fp_layer in lmap:
+            li = lmap[fp_layer]
+        elif "B.Cu" in p.layers and "F.Cu" not in p.layers and "B.Cu" in lmap:
+            li = lmap["B.Cu"]
+        else:
+            li = lmap.get("F.Cu", 0)
         out.append((int(round((p.pos.x - ox) * 10.0)), int(round((p.pos.y - oy) * 10.0)), li))
     return out
 
@@ -312,8 +364,10 @@ def _extract_sketch_guidance(
     ddr_net_ids: Sequence[int],
     *,
     origin_xy: Tuple[float, float] = (0.0, 0.0),
+    layer_to_idx: Optional[Mapping[str, int]] = None,
 ) -> Tuple[List[Tuple[str, int, int, int, int, int, int]], List[Tuple[str, int, int, int]]]:
     """Convert SketchPlan corridors and 2D-vector Steiner hubs into soft native-router hints."""
+    lmap = layer_to_idx if layer_to_idx is not None else _LAYER_TO_IDX
     corridors: List[Tuple[str, int, int, int, int, int, int]] = []
     hubs: List[Tuple[str, int, int, int]] = []
 
@@ -371,7 +425,7 @@ def _extract_sketch_guidance(
             y0 = max(12, int(round((min(ys) - pad) * 10.0)))
             x1 = min(w_g - 12, int(round((max(xs) + pad) * 10.0)))
             y1 = min(h_g - 12, int(round((max(ys) + pad) * 10.0)))
-            lpref = _LAYER_TO_IDX.get(corr.layer, -1)
+            lpref = lmap.get(corr.layer, -1)
             corr_nids: List[int] = []
             if hasattr(corr, "members") and corr.members:
                 for m in corr.members:
@@ -479,6 +533,7 @@ def _extract_sketch_guidance(
 def _extract_plane_void_penalties(
     board: BoardModel,
     *,
+    signal_layers: Optional[Sequence[str]] = None,
     penalty: int = 40,
     seg_clearance_mm: float = 0.30,
     origin_xy: Tuple[float, float] = (0.0, 0.0),
@@ -487,16 +542,49 @@ def _extract_plane_void_penalties(
     List[Tuple[int, float, float, float, float, float, int]],
     List[Tuple[int, int, List[Tuple[float, float]]]],
 ]:
-    """Extract soft outer-layer penalties mirroring In2.Cu (and In1.Cu) macro-voids."""
+    """Extract soft signal-layer penalties mirroring adjacent reference-plane macro-voids.
+
+    Only inspects genuine non-signal inner plane layers (`layer_type == "power"` or
+    non-signal `In*.Cu` layers carrying zones); NEVER extracts from inner signal layers
+    (`In2.Cu`/`In3.Cu`/`In5.Cu` on 6L/8L) and skips completely on 2L boards with 0 inner planes.
+    """
     from shapely.geometry import Polygon
+
+    sig_layers = _resolve_signal_layers(board, signal_layers)
+    sig_set = set(sig_layers)
+    sig_to_idx = {lyr: idx for idx, lyr in enumerate(sig_layers)}
+    cu_order = _resolve_ordered_copper_layers(board, sig_layers)
 
     ox, oy = origin_xy
     void_rects: List[Tuple[int, int, int, int, int, int]] = []
     void_segs: List[Tuple[int, float, float, float, float, float, int]] = []
     void_polys: List[Tuple[int, int, List[Tuple[float, float]]]] = []
 
-    ref_to_sig = (("In1.Cu", 0), ("In2.Cu", 1))
-    for ref_lyr, sig_idx in ref_to_sig:
+    ref_to_sigs: List[Tuple[str, List[int]]] = []
+    for k, lyr in enumerate(cu_order):
+        if lyr in sig_set or not (lyr.startswith("In") and lyr.endswith(".Cu")):
+            continue
+        linfo = board.layers.get(lyr)
+        zones = board.get_zones_on_layer(lyr)
+        is_plane = (
+            (linfo is not None and linfo.layer_type == "power")
+            or bool(zones)
+            or (not board.layers and lyr in ("In1.Cu", "In2.Cu"))
+        )
+        if not is_plane:
+            continue
+        adj_sigs: List[int] = []
+        if k - 1 >= 0 and cu_order[k - 1] in sig_to_idx:
+            adj_sigs.append(sig_to_idx[cu_order[k - 1]])
+        if k + 1 < len(cu_order) and cu_order[k + 1] in sig_to_idx:
+            adj_sigs.append(sig_to_idx[cu_order[k + 1]])
+        if adj_sigs:
+            ref_to_sigs.append((lyr, adj_sigs))
+
+    if not ref_to_sigs:
+        return void_rects, void_segs, void_polys
+
+    for ref_lyr, adj_sig_idxs in ref_to_sigs:
         zones = board.get_zones_on_layer(ref_lyr)
         prim_net_ids: Set[int] = set()
         if zones:
@@ -516,9 +604,9 @@ def _extract_plane_void_penalties(
                         if hole.area >= 1.0:
                             coords = list(hole.exterior.coords)[:-1]
                             if len(coords) >= 3:
-                                void_polys.append(
-                                    (sig_idx, penalty, [(float(x) - ox, float(y) - oy) for x, y in coords])
-                                )
+                                local_pts = [(float(x) - ox, float(y) - oy) for x, y in coords]
+                                for sig_idx in adj_sig_idxs:
+                                    void_polys.append((sig_idx, penalty, local_pts))
             # Secondary split-plane islands (>= 1.0 mm^2)
             for z in zones:
                 if z.net_name == prim_net:
@@ -527,28 +615,29 @@ def _extract_plane_void_penalties(
                     if p.area >= 1.0:
                         coords = list(p.exterior.coords)[:-1]
                         if len(coords) >= 3:
-                            void_polys.append(
-                                (sig_idx, penalty, [(float(x) - ox, float(y) - oy) for x, y in coords])
-                            )
+                            local_pts = [(float(x) - ox, float(y) - oy) for x, y in coords]
+                            for sig_idx in adj_sig_idxs:
+                                void_polys.append((sig_idx, penalty, local_pts))
 
-        # Non-primary-plane copper tracks on In2.Cu / In1.Cu carve void slots when KiCad fills zones
+        # Non-primary-plane copper tracks on reference plane carve void slots when KiCad fills zones
         for seg in board.segments:
             if seg.layer != ref_lyr:
                 continue
             if prim_net_ids and seg.net_id in prim_net_ids:
                 continue
             r_mm = 0.5 * seg.width_mm + seg_clearance_mm
-            void_segs.append(
-                (
-                    sig_idx,
-                    seg.start.x - ox,
-                    seg.start.y - oy,
-                    seg.end.x - ox,
-                    seg.end.y - oy,
-                    r_mm,
-                    penalty,
+            for sig_idx in adj_sig_idxs:
+                void_segs.append(
+                    (
+                        sig_idx,
+                        seg.start.x - ox,
+                        seg.start.y - oy,
+                        seg.end.x - ox,
+                        seg.end.y - oy,
+                        r_mm,
+                        penalty,
+                    )
                 )
-            )
     return void_rects, void_segs, void_polys
 
 
@@ -556,6 +645,9 @@ def export_board_spec(
     board: BoardModel,
     out_path: Path,
     *,
+    signal_layers: Optional[Sequence[str]] = None,
+    ortho_bias: int = 0,
+    inner_bonus: int = 0,
     sketch_plan: Optional[SketchPlan] = None,
     topology_mode: str = "fly_by",
     margin_mm: float = 1.2,
@@ -573,7 +665,9 @@ def export_board_spec(
     extra_fixed_vias: Optional[Sequence[Via]] = None,
     exclude_net_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[int], Dict[str, Tuple[float, float, float, float]]]:
-    """Export any BoardModel (any origin, orientation, designators) to ``native_octilinear.cpp`` spec."""
+    """Export any BoardModel (any origin, orientation, designators, 2..6 signal layers) to C++ spec."""
+    sig_layers = _resolve_signal_layers(board, signal_layers)
+    sig_layer_to_idx = {lyr: idx for idx, lyr in enumerate(sig_layers)}
     minx, miny, maxx, maxy = board.outline.bounds
     ox, oy = float(minx), float(miny)
     bw_mm = maxx - minx
@@ -585,6 +679,24 @@ def export_board_spec(
     ddr_net_ids = _discover_ddr_net_ids(board)
     ddr_set = set(ddr_net_ids)
     locked_set = set(locked_net_ids or ())
+
+    # Auto-relax grid edge margin ONLY when a target DDR pad (e.g. condensed R_RST at 0.97 mm)
+    # sits closer than margin_mm + 0.25 mm to the board outline; preserves m_g=12 on all standard boards.
+    min_ddr_pad_edge_mm = margin_mm + 1.0
+    for nid in ddr_net_ids:
+        if nid in locked_set:
+            continue
+        for p in board.get_pads_by_net(nid):
+            px_l, py_l = p.pos.x - ox, p.pos.y - oy
+            min_ddr_pad_edge_mm = min(
+                min_ddr_pad_edge_mm,
+                px_l,
+                bw_mm - px_l,
+                py_l,
+                bh_mm - py_l,
+            )
+    if min_ddr_pad_edge_mm < margin_mm + 0.25:
+        m_g = max(5, min(m_g, int(math.floor((min_ddr_pad_edge_mm - 0.30) * 10.0))))
     ctrl_ref = resolve_source_ref(board)
     dram_order = resolve_dram_order(board)
     dram_set = set(dram_order)
@@ -647,15 +759,20 @@ def export_board_spec(
         topology_mode,
         ddr_net_ids,
         origin_xy=(ox, oy),
+        layer_to_idx=sig_layer_to_idx,
     )
 
     lines: List[str] = [
-        f"board {w_g} {h_g} {m_g}",
+        f"board {w_g} {h_g} {m_g} {len(sig_layers)}",
         f"via_caps {max_data_vias} {max_acc_vias}",
         f"exact_data_vias {exact_data_vias}",
         f"open_r2 {open_r2}",
         f"softbox {int(round(sb_x0*10))} {int(round(sb_y0*10))} {int(round(sb_x1*10))} {int(round(sb_y1*10))} 8",
     ]
+    if ortho_bias > 0:
+        lines.append(f"ortho_bias {ortho_bias}")
+    if inner_bonus > 0:
+        lines.append(f"inner_bonus {inner_bonus}")
     for _ref, (x0, y0, x1, y1) in sorted(neck_boxes.items()):
         lines.append(
             f"neck {int(round((x0 - ox)*10))} {int(round((y0 - oy)*10))} "
@@ -670,6 +787,7 @@ def export_board_spec(
     if avoid_in2_voids:
         v_rects, v_segs, v_polys = _extract_plane_void_penalties(
             board,
+            signal_layers=sig_layers,
             penalty=in2_void_penalty,
             origin_xy=(ox, oy),
         )
@@ -688,7 +806,7 @@ def export_board_spec(
 
     # Fixed footprint pads (locked nets become permanent owner=-1 keepouts)
     for fp in board.footprints.values():
-        fp_layer = _LAYER_TO_IDX.get(fp.layer, 0)
+        fp_layer = sig_layer_to_idx.get(fp.layer, 0)
         is_bga = (
             fp.reference in board.bgas
             or fp.reference == ctrl_ref
@@ -697,22 +815,46 @@ def export_board_spec(
         )
         for p in fp.pads:
             owner = p.net_id if (p.net_id in ddr_set and p.net_id not in locked_set) else -1
-            r = (p.size_mm[0] * 0.5) if is_bga else 0.41
             px_l, py_l = p.pos.x - ox, p.pos.y - oy
+            if is_bga:
+                r_raw = p.size_mm[0] * 0.5
+                fx = abs(px_l * 10.0 - round(px_l * 10.0))
+                fy = abs(py_l * 10.0 - round(py_l * 10.0))
+                if fx > 0.02 or fy > 0.02:
+                    # Compensate worst-case 0.10 mm sub-grid sampling displacement on off-grid compacted BGAs
+                    # so 0.80 mm escape channels and 45-deg interstitial via sites remain open on grid;
+                    # post-prune continuous-mm centering snaps interstitial BGA vias & tracks cleanly.
+                    sub_comp = 0.10 * math.hypot(fx, fy)
+                    r = max(0.185, r_raw - sub_comp)
+                else:
+                    r = r_raw
+            else:
+                r = 0.41
+            is_tht = ("*.Cu" in p.layers) or (
+                getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
+            )
+            if is_tht:
+                pad_li = -1
+            elif "B.Cu" in p.layers and "F.Cu" not in p.layers:
+                pad_li = sig_layer_to_idx.get("B.Cu", fp_layer)
+            elif "F.Cu" in p.layers and "B.Cu" not in p.layers:
+                pad_li = sig_layer_to_idx.get("F.Cu", fp_layer)
+            else:
+                pad_li = fp_layer
             lines.append(
-                f"fixed {fp_layer} {owner} {px_l:.4f} {py_l:.4f} {px_l:.4f} {py_l:.4f} {r:.4f}"
+                f"fixed {pad_li} {owner} {px_l:.4f} {py_l:.4f} {px_l:.4f} {py_l:.4f} {r:.4f}"
             )
 
-    # Fixed pre-routed support vias and segments from board
+    # Fixed pre-routed support vias (-1 = all signal layers + via hole) and segments (-2 = non-signal plane copper)
     for v in board.vias:
         if exclude_net_ids and v.net_id in exclude_net_ids:
             continue
         vx_l, vy_l = v.pos.x - ox, v.pos.y - oy
-        lines.append(f"fixed 2 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
+        lines.append(f"fixed -1 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
     for s in board.segments:
         if s.net_id in ddr_set and (not exclude_net_ids or s.net_id not in exclude_net_ids):
             continue
-        li = _LAYER_TO_IDX.get(s.layer, 3)
+        li = sig_layer_to_idx.get(s.layer, -2)
         lines.append(
             f"fixed {li} -1 {s.start.x - ox:.4f} {s.start.y - oy:.4f} "
             f"{s.end.x - ox:.4f} {s.end.y - oy:.4f} {s.width_mm * 0.5:.4f}"
@@ -721,9 +863,9 @@ def export_board_spec(
     # Continuous-mm locked net copper & explicit extra_fixed keepouts (zero grid quantization!)
     for v in list(locked_vias or ()) + list(extra_fixed_vias or ()):
         vx_l, vy_l = v.pos.x - ox, v.pos.y - oy
-        lines.append(f"fixed 2 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
+        lines.append(f"fixed -1 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
     for s in list(locked_segments or ()) + list(extra_fixed_segments or ()):
-        li = _LAYER_TO_IDX.get(s.layer, 3)
+        li = sig_layer_to_idx.get(s.layer, -2)
         lines.append(
             f"fixed {li} -1 {s.start.x - ox:.4f} {s.start.y - oy:.4f} "
             f"{s.end.x - ox:.4f} {s.end.y - oy:.4f} {s.width_mm * 0.5:.4f}"
@@ -741,6 +883,7 @@ def export_board_spec(
             origin_xy=(ox, oy),
             ctrl_ref=ctrl_ref,
             dram_order=dram_order,
+            layer_to_idx=sig_layer_to_idx,
         )
         if len(pins) < 2:
             continue
@@ -760,8 +903,13 @@ def _write_locked_routes_txt(
     vias: Sequence[Via],
     locked_net_ids: Set[int],
     out_path: Path,
+    *,
+    signal_layers: Optional[Sequence[str]] = None,
 ) -> int:
     """Serialize pre-locked octilinear segments/vias to ``native_octilinear`` format."""
+    sig_layers = _resolve_signal_layers(board, signal_layers)
+    sig_layer_to_idx = {lyr: idx for idx, lyr in enumerate(sig_layers)}
+    last_li = len(sig_layers) - 1
     ox, oy = (
         (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
         if board.outline is not None
@@ -772,12 +920,12 @@ def _write_locked_routes_txt(
         if nid not in board.nets:
             continue
         nname = board.nets[nid].name
-        nsegs = [s for s in segments if s.net_id == nid and s.layer in _LAYER_TO_IDX]
+        nsegs = [s for s in segments if s.net_id == nid and s.layer in sig_layer_to_idx]
         if not nsegs:
             continue
         # Emit each octilinear segment as a 2-point locked path section (zero topology risk)
         for s in nsegs:
-            li = _LAYER_TO_IDX[s.layer]
+            li = sig_layer_to_idx[s.layer]
             ax = int(round((s.start.x - ox) * 10.0))
             ay = int(round((s.start.y - oy) * 10.0))
             bx = int(round((s.end.x - ox) * 10.0))
@@ -797,7 +945,7 @@ def _write_locked_routes_txt(
             if v.net_id == nid:
                 vx = int(round((v.pos.x - ox) * 10.0))
                 vy = int(round((v.pos.y - oy) * 10.0))
-                lines.append(f"{nname} {vx} {vy} 0 {vx} {vy} 1")
+                lines.append(f"{nname} {vx} {vy} 0 {vx} {vy} {last_li}")
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(lines)
 
@@ -832,10 +980,12 @@ def _parse_routes_txt(
     neck_boxes: Dict[str, Tuple[float, float, float, float]],
     xcfg: XPConfig,
     *,
+    signal_layers: Optional[Sequence[str]] = None,
     locked_segments: Optional[Sequence[TraceSegment]] = None,
     locked_vias: Optional[Sequence[Via]] = None,
     locked_net_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[TraceSegment], List[Via], Set[int]]:
+    sig_layers = _resolve_signal_layers(board, signal_layers)
     ox, oy = (
         (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
         if board.outline is not None
@@ -858,6 +1008,24 @@ def _parse_routes_txt(
     dram_neck_w = getattr(xcfg, "dram_neck_width_mm", 0.090)
     se_w = getattr(xcfg, "se_width_mm", 0.140)
     diff_w = getattr(xcfg, "diff_width_mm", 0.120)
+    via_pad = getattr(xcfg, "via_pad_mm", 0.40)
+    via_drill = getattr(xcfg, "via_drill_mm", 0.20)
+
+    se_w_by_lyr: Dict[str, float] = {lyr: se_w for lyr in sig_layers}
+    diff_w_by_lyr: Dict[str, float] = {lyr: diff_w for lyr in sig_layers}
+    if len(sig_layers) > 2:
+        preset_name = getattr(xcfg, "stackup_preset", "") or (
+            "JLC08161H-3313" if len(sig_layers) >= 5 else "JLC06161H-3313"
+        )
+        imp_prof = "40_80_ug933" if se_w >= 0.18 else "50_100"
+        try:
+            rcfg_tmp = build_preset_config(preset_name, imp_prof)  # type: ignore[arg-type]
+            for lyr in sig_layers:
+                if lyr.startswith("In"):
+                    se_w_by_lyr[lyr] = rcfg_tmp.se_width(lyr)
+                    diff_w_by_lyr[lyr] = rcfg_tmp.diff_width(lyr)
+        except Exception:
+            pass
 
     if not routes_path.is_file():
         return segs, vias, routed
@@ -885,12 +1053,22 @@ def _parse_routes_txt(
                 vkey = (nid, int(round(ax * 100)), int(round(ay * 100)))
                 if vkey not in seen_vias:
                     seen_vias.add(vkey)
-                    vias.append(Via(nid, Point2D(ax, ay), 0.40, 0.20))
+                    vias.append(Via(nid, Point2D(ax, ay), via_pad, via_drill))
             elif abs(ax - bx) > 1e-6 or abs(ay - by) > 1e-6:
+                lyr_name = sig_layers[az] if 0 <= az < len(sig_layers) else sig_layers[-1]
                 segs.extend(
                     _split_segment_at_neck(
-                        nid, _LAYER_NAMES[az], Point2D(ax, ay), Point2D(bx, by),
-                        is_diff, neck_boxes, ctrl_ref, ctrl_neck_w, dram_neck_w, se_w, diff_w,
+                        nid,
+                        lyr_name,
+                        Point2D(ax, ay),
+                        Point2D(bx, by),
+                        is_diff,
+                        neck_boxes,
+                        ctrl_ref,
+                        ctrl_neck_w,
+                        dram_neck_w,
+                        se_w_by_lyr.get(lyr_name, se_w),
+                        diff_w_by_lyr.get(lyr_name, diff_w),
                     )
                 )
         routed.add(nid)
@@ -917,6 +1095,7 @@ def _compute_route_via_diagnostics(
     routed_ids: Set[int],
     locked_set: Set[int],
     exact_data_vias: int,
+    sig_layers: Sequence[str] = _LAYER_NAMES,
 ) -> Dict[str, object]:
     """Summarize exact via counts for unlocked 2-pin data nets & ACC max path vias."""
     from collections import deque
@@ -981,10 +1160,12 @@ def _compute_route_via_diagnostics(
                 adj.setdefault(b, []).append((a, 0))
         for v in by_net_vias.get(nid, ()):
             vx, vy = int(round(v.pos.x * 100)), int(round(v.pos.y * 100))
-            a = (vx, vy, "F.Cu")
-            b = (vx, vy, "B.Cu")
-            adj.setdefault(a, []).append((b, 1))
-            adj.setdefault(b, []).append((a, 1))
+            for i_l in range(len(sig_layers)):
+                for j_l in range(i_l + 1, len(sig_layers)):
+                    a = (vx, vy, sig_layers[i_l])
+                    b = (vx, vy, sig_layers[j_l])
+                    adj.setdefault(a, []).append((b, 1))
+                    adj.setdefault(b, []).append((a, 1))
 
         def _snap(p_x: float, p_y: float, lyr: str) -> Optional[Tuple[int, int, str]]:
             key = (int(round(p_x * 100)), int(round(p_y * 100)), lyr)
@@ -1033,6 +1214,9 @@ def _compute_route_via_diagnostics(
 def route_with_native_octilinear(
     board: BoardModel,
     *,
+    signal_layers: Optional[Sequence[str]] = None,
+    ortho_bias: int = 0,
+    inner_bonus: int = 0,
     escape_result: Optional[OrderedEscapeResult] = None,
     sketch_plan: Optional[SketchPlan] = None,
     xcfg: Optional[XPConfig] = None,
@@ -1059,9 +1243,10 @@ def route_with_native_octilinear(
     timeout_sec: float = 180.0,
     work_dir: Optional[Path] = None,
 ) -> NativeRouteResult:
-    """Run the generalized C++17 ARM64 octilinear router on ``board``."""
+    """Run the generalized C++17 ARM64 octilinear router on ``board`` (2..6 signal layers)."""
     t0 = time.perf_counter()
     cfg_x = xcfg if xcfg is not None else XPConfig()
+    sig_layers = _resolve_signal_layers(board, signal_layers)
     exe = ensure_native_octilinear_binary()
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix="ddr_native_") if work_dir is None else None
@@ -1074,6 +1259,9 @@ def route_with_native_octilinear(
         ddr_net_ids, neck_boxes = export_board_spec(
             board,
             board_txt,
+            signal_layers=sig_layers,
+            ortho_bias=ortho_bias,
+            inner_bonus=inner_bonus,
             sketch_plan=sketch_plan,
             topology_mode=topology_mode,
             max_data_vias=max_data_vias,
@@ -1106,6 +1294,8 @@ def route_with_native_octilinear(
             "--style", style,
             "--exact-data-vias", str(exact_data_vias),
             "--open-r2", str(open_r2),
+            "--ortho-bias", str(ortho_bias),
+            "--inner-bonus", str(inner_bonus),
             "--max-data-vias", str(max_data_vias),
             "--max-acc-vias", str(max_acc_vias),
         ]
@@ -1123,6 +1313,7 @@ def route_with_native_octilinear(
             board,
             neck_boxes,
             cfg_x,
+            signal_layers=sig_layers,
             locked_segments=locked_segments,
             locked_vias=locked_vias,
             locked_net_ids=locked_set,
@@ -1135,7 +1326,9 @@ def route_with_native_octilinear(
             bad_bends, total_bends = int(bend_res[0]), int(bend_res[1])
         else:
             bad_bends, total_bends = int(bend_res), 0
-        via_diag = _compute_route_via_diagnostics(board, segs, vias, routed, locked_set, exact_data_vias)
+        via_diag = _compute_route_via_diagnostics(
+            board, segs, vias, routed, locked_set, exact_data_vias, sig_layers=sig_layers
+        )
         return NativeRouteResult(
             success=(proc.returncode == 0 and not unrouted),
             topology_mode=topology_mode,
@@ -1158,6 +1351,9 @@ def route_with_native_octilinear(
                 "segment_count": len(segs),
                 "via_count": len(vias),
                 "neck_boxes": neck_boxes,
+                "signal_layers": list(sig_layers),
+                "ortho_bias": ortho_bias,
+                "inner_bonus": inner_bonus,
                 "exact_data_vias": exact_data_vias,
                 "open_r2": open_r2,
                 "avoid_in2_voids": avoid_in2_voids,

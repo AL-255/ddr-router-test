@@ -263,11 +263,26 @@ def _resolve_diff_geometry(
     xcfg: Optional[XPConfig],
 ) -> Tuple[str, float, float, XPConfig]:
     preset_raw = (stackup_preset or (xcfg.stackup_preset if xcfg else "JLC04161H-3313")).strip()
-    is_7628 = "7628" in preset_raw.upper()
-    canon_preset = "JLC04161H-7628" if is_7628 else "JLC04161H-3313"
+    upper_raw = preset_raw.upper()
+    is_7628 = "7628" in upper_raw
+    if "02161H-2L" in upper_raw or upper_raw.endswith("-2L"):
+        canon_preset = "JLC02161H-2L"
+        default_w_diff = 0.130
+    elif "06161H" in upper_raw:
+        canon_preset = "JLC06161H-3313"
+        default_w_diff = 0.115
+    elif "08161H" in upper_raw:
+        canon_preset = "JLC08161H-3313"
+        default_w_diff = 0.115
+    elif is_7628:
+        canon_preset = "JLC04161H-7628"
+        default_w_diff = 0.200
+    else:
+        canon_preset = "JLC04161H-3313"
+        default_w_diff = 0.120
 
     if xcfg is None:
-        rcfg = build_preset_config(canon_preset, "50_100", "fly_by")
+        rcfg = build_preset_config(canon_preset, "50_100", "fly_by")  # type: ignore[arg-type]
         eff_xcfg = XPConfig.from_router_config(rcfg)
     else:
         eff_xcfg = copy.copy(xcfg)
@@ -276,6 +291,13 @@ def _resolve_diff_geometry(
         w_diff = 0.200 if (xcfg is None or "7628" not in xcfg.stackup_preset.upper()) else float(xcfg.diff_width_mm)
         if abs(w_diff - 0.120) < 1e-4:
             w_diff = 0.200
+        g_diff = 0.180 if xcfg is None else float(xcfg.diff_gap_mm)
+    elif canon_preset != "JLC04161H-3313":
+        w_diff = (
+            default_w_diff
+            if (xcfg is None or xcfg.stackup_preset.upper() != canon_preset.upper())
+            else float(xcfg.diff_width_mm)
+        )
         g_diff = 0.180 if xcfg is None else float(xcfg.diff_gap_mm)
     else:
         w_diff = 0.120 if (xcfg is None or "7628" in xcfg.stackup_preset.upper()) else float(xcfg.diff_width_mm)
@@ -540,12 +562,24 @@ class _BackboneCollisionChecker:
         self._dirty: Set[str] = set()
         self._all_vias: List[Via] = []
 
+        all_cu_layers = ("F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "B.Cu")
+        self._inner_signal_layers: Set[str] = {
+            lyr
+            for lyr in ("In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu")
+            if lyr in board.layers and board.layers[lyr].layer_type == "signal"
+        }
+        self._inner_plane_layers: Set[str] = {
+            lyr
+            for lyr in ("In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu")
+            if lyr not in self._inner_signal_layers
+        }
+
         for fp in board.footprints.values():
             for pad in fp.pads:
                 pgeom = _pad_exact_geometry(pad)
                 plyrs = [
                     lyr
-                    for lyr in ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+                    for lyr in all_cu_layers
                     if lyr in pad.layers or "*.Cu" in pad.layers
                 ]
                 for lyr in plyrs:
@@ -554,7 +588,7 @@ class _BackboneCollisionChecker:
         for seg in list(board.segments) + list(extra_segments):
             if seg.net_id in exclude_net_ids:
                 continue
-            if seg.layer in ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu") and seg.length_mm > 1e-5:
+            if seg.layer in all_cu_layers and seg.length_mm > 1e-5:
                 self._add_item(seg.layer, seg.net_id, "segment", seg.to_copper_polygon())
 
         for v in list(board.vias) + list(extra_vias):
@@ -644,7 +678,8 @@ class _BackboneCollisionChecker:
                 min_margin = min(min_margin, m)
 
         search_r = r_pad + max(self.min_cu_clr, self.min_hole_clr) + 0.35
-        for lyr in ("F.Cu", "B.Cu"):
+        sig_cu_layers = ("F.Cu", "B.Cu") + tuple(sorted(self._inner_signal_layers))
+        for lyr in sig_cu_layers:
             tree = self._tree(lyr)
             if tree is None:
                 continue
@@ -662,7 +697,7 @@ class _BackboneCollisionChecker:
                 min_margin = min(min_margin, m)
 
         inner_search_r = r_drl + self.min_inner_hole_clr + 0.35
-        for lyr in ("In1.Cu", "In2.Cu"):
+        for lyr in sorted(self._inner_plane_layers):
             tree = self._tree(lyr)
             if tree is None:
                 continue
@@ -6997,6 +7032,40 @@ def synthesize_coupled_diff_backbones(
         if bl.dqs_pair is not None:
             diff_ids.update((bl.dqs_pair.pos_net_id, bl.dqs_pair.neg_net_id))
 
+    if not diff_ids:
+        return DiffBackbonePlan(
+            topology_mode=topology_mode,
+            stackup_preset=canon_preset,
+            diff_width_mm=w_diff,
+            diff_gap_mm=g_diff,
+            c2c_mm=round(w_diff + g_diff, 6),
+            locked_net_ids=set(),
+            segments=[],
+            vias=[],
+            bays=[],
+            reserved_keepout_segments=[],
+            pairs={},
+            coupled_segment_pairs=[],
+            coupled_vertex_pairs=[],
+            diagnostics={
+                "pair_count": 0,
+                "locked_net_count": 0,
+                "segment_count": 0,
+                "via_count": 0,
+                "bay_count": 0,
+                "keepout_segment_count": 0,
+                "non_obtuse_bends": 0,
+                "total_bends": 0,
+                "worst_intra_pair_skew_mm": 0.0,
+                "min_open_coupled_pct": 100.0,
+                "synthesizer_mode": "no_diff_pairs",
+                "used_fast_zynq_scaffold": False,
+                "ctrl_ref": ctrl_ref,
+                "dram_refs": list(dram_refs),
+            },
+            _scaffold={"scaffolds": [], "ctrl_ref": ctrl_ref},
+        )
+
     # Fast Zynq-7020 South-of-2-DRAM coupled-backbone scaffold path (strictly gated & verified)
     if _is_south_of_2dram_horizontal_layout(ctrl_bbox, dram_refs, dram_bboxes):
         try:
@@ -7242,10 +7311,17 @@ def synthesize_coupled_diff_backbones(
                 scs.append(ck_sc)
         return scs
 
-    if len(dram_refs) > 2:
+    has_ck_pairs = len(board.ddr_groups.clock_pairs) > 0
+    if not has_ck_pairs:
+        order_trials: List[Tuple[bool, bool, bool]] = [
+            (False, True, False),
+            (False, True, True),
+            (False, False, False),
+        ]
+    elif len(dram_refs) > 2:
         # Dense multi-DRAM controllers (e.g. 1.00 mm-pitch 900-ball Kintex-7): reserve DQS ctrl dogbones first,
         # route DQS0..K on B.Cu, then route CK (with F.Cu outer-branch alley bridge if B.Cu is full)!
-        order_trials: List[Tuple[bool, bool, bool]] = [
+        order_trials = [
             (False, True, False),
             (False, True, True),
             (True, True, True),
@@ -7334,6 +7410,8 @@ def retune_coupled_diff_backbones(
     phase_trim_tol_mm: float = 0.020,
 ) -> DiffBackbonePlan:
     """Contract or expand each DQS & CK coupled trombone after SE routing and close |L_P - L_N| <= 0.03 mm."""
+    if not backbone_plan.pairs or not backbone_plan.locked_net_ids:
+        return backbone_plan
     canon_preset, w_diff, g_diff, eff_xcfg = _resolve_diff_geometry(
         backbone_plan.stackup_preset, xcfg
     )

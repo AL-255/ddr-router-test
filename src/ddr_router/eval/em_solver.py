@@ -49,15 +49,40 @@ DEFAULT_MIN_OVERLAP_MM = 0.20
 
 _SOLVER_CACHE_VERSION = "fvm2d_v1"
 _LUT_LOCK = threading.Lock()
-_LUT_MEMORY_CACHE: Dict[Tuple[str, str], "EmFieldLut"] = {}
+_LUT_MEMORY_CACHE: Dict[Tuple[Any, ...], "EmFieldLut"] = {}
 _DIRECT_PDE_CACHE: Dict[Tuple[Any, ...], Tuple[np.ndarray, np.ndarray]] = {}
 
-StackupName = Literal["JLC04161H-3313", "JLC04161H-7628"]
+StackupName = Literal[
+    "JLC02161H-2L",
+    "JLC04161H-3313",
+    "JLC04161H-7628",
+    "JLC06161H-3313",
+    "JLC08161H-3313",
+]
+
+_ALL_COPPER_ORDER: Tuple[str, ...] = (
+    "F.Cu",
+    "In1.Cu",
+    "In2.Cu",
+    "In3.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In6.Cu",
+    "B.Cu",
+)
+_ALL_COPPER_SET = frozenset(_ALL_COPPER_ORDER)
+_INNER_COPPER_SET = frozenset(lyr for lyr in _ALL_COPPER_ORDER if lyr.startswith("In"))
 
 
 def normalize_stackup_name(stackup: str) -> StackupName:
-    """Normalize stackup preset strings to canonical JLCPCB 4-layer preset names."""
+    """Normalize stackup preset strings to canonical JLCPCB 2/4/6/8-layer preset names."""
     s = (stackup or "JLC04161H-3313").upper().strip()
+    if "02161" in s or s.endswith("-2L") or s == "2L":
+        return "JLC02161H-2L"
+    if "08161" in s or "8L" in s:
+        return "JLC08161H-3313"
+    if "06161" in s or "6L" in s:
+        return "JLC06161H-3313"
     if "7628" in s:
         return "JLC04161H-7628"
     return "JLC04161H-3313"
@@ -65,15 +90,14 @@ def normalize_stackup_name(stackup: str) -> StackupName:
 
 def _normalize_layer(layer: str) -> str:
     lyr = (layer or "F.Cu").strip()
-    if lyr in {"F.Cu", "B.Cu", "In1.Cu", "In2.Cu"}:
+    if lyr in _ALL_COPPER_SET:
         return lyr
     low = lyr.lower()
     if "b.cu" in low or "bottom" in low:
         return "B.Cu"
-    if "in1" in low:
-        return "In1.Cu"
-    if "in2" in low:
-        return "In2.Cu"
+    for idx in range(1, 7):
+        if f"in{idx}" in low:
+            return f"In{idx}.Cu"
     return "F.Cu"
 
 
@@ -126,9 +150,9 @@ def build_cross_section(
     lyr = _normalize_layer(layer)
     cfg = build_preset_config(stackup_preset=st, impedance_profile="50_100")
     d = cfg.stackup.dielectric
-    se_w = float(cfg.impedance.single_ended.width_mm.get("F.Cu", 0.140))
-    diff_w = float(cfg.impedance.differential.width_mm.get("F.Cu", 0.120))
-    diff_g = float(cfg.impedance.differential.gap_mm.get("F.Cu", 0.180))
+    se_w = float(cfg.se_width(lyr))
+    diff_w = float(cfg.diff_width(lyr))
+    diff_g = float(cfg.diff_gap(lyr))
 
     if lyr in {"F.Cu", "B.Cu"}:
         return StackupCrossSection(
@@ -150,7 +174,31 @@ def build_cross_section(
             core_er=float(d.core_er),
         )
 
-    # Inner layer (In1.Cu / In2.Cu): solid opposing plane sits across the thick core,
+    # 6L/8L dedicated stripline signal layers enclosed between lower & upper reference planes
+    if lyr in d.stripline_h_lower_mm and lyr in d.stripline_h_upper_mm:
+        er_sl = float(d.stripline_er if d.stripline_er is not None else d.prepreg_er)
+        return StackupCrossSection(
+            stackup=st,
+            layer=lyr,
+            mode="inner_embedded",
+            h_sub_mm=float(d.stripline_h_lower_mm[lyr]),
+            er_sub=er_sl,
+            t_cu_mm=float(d.inner_copper_mm),
+            t_sm_mm=0.0,
+            er_sm=float(d.soldermask_er),
+            h_top_diel_mm=float(d.stripline_h_upper_mm[lyr]),
+            er_top_diel=er_sl,
+            top_ground_plane=True,
+            nominal_se_w_mm=se_w,
+            nominal_diff_w_mm=diff_w,
+            nominal_diff_g_mm=diff_g,
+            target_se_ohm=float(cfg.impedance.single_ended.target_ohm),
+            target_diff_ohm=float(cfg.impedance.differential.target_ohm),
+            board_thickness_mm=float(cfg.stackup.board_thickness_mm),
+            core_er=float(d.core_er),
+        )
+
+    # Inner plane layer (e.g., 4L In1.Cu / In2.Cu): solid opposing plane sits across thick core,
     # while prepreg + soldermask + air lie on the outer side unless top_ground_plane=True.
     return StackupCrossSection(
         stackup=st,
@@ -301,7 +349,12 @@ def _build_stretched_grid(
 
     x_uniq = sorted({round(v, 8) for v in x_anchors})
     xs_list = [x_uniq[0]]
-    local_fine = fine_mm if xsec.mode == "microstrip" else max(fine_mm, 0.008)
+    is_thin_stripline = (
+        xsec.mode == "inner_embedded"
+        and xsec.top_ground_plane
+        and min(xsec.h_sub_mm, xsec.h_top_diel_mm) < 0.30
+    )
+    local_fine = fine_mm if (xsec.mode == "microstrip" or is_thin_stripline) else max(fine_mm, 0.008)
     for a, b in zip(x_uniq[:-1], x_uniq[1:]):
         mid = 0.5 * (a + b)
         span = b - a
@@ -891,12 +944,11 @@ def get_em_lut(
     """Get or build the memoized PDE-backed LUT for (stackup, layer)."""
     st = normalize_stackup_name(stackup)
     lyr = _normalize_layer(layer)
-    mode_key = "microstrip" if lyr in {"F.Cu", "B.Cu"} else "inner_embedded"
-    key = (st, mode_key)
+    xsec = build_cross_section(st, lyr)
+    key = xsec.cache_key()
     with _LUT_LOCK:
         lut = _LUT_MEMORY_CACHE.get(key)
         if lut is None:
-            xsec = build_cross_section(st, lyr)
             lut = EmFieldLut(xsec)
             _LUT_MEMORY_CACHE[key] = lut
         return lut
@@ -1089,25 +1141,61 @@ def _extract_parallel_overlaps(
     return overlaps
 
 
+def _adjacent_reference_plane_map(stackup: StackupName) -> Dict[str, str]:
+    """Map each active signal layer to its nearest reference plane layer in stack order."""
+    cfg = build_preset_config(stackup_preset=stackup, impedance_profile="50_100")
+    planes = cfg.stackup.plane_layers
+    if not planes:
+        return {}
+    active_set = set(cfg.stackup.signal_layers) | set(planes.keys())
+    ordered = [lyr for lyr in _ALL_COPPER_ORDER if lyr in active_set]
+    idx_map = {lyr: idx for idx, lyr in enumerate(ordered)}
+    plane_list = [lyr for lyr in ordered if lyr in planes]
+    if not plane_list:
+        return {}
+    ref_map: Dict[str, str] = {}
+    for sig in cfg.stackup.signal_layers:
+        s_idx = idx_map.get(sig, 0)
+        best_plane = min(
+            plane_list,
+            key=lambda pl: (
+                abs(idx_map[pl] - s_idx),
+                0 if planes[pl].role == "ground_ref" else 1,
+            ),
+        )
+        ref_map[sig] = best_plane
+    return ref_map
+
+
 def _analyze_ref_plane_crossings(
     board: BoardModel,
     hs_segs: Sequence[TraceSegment],
+    *,
+    stackup: StackupName = "JLC04161H-3313",
 ) -> Tuple[int, float, int, float]:
-    """Detect outer-layer HS segments crossing true plane voids/splits vs via antipads.
+    """Detect HS segments crossing true plane voids/splits vs via antipads.
 
-    Separates:
-      - ``void_crossings`` / ``void_length_mm``: crossings outside the primary reference
-        zone envelope, across split-plane islands (e.g., VTT cutout inside VDD_DDR), or
-        over large plane cutouts (hole area >= 1.0 mm^2).
-      - ``antipad_crossings``: crossings over small via/pad antipad holes (area < 1.0 mm^2).
+    On plane-less 2-layer boards (``JLC02161H-2L`` or 0 inner planes with ``len(board.zones) == 0``),
+    skips missing inner-plane void penalties cleanly and returns ``ref_plane_coverage_pct = 100.0``.
 
     Returns ``(void_crossings, void_length_mm, antipad_crossings, coverage_pct)``.
     """
-    layer_to_ref = {"F.Cu": "In1.Cu", "B.Cu": "In2.Cu"}
+    has_inner_cu_decl = any(
+        name.startswith("In") and name.endswith(".Cu") for name in board.layers
+    )
+    if stackup == "JLC02161H-2L" or (
+        len(board.zones) == 0 and len(board.layers) > 0 and not has_inner_cu_decl
+    ):
+        return 0, 0.0, 0, 100.0
+
+    layer_to_ref = _adjacent_reference_plane_map(stackup)
+    if not layer_to_ref:
+        return 0, 0.0, 0, 100.0
+
     ref_macro_poly: Dict[str, Optional[Polygon]] = {}
     ref_antipad_trees: Dict[str, Optional[STRtree]] = {}
 
-    for ref_lyr in ("In1.Cu", "In2.Cu"):
+    for ref_lyr in sorted(set(layer_to_ref.values())):
         zones = board.get_zones_on_layer(ref_lyr)
         if not zones:
             ref_macro_poly[ref_lyr] = None
@@ -1284,9 +1372,10 @@ def _evaluate_em_pair(
     """Single-pass 2D Laplace PDE + MTL evaluation returning both internal & contract metrics."""
     t_start = time.perf_counter()
     st = normalize_stackup_name(stackup)
+    cfg_st = build_preset_config(stackup_preset=st, impedance_profile="50_100")
+    plane_layer_set = set(cfg_st.stackup.plane_layers.keys())
     lut_outer = get_em_lut(st, "F.Cu")
     xsec_outer = lut_outer.xsec
-    has_inner = False
 
     hs_ids = board.ddr_groups.all_ddr_net_ids
     diff_ids: set[int] = set()
@@ -1303,16 +1392,24 @@ def _evaluate_em_pair(
 
     hs_segs = [s for s in board.segments if s.net_id in hs_ids and s.length_mm > 1e-5]
     inner_len_mm = 0.0
+    plane_layer_hs_len_mm = 0.0
+    luts_by_layer: Dict[str, EmFieldLut] = {"F.Cu": lut_outer, "B.Cu": lut_outer}
     for s in hs_segs:
-        if s.layer in {"In1.Cu", "In2.Cu"}:
-            has_inner = True
+        norm_l = _normalize_layer(s.layer)
+        if norm_l in _INNER_COPPER_SET:
             inner_len_mm += s.length_mm
-    lut_inner = get_em_lut(st, "In2.Cu") if has_inner else None
+        if norm_l in plane_layer_set:
+            plane_layer_hs_len_mm += s.length_mm
+        if norm_l not in luts_by_layer:
+            luts_by_layer[norm_l] = get_em_lut(st, norm_l)
 
     def _lut_for(layer: str) -> EmFieldLut:
-        if layer in {"In1.Cu", "In2.Cu"} and lut_inner is not None:
-            return lut_inner
-        return lut_outer
+        norm_l = _normalize_layer(layer)
+        lut = luts_by_layer.get(norm_l)
+        if lut is None:
+            lut = get_em_lut(st, norm_l)
+            luts_by_layer[norm_l] = lut
+        return lut
 
     # Nominal EM phase velocity from 2D PDE LUT
     z0_se_nom, dly_se_nom, er_se_nom = lut_outer.se_query(xsec_outer.nominal_se_w_mm)
@@ -1557,7 +1654,9 @@ def _evaluate_em_pair(
             multi_fext_pct = mtl_m.multi_agg_fext_pct_swing
 
     # 5. Reference-plane zone void & split crossings
-    void_x, void_len_mm, antipad_x, ref_cov_pct = _analyze_ref_plane_crossings(board, hs_segs)
+    void_x, void_len_mm, antipad_x, ref_cov_pct = _analyze_ref_plane_crossings(
+        board, hs_segs, stackup=st
+    )
 
     # 6. Accordion self-coupling push-out (same-net parallel meander legs)
     same_overlaps = _extract_parallel_overlaps(
@@ -1666,7 +1765,7 @@ def _evaluate_em_pair(
         worst_victim_multi_next_pct=result.multi_agg_worst_next_pct_swing,
         worst_victim_multi_fext_pct=result.multi_agg_worst_fext_pct_swing,
         ref_plane_coverage_pct=result.ref_plane_coverage_pct,
-        inner_layer_hs_length_mm=result.inner_layer_hs_length_mm,
+        inner_layer_hs_length_mm=plane_layer_hs_len_mm,
         accordion_pushout_ps=result.accordion_delay_pushout_ps,
     )
     metrics = EmCrosstalkImpedanceMetrics(

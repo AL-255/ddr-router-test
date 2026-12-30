@@ -8,7 +8,14 @@ from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple
 
 TaskName = Literal["zynq7020", "kintex7"]
 TopologyMode = Literal["fly_by", "t_topology", "daisy_chain", "star", "multidrop"]
-StackupPreset = Literal["JLC04161H-3313", "JLC04161H-7628"]
+StackupPreset = Literal[
+    "JLC02161H-2L",
+    "JLC04161H-3313",
+    "JLC04161H-7628",
+    "JLC06161H-3313",
+    "JLC08161H-3313",
+    "custom",
+]
 ObjectiveDirection = Literal["max", "min"]
 
 # Canonical multi-objective Pareto set evaluated per task across boards.

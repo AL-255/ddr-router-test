@@ -56,9 +56,15 @@ from .accordion_tuner import (
     tune_em_uncontrolled_via_accordions,
 )
 from .post_optimize import (
+    NON_CU_LAYER,
+    THROUGH_ALL_LAYERS,
+    _LAYERS,
     _LAYER_IDX,
     _SparseLP,
+    _board_plane_layers,
+    _board_signal_layers,
     _compute_ndram_deficits,
+    _expand_vias_for_delay_model,
     _in_bga_collar,
     _is_data_net,
     _is_diff_net,
@@ -66,6 +72,7 @@ from .post_optimize import (
     _net_name,
     _nominal_width_for_net,
     _pad_exact_geometry,
+    _pad_layer_code,
     _proj,
     _resolve_locked_set,
     maximize_safe_trace_widths,
@@ -156,14 +163,14 @@ def _discover_coupled_vertex_bindings(
 
     pts_by_nl: Dict[Tuple[int, str], Dict[Tuple[float, float], Point2D]] = defaultdict(dict)
     for s in segs:
-        if s.layer not in ("F.Cu", "B.Cu"):
+        if s.layer not in _LAYER_IDX:
             continue
         pts_by_nl[(s.net_id, s.layer)][_pt_k(s.start)] = s.start
         pts_by_nl[(s.net_id, s.layer)][_pt_k(s.end)] = s.end
 
     group_seq = 0
     for p_nid, n_nid in _diff_partner_pairs(board):
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in _LAYERS:
             p_map = pts_by_nl.get((p_nid, lyr), {})
             n_map = pts_by_nl.get((n_nid, lyr), {})
             if not p_map and not n_map:
@@ -222,7 +229,7 @@ def _measure_coupled_gap_max_err(
     target_gap = xcfg.diff_gap_mm
     max_err = 0.0
     for p_nid, n_nid in _diff_partner_pairs(board):
-        for lyr in ("F.Cu", "B.Cu"):
+        for lyr in _LAYERS:
             p_segs = [s for s in segs if s.net_id == p_nid and s.layer == lyr and s.length_mm >= 0.25]
             n_segs = [s for s in segs if s.net_id == n_nid and s.layer == lyr and s.length_mm >= 0.25]
             if not p_segs or not n_segs:
@@ -287,7 +294,7 @@ def _choose_free_normal_sign(
         for h in hits:
             if obs_nets[h] == seg.net_id:
                 continue
-            if obs_layers[h] != lyr_idx and obs_layers[h] != 2:
+            if obs_layers[h] != lyr_idx and obs_layers[h] != THROUGH_ALL_LAYERS:
                 continue
             d = float(probe.distance(obs_geos[h]))
             if d < min_d:
@@ -313,12 +320,13 @@ def _subdivide_with_elastic_hinges(
     ``forced_seg_windows`` maps ``seg_idx -> (s_start, s_end, normal_sign)`` for targeted
     neighbor-plow bay inflation around a specific longitudinal window.
     """
+    sig_layers_set = set(_board_signal_layers(board))
     obs_geos_list: List[Any] = [s.to_centerline() for s in segs if s.length_mm > 1e-5]
-    obs_lyrs_list: List[int] = [_LAYER_IDX.get(s.layer, 3) for s in segs if s.length_mm > 1e-5]
+    obs_lyrs_list: List[int] = [_LAYER_IDX.get(s.layer, NON_CU_LAYER) for s in segs if s.length_mm > 1e-5]
     obs_nets_list: List[int] = [s.net_id for s in segs if s.length_mm > 1e-5]
     for v in vias:
         obs_geos_list.append(Point(v.pos.x, v.pos.y))
-        obs_lyrs_list.append(2)
+        obs_lyrs_list.append(THROUGH_ALL_LAYERS)
         obs_nets_list.append(v.net_id)
     obs_geos = np.asarray(obs_geos_list, dtype=object)
     obs_lyrs = np.asarray(obs_lyrs_list, dtype=int)
@@ -362,7 +370,7 @@ def _subdivide_with_elastic_hinges(
         if (
             forced is None
             and L >= 0.72
-            and s.layer in ("F.Cu", "B.Cu")
+            and s.layer in sig_layers_set
             and (not _is_diff_net(board, s.net_id))
             and (not (lock_meanders and s.is_meander))
         ):
@@ -389,7 +397,7 @@ def _subdivide_with_elastic_hinges(
 
         eff_forced = forced if forced is not None else via_pinch_win
         can_sub = (
-            s.layer in ("F.Cu", "B.Cu")
+            s.layer in sig_layers_set
             and (not _is_diff_net(board, s.net_id))
             and (not (lock_meanders and s.is_meander))
             and (
@@ -561,6 +569,8 @@ def _verify_round_step_clean(
     ddr_ids = {s.net_id for s in cand_segs} | {v.net_id for v in cand_vias}
     min_clr = xcfg.min_clearance_mm
     hole_clr = xcfg.min_via_hole_clearance_mm
+    n_cu = len(_LAYERS)
+    plane_lyr_idxs = sorted(_LAYER_IDX[l] for l in _board_plane_layers(board) if l in _LAYER_IDX)
 
     # Build full geometry arrays for cand
     m = len(cand_segs)
@@ -577,7 +587,7 @@ def _verify_round_step_clean(
         else list(geos)
     )
     nets: List[int] = [s.net_id for s in cand_segs]
-    lyrs: List[int] = [_LAYER_IDX.get(s.layer, 3) for s in cand_segs]
+    lyrs: List[int] = [_LAYER_IDX.get(s.layer, NON_CU_LAYER) for s in cand_segs]
     rads: List[float] = [0.5 * s.width_mm for s in cand_segs]
     is_via: List[bool] = [False] * m
     drills: List[float] = [0.0] * m
@@ -586,21 +596,15 @@ def _verify_round_step_clean(
         geos.append(Point(v.pos.x, v.pos.y))
         pre_geos.append(Point(pv.pos.x, pv.pos.y))
         nets.append(v.net_id)
-        lyrs.append(2)
+        lyrs.append(THROUGH_ALL_LAYERS)
         rads.append(0.5 * v.pad_mm)
         is_via.append(True)
         drills.append(0.5 * v.drill_mm)
 
     for fp in board.footprints.values():
-        fp_l = _LAYER_IDX.get(fp.layer, 3)
         for p in fp.pads:
             pg, pr = _pad_exact_geometry(p, fp.reference, board)
-            plyrs = [0, 1] if "*.Cu" in p.layers else (
-                ([0] if "F.Cu" in p.layers else []) + ([1] if "B.Cu" in p.layers else [])
-            )
-            if not plyrs and fp_l in (0, 1):
-                plyrs = [fp_l]
-            lc = 2 if len(plyrs) == 2 else (plyrs[0] if plyrs else 3)
+            lc = _pad_layer_code(p, fp.layer)
             pth = getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
             geos.append(pg)
             pre_geos.append(pg)
@@ -616,7 +620,7 @@ def _verify_round_step_clean(
         geos.append(s.to_centerline())
         pre_geos.append(s.to_centerline())
         nets.append(-1)
-        lyrs.append(_LAYER_IDX.get(s.layer, 3))
+        lyrs.append(_LAYER_IDX.get(s.layer, NON_CU_LAYER))
         rads.append(0.5 * s.width_mm)
         is_via.append(False)
         drills.append(0.0)
@@ -627,7 +631,7 @@ def _verify_round_step_clean(
         geos.append(Point(v.pos.x, v.pos.y))
         pre_geos.append(Point(v.pos.x, v.pos.y))
         nets.append(-1)
-        lyrs.append(2)
+        lyrs.append(THROUGH_ALL_LAYERS)
         rads.append(0.5 * v.pad_mm)
         is_via.append(True)
         drills.append(0.5 * v.drill_mm)
@@ -639,17 +643,19 @@ def _verify_round_step_clean(
     r_arr = np.asarray(rads, dtype=float)
     v_arr = np.asarray(is_via, dtype=bool)
     d_arr = np.asarray(drills, dtype=float)
+    is_plane_arr = np.isin(l_arr, plane_lyr_idxs) if plane_lyr_idxs else np.zeros(len(l_arr), dtype=bool)
 
     n_mov = m + len(cand_vias)
     tree = STRtree(g_arr)
     qi, qj = tree.query(g_arr[:n_mov], predicate="dwithin", distance=1.10)
     mask = (qi != qj) & (n_arr[qi] != n_arr[qj]) & (
-        ((l_arr[qi] == l_arr[qj]) & (l_arr[qi] < 3))
-        | ((l_arr[qi] == 2) & (l_arr[qj] < 3))
-        | ((l_arr[qj] == 2) & (l_arr[qi] < 3))
+        ((l_arr[qi] == l_arr[qj]) & (l_arr[qi] < n_cu))
+        | ((l_arr[qi] == THROUGH_ALL_LAYERS) & (l_arr[qj] < n_cu) & (~is_plane_arr[qj]))
+        | ((l_arr[qj] == THROUGH_ALL_LAYERS) & (l_arr[qi] < n_cu) & (~is_plane_arr[qi]))
+        | ((l_arr[qi] == THROUGH_ALL_LAYERS) & (l_arr[qj] == THROUGH_ALL_LAYERS))
     )
     # Also check moved vias against inner-plane support tracks!
-    inner_via_mask = (qi != qj) & v_arr[qi] & (l_arr[qj] == 3) & (n_arr[qi] != n_arr[qj])
+    inner_via_mask = (qi != qj) & v_arr[qi] & is_plane_arr[qj] & (n_arr[qi] != n_arr[qj])
     full_mask = mask | inner_via_mask
     qi, qj = qi[full_mask], qj[full_mask]
 
@@ -657,19 +663,20 @@ def _verify_round_step_clean(
         d_now = distance(g_arr[qi], g_arr[qj])
         via_cu_clr = min_clr + 0.008
         via_hole_req = hole_clr + 0.008
-        req_cu = r_arr[qi] + r_arr[qj] + min_clr
+        plane_pair = v_arr[qi] & is_plane_arr[qj]
+        req_cu = np.where(plane_pair, 0.0, r_arr[qi] + r_arr[qj] + min_clr)
         req_h_j = np.where(
-            v_arr[qj],
+            v_arr[qj] & (~plane_pair),
             r_arr[qi] + np.maximum(r_arr[qj] + via_cu_clr, d_arr[qj] + via_hole_req),
             0.0,
         )
         req_h_i = np.where(
-            v_arr[qi],
+            v_arr[qi] & (~plane_pair),
             np.maximum(r_arr[qi] + via_cu_clr, d_arr[qi] + via_hole_req) + r_arr[qj],
             0.0,
         )
         req_hh = np.where(v_arr[qi] & v_arr[qj], d_arr[qi] + d_arr[qj] + via_hole_req + 0.04, 0.0)
-        req_in = np.where(v_arr[qi] & (l_arr[qj] == 3), d_arr[qi] + r_arr[qj] + 0.268, 0.0)
+        req_in = np.where(plane_pair, d_arr[qi] + r_arr[qj] + 0.268, 0.0)
         req = np.maximum.reduce([req_cu, req_h_j, req_h_i, req_hh, req_in])
         if same_seg_count:
             d_pre = distance(pg_arr[qi], pg_arr[qj])
@@ -687,7 +694,7 @@ def _verify_round_step_clean(
             by_nl_lines: Dict[Tuple[int, int], List[LineString]] = defaultdict(list)
             for s0 in pre_segs:
                 if s0.length_mm >= 1e-6:
-                    by_nl_lines[(s0.net_id, _LAYER_IDX.get(s0.layer, 3))].append(s0.to_centerline())
+                    by_nl_lines[(s0.net_id, _LAYER_IDX.get(s0.layer, NON_CU_LAYER))].append(s0.to_centerline())
             for k_nl, llist in by_nl_lines.items():
                 pre_union[k_nl] = llist[0] if len(llist) == 1 else MultiLineString(llist)
 
@@ -749,14 +756,14 @@ def _solve_elastic_round(
     ddr_net_ids = {s.net_id for s in segs} | {v.net_id for v in vias}
 
     # Determine which vias are eligible for open-board elastic micro-sliding
+    sig_layers = _board_signal_layers(board)
     pad_pts_by_net: Dict[int, List[Point2D]] = defaultdict(list)
     fixed_keys: Set[Tuple[int, str, float, float]] = set()
     for fp in board.footprints.values():
-        fp_lyrs = ("F.Cu", "B.Cu")
         for p in fp.pads:
             pad_pts_by_net[p.net_id].append(p.pos)
             pk = _pt_k(p.pos)
-            for lyr in fp_lyrs:
+            for lyr in sig_layers:
                 if lyr in p.layers or "*.Cu" in p.layers or fp.layer == lyr:
                     fixed_keys.add((p.net_id, lyr, pk[0], pk[1]))
 
@@ -775,7 +782,7 @@ def _solve_elastic_round(
         if can_slide:
             slidable_via_indices.add(v_i)
         else:
-            for lyr in ("F.Cu", "B.Cu"):
+            for lyr in sig_layers:
                 fixed_keys.add((v.net_id, lyr, vk[0], vk[1]))
 
     if lock_meanders:
@@ -923,10 +930,12 @@ def _solve_elastic_round(
             lp.limit([(c, -val) for c, val in delta_expr], band)
 
     # Build combined obstacle index: [segs (0..m-1), vias (m..m+nv-1), pads, support segs, support vias]
+    n_cu = len(_LAYERS)
+    plane_lyr_idx_set = {_LAYER_IDX[l] for l in _board_plane_layers(board) if l in _LAYER_IDX}
     m = len(segs)
     nv = len(vias)
     obs_nets: List[int] = [s.net_id for s in segs]
-    obs_layers: List[int] = [_LAYER_IDX.get(s.layer, 3) for s in segs]
+    obs_layers: List[int] = [_LAYER_IDX.get(s.layer, NON_CU_LAYER) for s in segs]
     obs_geos: List[Any] = [
         (Point(s.start.x, s.start.y) if s.length_mm < 1e-6 else s.to_centerline())
         for s in segs
@@ -937,22 +946,16 @@ def _solve_elastic_round(
 
     for v in vias:
         obs_nets.append(v.net_id)
-        obs_layers.append(2)
+        obs_layers.append(THROUGH_ALL_LAYERS)
         obs_geos.append(Point(v.pos.x, v.pos.y))
         obs_radii.append(0.5 * v.pad_mm)
         obs_is_via.append(True)
         obs_drill_r.append(0.5 * v.drill_mm)
 
     for fp in board.footprints.values():
-        fp_l = _LAYER_IDX.get(fp.layer, 3)
         for p in fp.pads:
             pgeom, prad = _pad_exact_geometry(p, fp.reference, board)
-            plyrs = [0, 1] if "*.Cu" in p.layers else (
-                ([0] if "F.Cu" in p.layers else []) + ([1] if "B.Cu" in p.layers else [])
-            )
-            if not plyrs and fp_l in (0, 1):
-                plyrs = [fp_l]
-            lc = 2 if len(plyrs) == 2 else (plyrs[0] if plyrs else 3)
+            lc = _pad_layer_code(p, fp.layer)
             is_pth = getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
             obs_nets.append(p.net_id)
             obs_layers.append(lc)
@@ -965,7 +968,7 @@ def _solve_elastic_round(
         if s.net_id in ddr_net_ids or s.length_mm < 1e-6:
             continue
         obs_nets.append(-1)
-        obs_layers.append(_LAYER_IDX.get(s.layer, 3))
+        obs_layers.append(_LAYER_IDX.get(s.layer, NON_CU_LAYER))
         obs_geos.append(s.to_centerline())
         obs_radii.append(0.5 * s.width_mm)
         obs_is_via.append(False)
@@ -975,7 +978,7 @@ def _solve_elastic_round(
         if v.net_id in ddr_net_ids:
             continue
         obs_nets.append(-1)
-        obs_layers.append(2)
+        obs_layers.append(THROUGH_ALL_LAYERS)
         obs_geos.append(Point(v.pos.x, v.pos.y))
         obs_radii.append(0.5 * v.pad_mm)
         obs_is_via.append(True)
@@ -987,6 +990,11 @@ def _solve_elastic_round(
     radii_arr = np.asarray(obs_radii, dtype=float)
     via_arr = np.asarray(obs_is_via, dtype=bool)
     drill_arr = np.asarray(obs_drill_r, dtype=float)
+    is_plane_arr = (
+        np.isin(layers_arr, sorted(plane_lyr_idx_set))
+        if plane_lyr_idx_set
+        else np.zeros(len(layers_arr), dtype=bool)
+    )
     tree = STRtree(geos_arr)
 
     diff_partner_of: Dict[int, int] = {}
@@ -1007,10 +1015,11 @@ def _solve_elastic_round(
     q_i, q_j = tree.query(geos_arr[:n_active], predicate="dwithin", distance=query_d)
 
     same_or_via_lyr = (
-        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < 3))
-        | ((layers_arr[q_i] == 2) & (layers_arr[q_j] < 3))
-        | ((layers_arr[q_j] == 2) & (layers_arr[q_i] < 3))
-        | (via_arr[q_i] & (layers_arr[q_j] == 3))
+        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < n_cu))
+        | ((layers_arr[q_i] == THROUGH_ALL_LAYERS) & (layers_arr[q_j] < n_cu) & (~is_plane_arr[q_j]))
+        | ((layers_arr[q_j] == THROUGH_ALL_LAYERS) & (layers_arr[q_i] < n_cu) & (~is_plane_arr[q_i]))
+        | ((layers_arr[q_i] == THROUGH_ALL_LAYERS) & (layers_arr[q_j] == THROUGH_ALL_LAYERS))
+        | (via_arr[q_i] & is_plane_arr[q_j])
     )
     valid_pair = same_or_via_lyr & (
         ((q_j < n_active) & (q_i < q_j)) | (q_j >= n_active)
@@ -1064,7 +1073,8 @@ def _solve_elastic_round(
             # Hard DRC clearance floor + active DRC-healing spring (>= 0.308 mm around via centers!)
             clr_margin = xcfg.min_clearance_mm + 0.008
             hole_margin = xcfg.min_via_hole_clearance_mm + 0.008
-            req_cu = float(radii_arr[a] + radii_arr[b] + clr_margin)
+            b_is_plane = int(layers_arr[b]) in plane_lyr_idx_set
+            req_cu = 0.0 if (via_arr[a] and b_is_plane) else float(radii_arr[a] + radii_arr[b] + clr_margin)
             req_hj = (
                 float(radii_arr[a] + max(radii_arr[b] + clr_margin, drill_arr[b] + hole_margin))
                 if via_arr[b]
@@ -1072,7 +1082,7 @@ def _solve_elastic_round(
             )
             req_hi = (
                 float(max(radii_arr[a] + clr_margin, drill_arr[a] + hole_margin) + radii_arr[b])
-                if via_arr[a]
+                if (via_arr[a] and not b_is_plane)
                 else 0.0
             )
             req_hh = (
@@ -1080,7 +1090,7 @@ def _solve_elastic_round(
                 if (via_arr[a] and via_arr[b])
                 else 0.0
             )
-            req_in = float(drill_arr[a] + radii_arr[b] + 0.275) if (via_arr[a] and layers_arr[b] == 3) else 0.0
+            req_in = float(drill_arr[a] + radii_arr[b] + 0.275) if (via_arr[a] and b_is_plane) else 0.0
             req_hard = max(req_cu, req_hj, req_hi, req_hh, req_in)
             hard = min(d, req_hard)
             lp.limit(sep, d - hard)
@@ -1090,8 +1100,12 @@ def _solve_elastic_round(
 
             # Impedance-channel inflation spring: open pinched tracks to full nominal SE/diff width!
             if channel_inflate and a < m and (not in_collar[a]):
-                nom_ra = 0.5 * _nominal_width_for_net(board, na, xcfg)
-                nom_rb = 0.5 * _nominal_width_for_net(board, nb, xcfg) if b < m and (not in_collar[b]) else float(radii_arr[b])
+                nom_ra = 0.5 * _nominal_width_for_net(board, na, xcfg, segs[a].layer)
+                nom_rb = (
+                    0.5 * _nominal_width_for_net(board, nb, xcfg, segs[b].layer)
+                    if b < m and (not in_collar[b])
+                    else float(radii_arr[b])
+                )
                 req_nom = max(
                     nom_ra + nom_rb + clr_margin + 0.004,
                     (nom_ra + max(radii_arr[b] + clr_margin, drill_arr[b] + hole_margin)) if via_arr[b] else 0.0,
@@ -1294,6 +1308,9 @@ def _find_gnd_pocket_targets(
     xcfg: XPConfig,
 ) -> List[Point2D]:
     """Identify high-leverage open-board pocket centers within ``<= 1.35 mm`` of uncovered signal vias."""
+    plane_lyrs = _board_plane_layers(board)
+    if not plane_lyrs and not board.zones:
+        return []
     ddr_ids = board.ddr_groups.all_ddr_net_ids
     gnd_ids = set(board.ddr_groups.gnd_net_ids)
     gnd_pts = [v.pos for v in list(board.vias) + list(vias) if v.net_id in gnd_ids]
@@ -1320,7 +1337,7 @@ def _find_gnd_pocket_targets(
             static_geos.append(pg)
             static_reqs.append(pr + vr + 0.11)
     for s in board.segments:
-        if s.layer in ("In1.Cu", "In2.Cu") and s.net_id not in gnd_ids and s.length_mm > 1e-5:
+        if s.layer in plane_lyrs and s.net_id not in gnd_ids and s.length_mm > 1e-5:
             static_geos.append(s.to_centerline())
             static_reqs.append(dr + 0.5 * s.width_mm + 0.28)
 
@@ -1509,12 +1526,13 @@ def _build_plow_plan_for_starved_nets(
     stat_arr = np.asarray(stat_geos, dtype=object) if stat_geos else np.empty(0, dtype=object)
     stat_tree = STRtree(stat_arr) if len(stat_arr) > 0 else None
 
+    sig_layers_set = set(_board_signal_layers(board))
     for nid in sorted(starved_net_ids):
         cand_idxs = sorted(
             [
                 i for i, s in enumerate(segs)
                 if s.net_id == nid
-                and s.layer in ("F.Cu", "B.Cu")
+                and s.layer in sig_layers_set
                 and (not s.is_meander)
                 and s.length_mm >= 1.65
                 and (not _in_bga_collar(board, s.midpoint))
@@ -1652,8 +1670,9 @@ def raise_coupled_diff_targets_with_plow(
         via_hole_kos.append(Point(ov.pos.x, ov.pos.y).buffer(buf_r, quad_segs=8))
 
     dm = DelayModel(rcfg)
+    dm_vias_init = _expand_vias_for_delay_model(board, cur_segs, vias)
     vias_by_net: Dict[int, List[Via]] = defaultdict(list)
-    for v in vias:
+    for v in dm_vias_init:
         vias_by_net[v.net_id].append(v)
 
     def _plow_neighbors_around_coupled_pair(
@@ -2049,10 +2068,11 @@ def elastic_length_breathe_and_plow_accordions(
     # Step 2: Multi-Segment Wide-Gap 45° Accordions + Sub-mm Trapezoids
     #         (ALWAYS pass protect_ids so diff pairs never deform asymmetrically!)
     # ------------------------------------------------------------------
+    dm_vias = _expand_vias_for_delay_model(board, cur_segs, vias)
     sol_in = RoutingSolution(
         routed_net_ids={s.net_id for s in cur_segs} & set(board.ddr_groups.all_ddr_net_ids),
         segments=cur_segs,
-        vias=list(vias),
+        vias=dm_vias,
     )
     tuned_sol, tune_res = tune_em_uncontrolled_via_accordions(
         board,
@@ -2067,6 +2087,7 @@ def elastic_length_breathe_and_plow_accordions(
         byte_clamp_mm=byte_clamp_mm,
         acc_clamp_mm=acc_clamp_mm,
     )
+    tune_res.vias = list(vias)
     cur_segs = list(tuned_sol.segments)
 
     # ------------------------------------------------------------------
@@ -2153,10 +2174,11 @@ def elastic_length_breathe_and_plow_accordions(
                     )
 
         diag_loc: Dict[str, Any] = {}
+        dm_vias_loc = _expand_vias_for_delay_model(board, s_work, vias)
         s_work, extra_sec, _extra_mm = run_shared_branch_vectorized_tuning(
             board,
             s_work,
-            vias,
+            dm_vias_loc,
             dm_zero_cfg,
             dm_zero,
             dram_refs=drams,

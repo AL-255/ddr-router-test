@@ -82,9 +82,43 @@ SPEC_ACC_CK_VIA_CAP = 4
 RETURN_PATH_MAX_DIST_MM = 1.50
 G6_PARITY_LIMIT_MM = 0.050
 STUB_MIN_LENGTH_MM = 0.020
-_COPPER_LAYERS = ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+_COPPER_LAYERS = (
+    "F.Cu",
+    "In1.Cu",
+    "In2.Cu",
+    "In3.Cu",
+    "In4.Cu",
+    "In5.Cu",
+    "In6.Cu",
+    "B.Cu",
+)
 _OUTER_LAYERS = ("F.Cu", "B.Cu")
-_INNER_LAYERS = ("In1.Cu", "In2.Cu")
+_INNER_LAYERS = ("In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu")
+_VALID_STACKUP_PRESETS = frozenset(
+    {
+        "JLC02161H-2L",
+        "JLC04161H-3313",
+        "JLC04161H-7628",
+        "JLC06161H-3313",
+        "JLC08161H-3313",
+    }
+)
+
+
+def _is_planeless_2layer_board(
+    board: BoardModel,
+    config: Optional[RouterConfig] = None,
+) -> bool:
+    """Return True for plane-less 2-layer PCBs (no inner planes and no copper zones)."""
+    if config is not None and (
+        config.stackup.preset == "JLC02161H-2L" or not config.stackup.plane_layers
+    ):
+        if len(board.zones) == 0:
+            return True
+    has_inner_cu = any(
+        name.startswith("In") and name.endswith(".Cu") for name in board.layers
+    )
+    return bool(len(board.zones) == 0 and len(board.layers) > 0 and not has_inner_cu)
 
 
 @dataclass(frozen=True)
@@ -795,20 +829,27 @@ def _count_dangling_stubs(
     return len(stub_lengths), sum(stub_lengths), max(stub_lengths)
 
 
-def _compute_bend_purity(board: BoardModel, ddr_ids: Set[int]) -> Tuple[float, int, int]:
-    """Return `(bend_obtuse_pct, bend_90_count, bend_acute_count)` on outer-layer HS nets."""
+def _compute_bend_purity(
+    board: BoardModel,
+    ddr_ids: Set[int],
+    *,
+    signal_layers: Sequence[str] = _OUTER_LAYERS,
+) -> Tuple[float, int, int]:
+    """Return `(bend_obtuse_pct, bend_90_count, bend_acute_count)` across active signal layers."""
+    sig_set = set(signal_layers) if signal_layers else set(_OUTER_LAYERS)
+
     def _bkey(pt: Point2D, snap: float = 0.005) -> Tuple[int, int]:
         return (int(round(pt.x / snap)), int(round(pt.y / snap)))
 
     pin_keys: Dict[Tuple[int, str], Set[Tuple[int, int]]] = defaultdict(set)
     for v in board.vias:
         if v.net_id in ddr_ids:
-            for lyr in _OUTER_LAYERS:
+            for lyr in sig_set:
                 pin_keys[(v.net_id, lyr)].add(_bkey(v.pos))
     for fp in board.footprints.values():
         for p in fp.pads:
             if p.net_id in ddr_ids:
-                for lyr in _OUTER_LAYERS:
+                for lyr in sig_set:
                     if lyr in p.layers or "*.Cu" in p.layers:
                         pin_keys[(p.net_id, lyr)].add(_bkey(p.pos))
 
@@ -816,7 +857,7 @@ def _compute_bend_purity(board: BoardModel, ddr_ids: Set[int]) -> Tuple[float, i
         lambda: defaultdict(list)
     )
     for seg in board.segments:
-        if seg.net_id not in ddr_ids or seg.layer not in _OUTER_LAYERS or seg.length_mm < 1e-4:
+        if seg.net_id not in ddr_ids or seg.layer not in sig_set or seg.length_mm < 1e-4:
             continue
         dx = seg.end.x - seg.start.x
         dy = seg.end.y - seg.start.y
@@ -855,9 +896,16 @@ def _compute_return_path_coverage_pct(
     board: BoardModel,
     ddr_ids: Set[int],
     *,
+    config: Optional[RouterConfig] = None,
     max_dist_mm: float = RETURN_PATH_MAX_DIST_MM,
 ) -> float:
-    """Compute % of HS signal vias with a GND stitching via or GND PTH pad within `<= max_dist_mm`."""
+    """Compute % of HS signal vias with a GND stitching via or GND PTH pad within `<= max_dist_mm`.
+
+    Plane-less 2-layer boards (no inner planes and no copper zones) have no inner-plane
+    reference transition penalty and return ``100.0``.
+    """
+    if _is_planeless_2layer_board(board, config):
+        return 100.0
     hs_vias = [v for v in board.vias if v.net_id in ddr_ids]
     if not hs_vias:
         return 100.0
@@ -882,19 +930,22 @@ def _compute_return_path_coverage_pct(
 
 
 def _compute_nominal_width_pct(board: BoardModel, config: RouterConfig) -> float:
-    """Compute % of open-board outer-layer HS wirelength at stackup nominal SE/diff width."""
+    """Compute % of open-board active-signal-layer HS wirelength at per-layer nominal SE/diff width."""
     ddr_ids = board.ddr_groups.all_ddr_net_ids
-    nom_se_w = config.se_width("F.Cu")
-    nom_diff_w = config.diff_width("F.Cu")
+    sig_layers = set(config.stackup.signal_layers) or set(_OUTER_LAYERS)
     open_total = 0.0
     open_nom = 0.0
     for seg in board.segments:
-        if seg.net_id not in ddr_ids or seg.layer not in _OUTER_LAYERS or seg.length_mm < 1e-5:
+        if seg.net_id not in ddr_ids or seg.layer not in sig_layers or seg.length_mm < 1e-5:
             continue
         if board.segment_in_bga_neckdown_collar(seg):
             continue
         spec = board.ddr_groups.get(seg.net_id)
-        target_w = nom_diff_w if spec.signal_class.is_differential else nom_se_w
+        target_w = (
+            config.diff_width(seg.layer)
+            if spec.signal_class.is_differential
+            else config.se_width(seg.layer)
+        )
         open_total += seg.length_mm
         if abs(seg.width_mm - target_w) <= 0.008:
             open_nom += seg.length_mm
@@ -915,7 +966,7 @@ def _compute_sk9_diff_coupling(
     if not all_pairs:
         return 100.0, 100.0, True
 
-    nom_diff_g = config.diff_gap("F.Cu")
+    sig_layers = set(config.stackup.signal_layers) or set(_OUTER_LAYERS)
     coupled_pcts: List[float] = []
     all_via_matched = True
     for dp in all_pairs:
@@ -923,15 +974,16 @@ def _compute_sk9_diff_coupling(
             all_via_matched = False
         n_idx = SpatialIndex()
         for seg in board.get_segments_by_net(dp.neg_net_id):
-            if seg.layer in _OUTER_LAYERS:
+            if seg.layer in sig_layers:
                 n_idx.add_segment(seg)
         open_len = 0.0
         coupled_len = 0.0
         for seg in board.get_segments_by_net(dp.pos_net_id):
-            if seg.layer not in _OUTER_LAYERS or seg.length_mm < 1e-4:
+            if seg.layer not in sig_layers or seg.length_mm < 1e-4:
                 continue
             if board.segment_in_bga_neckdown_collar(seg):
                 continue
+            nom_diff_g = config.diff_gap(seg.layer)
             open_len += seg.length_mm
             hits = n_idx.query_nearby(
                 seg.layer, seg.to_copper_polygon(), nom_diff_g + gap_tolerance_mm + 0.10
@@ -954,16 +1006,79 @@ def _rms(values: Sequence[float]) -> float:
     return math.sqrt(sum(v * v for v in values) / len(values))
 
 
+def _resolve_stackup_name(stackup: str, board: Optional[BoardModel] = None) -> str:
+    s = (stackup or "").strip()
+    if s in _VALID_STACKUP_PRESETS:
+        # When caller used default 4L stackup without BoardSpec, honor explicit 2L/6L/8L KiCad layer table
+        if board is not None and board.layers and s == "JLC04161H-3313":
+            cu_cnt = sum(1 for lyr in board.layers if lyr in _COPPER_LAYERS)
+            if cu_cnt == 2:
+                return "JLC02161H-2L"
+            if cu_cnt == 6:
+                return "JLC06161H-3313"
+            if cu_cnt >= 8:
+                return "JLC08161H-3313"
+        return s
+    su = s.upper()
+    if "02161" in su or su.endswith("-2L") or su == "2L":
+        return "JLC02161H-2L"
+    if "08161" in su or "8L" in su:
+        return "JLC08161H-3313"
+    if "06161" in su or "6L" in su:
+        return "JLC06161H-3313"
+    if "7628" in su:
+        return "JLC04161H-7628"
+    return "JLC04161H-3313"
+
+
 def _resolve_board_config(board: BoardModel, stackup: str, spec: Optional[BoardSpec]) -> RouterConfig:
-    """Build a RouterConfig adapted to the board's DRAM count, topology, and stackup."""
+    """Build a RouterConfig adapted to the board's DRAM/IC refs, topology, and 2L/4L/6L/8L stackup."""
     topo = spec.topology if spec is not None else "fly_by"
-    stk = stackup if stackup in ("JLC04161H-3313", "JLC04161H-7628") else "JLC04161H-3313"
+    stk = stackup if (spec is not None and stackup in _VALID_STACKUP_PRESETS) else _resolve_stackup_name(stackup, board)
+    ddr_ids = board.ddr_groups.all_ddr_net_ids
+
+    # Resolve source/controller reference when default "U1" is absent (e.g. U_SRC or SOC_CTRL)
+    src_ref = "U1"
+    if src_ref not in board.footprints and board.footprints:
+        if "U_SRC" in board.footprints:
+            src_ref = "U_SRC"
+        else:
+            fp_hs_counts = {
+                ref: len({p.net_id for p in fp.pads if p.net_id in ddr_ids})
+                for ref, fp in board.footprints.items()
+            }
+            active_fps = [ref for ref, cnt in fp_hs_counts.items() if cnt > 0]
+            if active_fps:
+                src_ref = max(
+                    active_fps,
+                    key=lambda r: (fp_hs_counts[r], len(board.footprints[r].pads), r),
+                )
+
     dram_refs = sorted(
-        {bl.dram_ref for bl in board.ddr_groups.byte_lanes.values() if bl.dram_ref in board.footprints},
-        key=lambda ref: (board.footprints[ref].pos.x, ref),
+        {
+            bl.dram_ref
+            for bl in board.ddr_groups.byte_lanes.values()
+            if bl.dram_ref in board.footprints and bl.dram_ref != src_ref
+        },
+        key=lambda ref: (board.footprints[ref].pos.x, board.footprints[ref].pos.y, ref),
     )
+    if not dram_refs and board.footprints:
+        dram_refs = sorted(
+            [
+                ref
+                for ref, fp in board.footprints.items()
+                if ref != src_ref
+                and not fp.is_vtt_resistor
+                and not fp.is_decoupling_cap
+                and any(p.net_id in ddr_ids for p in fp.pads)
+                and len(fp.pads) >= 4
+            ],
+            key=lambda ref: (board.footprints[ref].pos.x, board.footprints[ref].pos.y, ref),
+        )
+
     dram_count = 4 if len(dram_refs) >= 4 else 2
     cfg = build_preset_config(stk, "50_100", topo, dram_count=dram_count)  # type: ignore[arg-type]
+    cfg.topology.addr_cmd_ctrl_clock.source_ref = src_ref
     if dram_refs:
         cfg.topology.addr_cmd_ctrl_clock.dram_order = list(dram_refs)
     return cfg
@@ -1096,14 +1211,16 @@ def evaluate_routing_quality(
     eff_pro = pro_path if pro_path is not None else (spec.pro_path if spec is not None else None)
 
     if board is None:
+        init_stk = _resolve_stackup_name(eff_stackup)
         init_cfg = build_preset_config(
-            eff_stackup if eff_stackup in ("JLC04161H-3313", "JLC04161H-7628") else "JLC04161H-3313",  # type: ignore[arg-type]
+            init_stk,  # type: ignore[arg-type]
             "50_100",
             spec.topology if spec is not None else "fly_by",
         )
         board = read_kicad_pcb(pcb, init_cfg)
 
     cfg = _resolve_board_config(board, eff_stackup, spec)
+    eff_stackup = cfg.stackup.preset
     ddr_ids = board.ddr_groups.all_ddr_net_ids
     src_ref = cfg.topology.addr_cmd_ctrl_clock.source_ref
     dram_refs = list(cfg.topology.addr_cmd_ctrl_clock.dram_order)
@@ -1133,11 +1250,12 @@ def evaluate_routing_quality(
             cache_dir="",
         )
 
-    # 2. Inner-plane HS routing & net-level via counts
+    # 2. Inner-plane HS routing (strictly on configured reference plane layers) & net-level via counts
+    plane_layer_set = set(cfg.stackup.plane_layers.keys())
     inner_plane_segs = 0
     inner_plane_mm = 0.0
     for seg in board.segments:
-        if seg.net_id in ddr_ids and seg.layer in _INNER_LAYERS and seg.length_mm > 1e-5:
+        if seg.net_id in ddr_ids and seg.layer in plane_layer_set and seg.length_mm > 1e-5:
             inner_plane_segs += 1
             inner_plane_mm += seg.length_mm
 
@@ -1500,8 +1618,10 @@ def evaluate_routing_quality(
     sk9_min_pct, sk9_mean_pct, sk9_pass = _compute_sk9_diff_coupling(board, cfg, via_counts)
 
     # 6. Return-path coverage, bend purity, 3W spacing, nominal width
-    return_path_pct = _compute_return_path_coverage_pct(board, ddr_ids)
-    bend_obtuse_pct, bend_90_cnt, bend_acute_cnt = _compute_bend_purity(board, ddr_ids)
+    return_path_pct = _compute_return_path_coverage_pct(board, ddr_ids, config=cfg)
+    bend_obtuse_pct, bend_90_cnt, bend_acute_cnt = _compute_bend_purity(
+        board, ddr_ids, signal_layers=cfg.stackup.signal_layers
+    )
     _checked, clearance_3w_pct, _min_clr, _sviol, _nviol = _check_spacing_and_neckdown(board, cfg)
     nominal_width_pct = _compute_nominal_width_pct(board, cfg)
 
