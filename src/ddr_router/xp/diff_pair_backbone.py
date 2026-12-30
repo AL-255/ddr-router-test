@@ -24,6 +24,7 @@ Key guarantees:
 from __future__ import annotations
 
 import copy
+import heapq
 import math
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -215,10 +216,10 @@ class _CoupledHopScaffold:
     bay_origin: Point2D
     bay_end: Point2D
     post_bay_centerline: List[Point2D]
-    start_flare_pos: Optional[Point2D]
-    start_flare_neg: Optional[Point2D]
-    end_flare_pos: Optional[Point2D]
-    end_flare_neg: Optional[Point2D]
+    start_flare_pos: Optional[Union[Point2D, Tuple[Point2D, ...]]]
+    start_flare_neg: Optional[Union[Point2D, Tuple[Point2D, ...]]]
+    end_flare_pos: Optional[Union[Point2D, Tuple[Point2D, ...]]]
+    end_flare_neg: Optional[Union[Point2D, Tuple[Point2D, ...]]]
     bay_side: float
     bay_bilateral: bool
     reserved_amp_pos_mm: float
@@ -808,36 +809,268 @@ class _BackboneCollisionChecker:
 # ---------------------------------------------------------------------------
 
 
-def _select_paired_dogbone_vias(
+def _discover_ctrl_and_dram_refs(board: BoardModel) -> Tuple[str, List[str]]:
+    """Auto-discover controller reference and 2D chain-ordered DRAM references from connectivity."""
+    dram_set: Set[str] = {
+        bl.dram_ref
+        for bl in board.ddr_groups.byte_lanes.values()
+        if bl.dram_ref and bl.dram_ref in board.footprints
+    }
+
+    hs_net_ids: Set[int] = set(board.ddr_groups.all_ddr_net_ids)
+    for ck in board.ddr_groups.clock_pairs:
+        hs_net_ids.update((ck.pos_net_id, ck.neg_net_id))
+    for bl in board.ddr_groups.byte_lanes.values():
+        if bl.dqs_pair is not None:
+            hs_net_ids.update((bl.dqs_pair.pos_net_id, bl.dqs_pair.neg_net_id))
+        hs_net_ids.update(bl.dq_net_ids)
+        if bl.dm_net_id is not None:
+            hs_net_ids.add(bl.dm_net_id)
+
+    ref_hs_hits: Dict[str, Set[int]] = defaultdict(set)
+    for nid in hs_net_ids:
+        for pad in board.get_pads_by_net(nid):
+            if pad.footprint_ref in board.footprints:
+                ref_hs_hits[pad.footprint_ref].add(nid)
+
+    ic_cands = [
+        r for r, fp in board.footprints.items() if len(fp.pads) > 10 and len(ref_hs_hits.get(r, ())) > 0
+    ]
+    if not ic_cands:
+        ic_cands = [r for r in board.footprints if len(ref_hs_hits.get(r, ())) > 0] or sorted(board.footprints)
+
+    ctrl_ref = max(
+        ic_cands,
+        key=lambda r: (
+            1 if r not in dram_set else 0,
+            len(ref_hs_hits.get(r, ())),
+            len(board.footprints[r].pads),
+            1 if r in board.bgas else 0,
+            r,
+        ),
+    )
+    dram_set.discard(ctrl_ref)
+
+    if not dram_set:
+        for r in ic_cands:
+            if r != ctrl_ref and (r in board.bgas or len(board.footprints[r].pads) >= 24):
+                dram_set.add(r)
+
+    if len(dram_set) <= 1:
+        return ctrl_ref, sorted(dram_set)
+
+    def _ic_center(ref: str) -> Point2D:
+        if ref in board.bgas:
+            return board.bgas[ref].center
+        fp = board.footprints[ref]
+        if fp.pads:
+            return Point2D(
+                sum(p.pos.x for p in fp.pads) / len(fp.pads),
+                sum(p.pos.y for p in fp.pads) / len(fp.pads),
+            )
+        return fp.pos
+
+    centers = {r: _ic_center(r) for r in dram_set}
+    dram_list = sorted(dram_set)
+
+    best_pair = (dram_list[0], dram_list[-1])
+    best_dist = -1.0
+    for i in range(len(dram_list)):
+        for j in range(i + 1, len(dram_list)):
+            ra, rb = dram_list[i], dram_list[j]
+            d = centers[ra].distance_to(centers[rb])
+            if d > best_dist + 1e-6:
+                best_dist = d
+                best_pair = (ra, rb)
+
+    def _build_nn_chain(start_ref: str) -> List[str]:
+        chain = [start_ref]
+        rem = set(dram_set) - {start_ref}
+        while rem:
+            cur = centers[chain[-1]]
+            nxt = min(rem, key=lambda r: (cur.distance_to(centers[r]), r))
+            chain.append(nxt)
+            rem.remove(nxt)
+        return chain
+
+    chain_a = _build_nn_chain(best_pair[0])
+    chain_b = _build_nn_chain(best_pair[1])
+
+    # Orient chain so last DRAM sits nearest VTT termination passives (standard DDR fly-by end).
+    vtt_pts: List[Point2D] = []
+    probe_net_ids: List[int] = []
+    for ck in board.ddr_groups.clock_pairs:
+        probe_net_ids.extend([ck.pos_net_id, ck.neg_net_id])
+    if not probe_net_ids:
+        probe_net_ids.extend(board.ddr_groups.acc_net_ids)
+
+    for nid in probe_net_ids:
+        for pad in board.get_pads_by_net(nid):
+            ref = pad.footprint_ref
+            if ref != ctrl_ref and ref not in dram_set and ref in board.footprints:
+                if len(board.footprints[ref].pads) <= 10:
+                    vtt_pts.append(pad.pos)
+    if not vtt_pts:
+        for nid in board.ddr_groups.acc_net_ids:
+            for pad in board.get_pads_by_net(nid):
+                ref = pad.footprint_ref
+                if ref != ctrl_ref and ref not in dram_set and ref in board.footprints:
+                    if len(board.footprints[ref].pads) <= 10:
+                        vtt_pts.append(pad.pos)
+
+    if vtt_pts:
+        vtt_c = Point2D(
+            sum(p.x for p in vtt_pts) / len(vtt_pts),
+            sum(p.y for p in vtt_pts) / len(vtt_pts),
+        )
+        da_end = centers[chain_a[-1]].distance_to(vtt_c)
+        db_end = centers[chain_b[-1]].distance_to(vtt_c)
+        if abs(da_end - db_end) > 0.5:
+            return ctrl_ref, (chain_a if da_end < db_end else chain_b)
+
+    ctrl_ck_pts: List[Point2D] = []
+    for ck in board.ddr_groups.clock_pairs:
+        for nid in (ck.pos_net_id, ck.neg_net_id):
+            for pad in board.get_pads_by_net(nid):
+                if pad.footprint_ref == ctrl_ref:
+                    ctrl_ck_pts.append(pad.pos)
+    ctrl_anchor = (
+        Point2D(
+            sum(p.x for p in ctrl_ck_pts) / len(ctrl_ck_pts),
+            sum(p.y for p in ctrl_ck_pts) / len(ctrl_ck_pts),
+        )
+        if ctrl_ck_pts
+        else _ic_center(ctrl_ref)
+    )
+    da_start = centers[chain_a[0]].distance_to(ctrl_anchor)
+    db_start = centers[chain_b[0]].distance_to(ctrl_anchor)
+    if abs(da_start - db_start) > 0.5:
+        return ctrl_ref, (chain_a if da_start < db_start else chain_b)
+
+    c_ctrl = _ic_center(ctrl_ref)
+    va = (centers[chain_a[0]].x - c_ctrl.x, centers[chain_a[0]].y - c_ctrl.y)
+    vb = (centers[chain_a[-1]].x - c_ctrl.x, centers[chain_a[-1]].y - c_ctrl.y)
+    cross = va[0] * vb[1] - va[1] * vb[0]
+    return ctrl_ref, (chain_a if cross >= 0.0 else chain_b)
+
+
+def _rank_paired_dogbone_vias(
     checker: _BackboneCollisionChecker,
     pad_p: Pad,
     pad_n: Pad,
-    preferred_offset_pairs: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]],
+    preferred_offset_pairs: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]] = (),
     *,
     stub_width_mm: float,
-) -> Tuple[Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]:
-    best: Optional[Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]] = None
+    target_pt: Optional[Point2D] = None,
+    board: Optional[BoardModel] = None,
+    prefer_interior_bga: Optional[bool] = None,
+    required_bcu_pos_signs: Optional[Set[float]] = None,
+    prefer_passthrough_bcu: bool = False,
+) -> List[Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]]:
+    ranked: List[Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]] = []
 
-    fallbacks: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
-    for d in (0.40, 0.48, 0.55, 0.62):
-        for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
-            off = (round(sx * d, 4), round(sy * d, 4))
-            fallbacks.append((off, off))
-    for d in (0.48, 0.54, 0.60, 0.66):
-        for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            off = (round(sx * d, 4), round(sy * d, 4))
-            fallbacks.append((off, off))
+    eff_board = board if board is not None else checker.board
+    fp_ref = pad_p.footprint_ref
+    bga_info = eff_board.bgas.get(fp_ref) if eff_board is not None else None
+    bga_pitch = float(bga_info.pitch_mm) if bga_info is not None else 0.80
+    fp_obj = eff_board.footprints.get(fp_ref) if eff_board is not None else None
+    is_large_ctrl_bga = (
+        prefer_interior_bga
+        if prefer_interior_bga is not None
+        else bool(fp_obj is not None and len(fp_obj.pads) >= 150)
+    )
+    bga_bbox: Optional[Tuple[float, float, float, float]] = None
+    if fp_obj is not None and fp_obj.pads:
+        pxs = [p.pos.x for p in fp_obj.pads]
+        pys = [p.pos.y for p in fp_obj.pads]
+        bga_bbox = (min(pxs) - 0.15, min(pys) - 0.15, max(pxs) + 0.15, max(pys) + 0.15)
 
-    all_cands = list(preferred_offset_pairs) + fallbacks
+    hs_foreign_pad_pts: List[Point2D] = []
+    if target_pt is not None and fp_obj is not None and eff_board is not None:
+        hs_ids = set(eff_board.ddr_groups.all_ddr_net_ids) - {pad_p.net_id, pad_n.net_id}
+        hs_foreign_pad_pts = [p.pos for p in fp_obj.pads if p.net_id in hs_ids]
+
+    if target_pt is None:
+        fallbacks: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        for d in (0.40, 0.48, 0.55, 0.62):
+            for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+                off = (round(sx * d, 4), round(sy * d, 4))
+                fallbacks.append((off, off))
+        for d in (0.48, 0.54, 0.60, 0.66):
+            for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                off = (round(sx * d, 4), round(sy * d, 4))
+                fallbacks.append((off, off))
+        all_cands = list(preferred_offset_pairs) + fallbacks
+    else:
+        diag_ds: List[float] = []
+        for d_cand in (round(0.5 * bga_pitch, 4), 0.40, 0.45, 0.50, 0.56, 0.62):
+            if 0.34 <= d_cand <= 0.72 and all(abs(d_cand - x) > 1e-3 for x in diag_ds):
+                diag_ds.append(d_cand)
+        card_ds: List[float] = []
+        for d_cand in (0.52, 0.56, 0.48, 0.62, round(0.66 * bga_pitch, 4), 0.68):
+            if 0.38 <= d_cand <= 0.78 and all(abs(d_cand - x) > 1e-3 for x in card_ds):
+                card_ds.append(d_cand)
+
+        parallel_cands: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        diag_vecs: List[Tuple[float, float]] = []
+        card_vecs: List[Tuple[float, float]] = []
+        for d in diag_ds:
+            for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+                v = (round(sx * d, 4), round(sy * d, 4))
+                parallel_cands.append((v, v))
+                if abs(d - diag_ds[0]) < 1e-4:
+                    diag_vecs.append(v)
+        for d in card_ds:
+            for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                v = (round(sx * d, 4), round(sy * d, 4))
+                parallel_cands.append((v, v))
+                if abs(d - card_ds[0]) < 1e-4:
+                    card_vecs.append(v)
+
+        split_cands: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+        for vp in diag_vecs:
+            for vn in diag_vecs:
+                if vp != vn:
+                    split_cands.append((vp, vn))
+        for vp in card_vecs:
+            for vn in card_vecs:
+                if vp != vn:
+                    split_cands.append((vp, vn))
+        # Also allow near-equal-length mixed cardinal+diagonal pairs (e.g. 0.52..0.56 mm vs 0.40*sqrt(2)=0.566 mm)
+        all_short_vecs: List[Tuple[float, float]] = list(diag_vecs)
+        for d_c in card_ds[:2]:
+            for sx, sy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                vc = (round(sx * d_c, 4), round(sy * d_c, 4))
+                if vc not in all_short_vecs:
+                    all_short_vecs.append(vc)
+        for vp in all_short_vecs:
+            for vn in all_short_vecs:
+                if vp != vn and (vp, vn) not in split_cands:
+                    if abs(math.hypot(vp[0], vp[1]) - math.hypot(vn[0], vn[1])) <= 0.055:
+                        split_cands.append((vp, vn))
+        all_cands = list(preferred_offset_pairs) + parallel_cands + split_cands
+
+    pad_mid = _pt(0.5 * (pad_p.pos.x + pad_n.pos.x), 0.5 * (pad_p.pos.y + pad_n.pos.y))
+    pad_sep = pad_p.pos.distance_to(pad_n.pos)
+    u_tx, u_ty = (0.0, 0.0)
+    if target_pt is not None:
+        tdx, tdy = target_pt.x - pad_mid.x, target_pt.y - pad_mid.y
+        tlen = math.hypot(tdx, tdy)
+        if tlen > 1e-6:
+            u_tx, u_ty = tdx / tlen, tdy / tlen
+
     for rank, (off_p, off_n) in enumerate(all_cands):
         lp = math.hypot(off_p[0], off_p[1])
         ln = math.hypot(off_n[0], off_n[1])
-        max_len_diff = 0.060 if rank < len(preferred_offset_pairs) else 1e-4
+        max_len_diff = 0.060 if (rank < len(preferred_offset_pairs) or target_pt is not None) else 1e-4
         if abs(lp - ln) > max_len_diff or min(lp, ln) < 0.32:
             continue
         vp_pt = _pt(pad_p.pos.x + off_p[0], pad_p.pos.y + off_p[1])
         vn_pt = _pt(pad_n.pos.x + off_n[0], pad_n.pos.y + off_n[1])
-        if vp_pt.distance_to(vn_pt) < max(0.52, checker.xcfg.min_via_pitch_mm):
+        v_sep = vp_pt.distance_to(vn_pt)
+        if v_sep < max(0.52, checker.xcfg.min_via_pitch_mm):
+            continue
+        if target_pt is not None and rank >= len(preferred_offset_pairs) and v_sep > pad_sep + 0.92:
             continue
 
         via_p = Via(pad_p.net_id, vp_pt, checker.xcfg.via_pad_mm, checker.xcfg.via_drill_mm)
@@ -861,18 +1094,201 @@ def _select_paired_dogbone_vias(
             continue
 
         min_m = min(m_vp, m_vn, m_sp, m_sn)
-        score = (100.0 - 4.0 * rank) + 10.0 * min(min_m, 0.25)
-        if rank < len(preferred_offset_pairs) and min_m >= 0.0:
-            return vp_pt, vn_pt, seg_p, seg_n, via_p, via_n
-        if best is None or score > best[0]:
-            best = (score, vp_pt, vn_pt, seg_p, seg_n, via_p, via_n)
+        if target_pt is None:
+            score = (100.0 - 4.0 * rank) + 10.0 * min(min_m, 0.25)
+            if rank < len(preferred_offset_pairs) and min_m >= 0.0:
+                return [(score + 1000.0, vp_pt, vn_pt, seg_p, seg_n, via_p, via_n)]
+        else:
+            half_c2c_probe = 0.5 * (stub_width_mm + checker.xcfg.diff_gap_mm)
+            m_v = _pt(0.5 * (vp_pt.x + vn_pt.x), 0.5 * (vp_pt.y + vn_pt.y))
+            L_pr = max(0.55, 0.62 * v_sep)
+            open_bcu_portals = 0
+            best_portal_dot = -1.0
+            probe_dirs = (
+                (1.0, 0.0),
+                (_INV_SQRT2, _INV_SQRT2),
+                (0.0, 1.0),
+                (-_INV_SQRT2, _INV_SQRT2),
+                (-1.0, 0.0),
+                (-_INV_SQRT2, -_INV_SQRT2),
+                (0.0, -1.0),
+                (_INV_SQRT2, -_INV_SQRT2),
+            )
+            open_out_dirs: Dict[int, Tuple[TraceSegment, TraceSegment]] = {}
+            open_in_dirs: Dict[int, Tuple[TraceSegment, TraceSegment]] = {}
+            for d_pr, (tx_p, ty_p) in enumerate(probe_dirs):
+                nx_p, ny_p = -ty_p, tx_p
+                lat_v = (vp_pt.x - vn_pt.x) * nx_p + (vp_pt.y - vn_pt.y) * ny_p
+                if abs(lat_v) < 0.14:
+                    continue
+                ps_v = 1.0 if lat_v > 0.0 else -1.0
+                if required_bcu_pos_signs is None or ps_v in required_bcu_pos_signs:
+                    cp0 = _pt(m_v.x + L_pr * tx_p, m_v.y + L_pr * ty_p)
+                    cp1 = _pt(m_v.x + (L_pr + 0.35) * tx_p, m_v.y + (L_pr + 0.35) * ty_p)
+                    p_c0 = _pt(cp0.x + ps_v * half_c2c_probe * nx_p, cp0.y + ps_v * half_c2c_probe * ny_p)
+                    n_c0 = _pt(cp0.x - ps_v * half_c2c_probe * nx_p, cp0.y - ps_v * half_c2c_probe * ny_p)
+                    p_c1 = _pt(cp1.x + ps_v * half_c2c_probe * nx_p, cp1.y + ps_v * half_c2c_probe * ny_p)
+                    n_c1 = _pt(cp1.x - ps_v * half_c2c_probe * nx_p, cp1.y - ps_v * half_c2c_probe * ny_p)
+                    fp_b = list(
+                        _chamfer_octilinear_polyline(
+                            _octilinear_route_between(vp_pt, p_c0, end_dir=(tx_p, ty_p)),
+                            chamfer_mm=0.18,
+                            preserve_last_seg_mm=0.08,
+                        )
+                    ) + [p_c1]
+                    fn_b = list(
+                        _chamfer_octilinear_polyline(
+                            _octilinear_route_between(vn_pt, n_c0, end_dir=(tx_p, ty_p)),
+                            chamfer_mm=0.18,
+                            preserve_last_seg_mm=0.08,
+                        )
+                    ) + [n_c1]
+                    ps_b = _pts_to_segments(pad_p.net_id, "B.Cu", fp_b, stub_width_mm)
+                    ns_b = _pts_to_segments(pad_n.net_id, "B.Cu", fn_b, stub_width_mm)
+                    if ps_b and ns_b and count_non_obtuse_bends(ps_b)[0] == 0 and count_non_obtuse_bends(ns_b)[0] == 0:
+                        pu_b = unary_union([s.to_copper_polygon() for s in ps_b])
+                        nu_b = unary_union([s.to_copper_polygon() for s in ns_b])
+                        if float(pu_b.distance(nu_b)) >= min(checker.min_cu_clr, checker.xcfg.diff_gap_mm - 0.012):
+                            if (
+                                checker.segments_are_clean(ps_b, partner_net_id=pad_n.net_id)[0]
+                                and checker.segments_are_clean(ns_b, partner_net_id=pad_p.net_id)[0]
+                            ):
+                                open_bcu_portals += 1
+                                best_portal_dot = max(best_portal_dot, tx_p * u_tx + ty_p * u_ty)
+                                open_out_dirs[d_pr] = (ps_b[0], ns_b[0])
 
-    if best is None:
+                if prefer_passthrough_bcu:
+                    ci1 = _pt(m_v.x - L_pr * tx_p, m_v.y - L_pr * ty_p)
+                    ci0 = _pt(m_v.x - (L_pr + 0.35) * tx_p, m_v.y - (L_pr + 0.35) * ty_p)
+                    pi1 = _pt(ci1.x + ps_v * half_c2c_probe * nx_p, ci1.y + ps_v * half_c2c_probe * ny_p)
+                    ni1 = _pt(ci1.x - ps_v * half_c2c_probe * nx_p, ci1.y - ps_v * half_c2c_probe * ny_p)
+                    pi0 = _pt(ci0.x + ps_v * half_c2c_probe * nx_p, ci0.y + ps_v * half_c2c_probe * ny_p)
+                    ni0 = _pt(ci0.x - ps_v * half_c2c_probe * nx_p, ci0.y - ps_v * half_c2c_probe * ny_p)
+                    efp_i = [pi0] + list(
+                        _chamfer_octilinear_polyline(
+                            _octilinear_route_between(pi1, vp_pt, start_dir=(tx_p, ty_p)),
+                            chamfer_mm=0.18,
+                            preserve_first_seg_mm=0.08,
+                        )
+                    )
+                    efn_i = [ni0] + list(
+                        _chamfer_octilinear_polyline(
+                            _octilinear_route_between(ni1, vn_pt, start_dir=(tx_p, ty_p)),
+                            chamfer_mm=0.18,
+                            preserve_first_seg_mm=0.08,
+                        )
+                    )
+                    psi = _pts_to_segments(pad_p.net_id, "B.Cu", efp_i, stub_width_mm)
+                    nsi = _pts_to_segments(pad_n.net_id, "B.Cu", efn_i, stub_width_mm)
+                    if psi and nsi and count_non_obtuse_bends(psi)[0] == 0 and count_non_obtuse_bends(nsi)[0] == 0:
+                        pui = unary_union([s.to_copper_polygon() for s in psi])
+                        nui = unary_union([s.to_copper_polygon() for s in nsi])
+                        if float(pui.distance(nui)) >= min(checker.min_cu_clr, checker.xcfg.diff_gap_mm - 0.012):
+                            if (
+                                checker.segments_are_clean(psi, partner_net_id=pad_n.net_id)[0]
+                                and checker.segments_are_clean(nsi, partner_net_id=pad_p.net_id)[0]
+                            ):
+                                open_in_dirs[d_pr] = (psi[-1], nsi[-1])
+
+            if open_bcu_portals == 0:
+                continue
+
+            passthrough_bonus = 0.0
+            if prefer_passthrough_bcu:
+                has_pt = False
+                for d_in_k, (sin_p, sin_n) in open_in_dirs.items():
+                    for d_out_k in (d_in_k, (d_in_k + 1) % 8, (d_in_k - 1) % 8):
+                        if d_out_k in open_out_dirs:
+                            sout_p, sout_n = open_out_dirs[d_out_k]
+                            if (
+                                count_non_obtuse_bends([sin_p, sout_p])[0] == 0
+                                and count_non_obtuse_bends([sin_n, sout_n])[0] == 0
+                            ):
+                                has_pt = True
+                                break
+                    if has_pt:
+                        break
+                passthrough_bonus = 24.0 if has_pt else -18.0
+
+            ox = 0.5 * (off_p[0] + off_n[0])
+            oy = 0.5 * (off_p[1] + off_n[1])
+            olen = math.hypot(ox, oy)
+            dot_t = ((ox * u_tx + oy * u_ty) / olen) if olen > 1e-6 else 0.0
+            is_par = 1.0 if off_p == off_n else 0.0
+            hs_crowd = 0
+            if hs_foreign_pad_pts:
+                r_crowd = 0.88 * bga_pitch
+                for hp_pt in hs_foreign_pad_pts:
+                    if vp_pt.distance_to(hp_pt) <= r_crowd:
+                        hs_crowd += 1
+                    if vn_pt.distance_to(hp_pt) <= r_crowd:
+                        hs_crowd += 1
+            in_bbox_bonus = 0.0
+            if is_large_ctrl_bga and bga_bbox is not None:
+                vp_in = bga_bbox[0] <= vp_pt.x <= bga_bbox[2] and bga_bbox[1] <= vp_pt.y <= bga_bbox[3]
+                vn_in = bga_bbox[0] <= vn_pt.x <= bga_bbox[2] and bga_bbox[1] <= vn_pt.y <= bga_bbox[3]
+                in_bbox_bonus = 9.0 if (vp_in and vn_in) else (-4.0 if not (vp_in or vn_in) else 0.0)
+            max_dogbone_r = 2.2 * bga_pitch
+            local_over_p = max(0.0, lp - max_dogbone_r)
+            local_over_n = max(0.0, ln - max_dogbone_r)
+            local_bonus = (
+                4.0
+                if (lp <= max_dogbone_r and ln <= max_dogbone_r)
+                else -22.0 * (local_over_p + local_over_n)
+            )
+            pref_bonus = (25.0 - 3.0 * rank) if rank < len(preferred_offset_pairs) else 0.0
+            score = (
+                pref_bonus
+                + passthrough_bonus
+                + local_bonus
+                + 58.0 * min(min_m, 0.28)
+                + 13.5 * best_portal_dot
+                + 2.2 * min(open_bcu_portals, 4)
+                + 5.0 * dot_t
+                + 4.5 * is_par
+                + in_bbox_bonus
+                - 3.2 * hs_crowd
+                - 3.0 * max(0.0, v_sep - pad_sep)
+                - 2.6 * max(lp, ln)
+            )
+        ranked.append((score, vp_pt, vn_pt, seg_p, seg_n, via_p, via_n))
+
+    ranked.sort(key=lambda it: it[0], reverse=True)
+    return ranked
+
+
+def _select_paired_dogbone_vias(
+    checker: _BackboneCollisionChecker,
+    pad_p: Pad,
+    pad_n: Pad,
+    preferred_offset_pairs: Sequence[Tuple[Tuple[float, float], Tuple[float, float]]] = (),
+    *,
+    stub_width_mm: float,
+    target_pt: Optional[Point2D] = None,
+    board: Optional[BoardModel] = None,
+    prefer_interior_bga: Optional[bool] = None,
+    required_bcu_pos_signs: Optional[Set[float]] = None,
+    prefer_passthrough_bcu: bool = False,
+) -> Tuple[Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]:
+    ranked = _rank_paired_dogbone_vias(
+        checker,
+        pad_p,
+        pad_n,
+        preferred_offset_pairs,
+        stub_width_mm=stub_width_mm,
+        target_pt=target_pt,
+        board=board,
+        prefer_interior_bga=prefer_interior_bga,
+        required_bcu_pos_signs=required_bcu_pos_signs,
+        prefer_passthrough_bcu=prefer_passthrough_bcu,
+    )
+    if not ranked:
         raise RuntimeError(
             f"Could not find collision-free paired dogbone vias for {pad_p.footprint_ref} "
             f"({pad_p.net_name}@{pad_p.pos}, {pad_n.net_name}@{pad_n.pos})"
         )
-    return best[1], best[2], best[3], best[4], best[5], best[6]
+    top = ranked[0]
+    return top[1], top[2], top[3], top[4], top[5], top[6]
 
 
 # ---------------------------------------------------------------------------
@@ -1221,20 +1637,32 @@ def _materialize_hop_segments(
         if sf_n[-1].distance_to(neg_full[0]) <= 1e-4:
             sf_n = sf_n[:-1]
         neg_full = sf_n + neg_full
-    if hop.end_flare_pos is not None and hop.end_flare_pos.distance_to(pos_full[-1]) > 1e-4:
-        ef_p = hop.end_flare_pos
-        if _is_octilinear_dir(ef_p.x - pos_full[-1].x, ef_p.y - pos_full[-1].y):
-            pos_full.append(ef_p)
-        else:
-            sd_p = _unit_frame(pos_full[-2], pos_full[-1])[0] if len(pos_full) >= 2 else None
-            pos_full.extend(_octilinear_route_between(pos_full[-1], ef_p, start_dir=sd_p)[1:])
-    if hop.end_flare_neg is not None and hop.end_flare_neg.distance_to(neg_full[-1]) > 1e-4:
-        ef_n = hop.end_flare_neg
-        if _is_octilinear_dir(ef_n.x - neg_full[-1].x, ef_n.y - neg_full[-1].y):
-            neg_full.append(ef_n)
-        else:
-            sd_n = _unit_frame(neg_full[-2], neg_full[-1])[0] if len(neg_full) >= 2 else None
-            neg_full.extend(_octilinear_route_between(neg_full[-1], ef_n, start_dir=sd_n)[1:])
+    if hop.end_flare_pos is not None:
+        if isinstance(hop.end_flare_pos, (tuple, list)):
+            ef_p_seq = list(hop.end_flare_pos)
+            if ef_p_seq and ef_p_seq[0].distance_to(pos_full[-1]) <= 1e-4:
+                ef_p_seq = ef_p_seq[1:]
+            pos_full.extend(ef_p_seq)
+        elif hop.end_flare_pos.distance_to(pos_full[-1]) > 1e-4:
+            ef_p = hop.end_flare_pos
+            if _is_octilinear_dir(ef_p.x - pos_full[-1].x, ef_p.y - pos_full[-1].y):
+                pos_full.append(ef_p)
+            else:
+                sd_p = _unit_frame(pos_full[-2], pos_full[-1])[0] if len(pos_full) >= 2 else None
+                pos_full.extend(_octilinear_route_between(pos_full[-1], ef_p, start_dir=sd_p)[1:])
+    if hop.end_flare_neg is not None:
+        if isinstance(hop.end_flare_neg, (tuple, list)):
+            ef_n_seq = list(hop.end_flare_neg)
+            if ef_n_seq and ef_n_seq[0].distance_to(neg_full[-1]) <= 1e-4:
+                ef_n_seq = ef_n_seq[1:]
+            neg_full.extend(ef_n_seq)
+        elif hop.end_flare_neg.distance_to(neg_full[-1]) > 1e-4:
+            ef_n = hop.end_flare_neg
+            if _is_octilinear_dir(ef_n.x - neg_full[-1].x, ef_n.y - neg_full[-1].y):
+                neg_full.append(ef_n)
+            else:
+                sd_n = _unit_frame(neg_full[-2], neg_full[-1])[0] if len(neg_full) >= 2 else None
+                neg_full.extend(_octilinear_route_between(neg_full[-1], ef_n, start_dir=sd_n)[1:])
 
     pos_clean = _chamfer_octilinear_polyline(pos_full, chamfer_mm=0.22)
     neg_clean = _chamfer_octilinear_polyline(neg_full, chamfer_mm=0.22)
@@ -1386,9 +1814,11 @@ def _measure_net_sink_paths(
     vias: Sequence[Via],
     net_id: int,
     *,
-    source_ref: str = "U1",
+    source_ref: Optional[str] = None,
     snap_mm: float = 0.010,
 ) -> Dict[str, Tuple[float, int]]:
+    if not source_ref or source_ref not in board.footprints:
+        source_ref, _ = _discover_ctrl_and_dram_refs(board)
     g = nx.Graph()
     outer_layers = ("F.Cu", "B.Cu")
     net_segs = [s for s in segments if s.net_id == net_id and s.layer in outer_layers and s.length_mm > 1e-5]
@@ -1865,7 +2295,7 @@ def _build_dqs_pair_scaffold(
     extra_slack_mm: Optional[Union[float, Mapping[str, float]]],
     u1_bbox: Tuple[float, float, float, float],
     dram_bboxes: Mapping[str, Tuple[float, float, float, float]],
-    ctrl_ref: str = "U1",
+    ctrl_ref: str,
 ) -> _PairScaffold:
     """Build exact pad-relative continuous-mm B.Cu trunk + trombone bay scaffold for one DQS pair."""
     u1_pad_p = next(p for p in board.get_pads_by_net(pair.pos_net_id) if p.footprint_ref == ctrl_ref)
@@ -2260,7 +2690,7 @@ def _build_ck_pair_scaffold(
     extra_slack_mm: Optional[Union[float, Mapping[str, float]]],
     u1_bbox: Tuple[float, float, float, float],
     dram_bboxes: Mapping[str, Tuple[float, float, float, float]],
-    ctrl_ref: str = "U1",
+    ctrl_ref: str,
 ) -> _PairScaffold:
     """Build exact continuous-mm CK scaffold across all 5 topologies (2 path vias/DRAM, 3 total/leg)."""
     u1_pad_p = next(p for p in board.get_pads_by_net(ck_pair.pos_net_id) if p.footprint_ref == ctrl_ref)
@@ -2974,6 +3404,3164 @@ def _build_ck_pair_scaffold(
 
 
 # ---------------------------------------------------------------------------
+# Universal Arbitrary-Layout Dual-Leg Centerline Octilinear A* & Scaffold Builders
+# ---------------------------------------------------------------------------
+
+_OCT_STEPS: Tuple[Tuple[int, int], ...] = (
+    (1, 0),
+    (1, 1),
+    (0, 1),
+    (-1, 1),
+    (-1, 0),
+    (-1, -1),
+    (0, -1),
+    (1, -1),
+)
+_OCT_UNITS: Tuple[Tuple[float, float], ...] = (
+    (1.0, 0.0),
+    (_INV_SQRT2, _INV_SQRT2),
+    (0.0, 1.0),
+    (-_INV_SQRT2, _INV_SQRT2),
+    (-1.0, 0.0),
+    (-_INV_SQRT2, -_INV_SQRT2),
+    (0.0, -1.0),
+    (_INV_SQRT2, -_INV_SQRT2),
+)
+_OCT_STEP_MULT: Tuple[float, ...] = (1.0, _SQRT2, 1.0, _SQRT2, 1.0, _SQRT2, 1.0, _SQRT2)
+
+
+def _oct_diff(d1: int, d2: int) -> int:
+    diff = (d1 - d2) % 8
+    return min(diff, 8 - diff)
+
+
+def _nearest_oct_dir(dx: float, dy: float) -> int:
+    if abs(dx) <= 1e-9 and abs(dy) <= 1e-9:
+        return 0
+    best_d = 0
+    best_dot = -1e9
+    for idx, (ux, uy) in enumerate(_OCT_UNITS):
+        dot = dx * ux + dy * uy
+        if dot > best_dot:
+            best_dot = dot
+            best_d = idx
+    return best_d
+
+
+@dataclass
+class _UniversalCoupledRoute:
+    centerline: List[Point2D]
+    pos_sign: float
+    start_dir: int
+    end_dir: int
+    start_flare_pos: Optional[Tuple[Point2D, ...]]
+    start_flare_neg: Optional[Tuple[Point2D, ...]]
+    end_flare_pos: Optional[Tuple[Point2D, ...]]
+    end_flare_neg: Optional[Tuple[Point2D, ...]]
+
+
+def _route_coupled_centerline_astar(
+    board: BoardModel,
+    checker: _BackboneCollisionChecker,
+    *,
+    layer: str,
+    pos_net_id: int,
+    neg_net_id: int,
+    w_diff: float,
+    g_diff: float,
+    start_p: Point2D,
+    start_n: Point2D,
+    goal_p: Point2D,
+    goal_n: Point2D,
+    bga_bboxes: Sequence[Tuple[float, float, float, float]] = (),
+    fixed_start_portal: Optional[Tuple[Point2D, int, float]] = None,
+    allowed_start_dirs: Optional[Set[int]] = None,
+    allowed_goal_dirs: Optional[Set[int]] = None,
+    fixed_pos_sign: Optional[float] = None,
+    start_in_segs: Optional[Tuple[Optional[TraceSegment], Optional[TraceSegment]]] = None,
+    guard_soft_mm: float = 0.42,
+    require_passthrough_goal: bool = False,
+) -> _UniversalCoupledRoute:
+    """Self-calibrated dual-leg centerline octilinear A* (`step = round(max(0.25, 0.5*c2c), 2)`)."""
+    c2c = w_diff + g_diff
+    half_c2c = 0.5 * c2c
+    step = round(max(0.25, 0.5 * c2c), 2)
+    hw = 0.5 * w_diff
+    pad_fcu_clr = max(checker.min_cu_clr, 0.120)
+
+    safe_poly = checker.safe_board_poly
+    safe_rect: Optional[Tuple[float, float, float, float]] = None
+    if safe_poly is not None:
+        sb0, sb1, sb2, sb3 = safe_poly.bounds
+        if abs(safe_poly.area - (sb2 - sb0) * (sb3 - sb1)) <= 1e-2:
+            safe_rect = (sb0 + hw + 0.01, sb1 + hw + 0.01, sb2 - hw - 0.01, sb3 - hw - 0.01)
+
+    m_start = _pt(0.5 * (start_p.x + start_n.x), 0.5 * (start_p.y + start_n.y))
+    m_goal = _pt(0.5 * (goal_p.x + goal_n.x), 0.5 * (goal_p.y + goal_n.y))
+
+    if board.outline is not None:
+        ox0, oy0, ox1, oy1 = board.outline.bounds
+    else:
+        ox0 = min(m_start.x, m_goal.x) - 30.0
+        oy0 = min(m_start.y, m_goal.y) - 30.0
+        ox1 = max(m_start.x, m_goal.x) + 30.0
+        oy1 = max(m_start.y, m_goal.y) + 30.0
+
+    gx_min = int(math.floor((ox0 + 0.25) / step))
+    gx_max = int(math.ceil((ox1 - 0.25) / step))
+    gy_min = int(math.floor((oy0 + 0.25) / step))
+    gy_max = int(math.ceil((oy1 - 0.25) / step))
+
+    foreign_bga_bboxes: List[Tuple[float, float, float, float]] = []
+    start_bga_bboxes: List[Tuple[float, float, float, float]] = []
+    for bx0, by0, bx1, by1 in bga_bboxes:
+        has_start = (bx0 - 0.8) <= m_start.x <= (bx1 + 0.8) and (by0 - 0.8) <= m_start.y <= (by1 + 0.8)
+        has_goal = (bx0 - 0.8) <= m_goal.x <= (bx1 + 0.8) and (by0 - 0.8) <= m_goal.y <= (by1 + 0.8)
+        if has_goal:
+            continue
+        if has_start:
+            start_bga_bboxes.append((bx0, by0, bx1, by1))
+        else:
+            foreign_bga_bboxes.append((bx0 - 0.30, by0 - 0.30, bx1 + 0.30, by1 + 0.30))
+
+    layer_tree = checker._tree(layer)
+    layer_items = checker._items_by_layer.get(layer, [])
+    in2_solid = checker.in2_solid_poly if layer == "B.Cu" else None
+
+    v_cell = 2.5
+    via_buckets: Dict[Tuple[int, int], List[Tuple[int, float, float, float]]] = defaultdict(list)
+    max_req_v = 0.0
+    for ov in checker._all_vias:
+        rv = max(0.5 * ov.pad_mm + checker.min_cu_clr, 0.5 * ov.drill_mm + checker.min_hole_clr) + hw
+        if rv > max_req_v:
+            max_req_v = rv
+        via_buckets[(int(math.floor(ov.pos.x / v_cell)), int(math.floor(ov.pos.y / v_cell)))].append(
+            (ov.net_id, ov.pos.x, ov.pos.y, rv)
+        )
+    max_via_pad = max_req_v + guard_soft_mm + 0.08
+
+    def _leg_line_ok(
+        ax: float,
+        ay: float,
+        bx: float,
+        by: float,
+        net_id: int,
+        partner_id: int,
+        miter_extra: float = 0.018,
+    ) -> Tuple[bool, float]:
+        if safe_rect is not None:
+            if (
+                ax < safe_rect[0]
+                or ax > safe_rect[2]
+                or ay < safe_rect[1]
+                or ay > safe_rect[3]
+                or bx < safe_rect[0]
+                or bx > safe_rect[2]
+                or by < safe_rect[1]
+                or by > safe_rect[3]
+            ):
+                return False, -1.0
+        elif safe_poly is not None:
+            if not safe_poly.covers(LineString([(ax, ay), (bx, by)]).buffer(hw, quad_segs=4)):
+                return False, -1.0
+
+        s_xmin = ax if ax < bx else bx
+        s_xmax = bx if ax < bx else ax
+        s_ymin = ay if ay < by else by
+        s_ymax = by if ay < by else ay
+        min_extra = guard_soft_mm
+
+        dx_ab = bx - ax
+        dy_ab = by - ay
+        l2_ab = dx_ab * dx_ab + dy_ab * dy_ab
+        inv_l2 = (1.0 / l2_ab) if l2_ab > 1e-12 else 0.0
+
+        vc_x0 = int(math.floor((s_xmin - max_via_pad) / v_cell))
+        vc_x1 = int(math.floor((s_xmax + max_via_pad) / v_cell))
+        vc_y0 = int(math.floor((s_ymin - max_via_pad) / v_cell))
+        vc_y1 = int(math.floor((s_ymax + max_via_pad) / v_cell))
+        for vcx in range(vc_x0, vc_x1 + 1):
+            for vcy in range(vc_y0, vc_y1 + 1):
+                b_list = via_buckets.get((vcx, vcy))
+                if not b_list:
+                    continue
+                for v_nid, vx, vy, req_v in b_list:
+                    if v_nid == net_id:
+                        continue
+                    bound_r = req_v + guard_soft_mm + 0.05
+                    if (
+                        vx < s_xmin - bound_r
+                        or vx > s_xmax + bound_r
+                        or vy < s_ymin - bound_r
+                        or vy > s_ymax + bound_r
+                    ):
+                        continue
+                    if inv_l2 > 0.0:
+                        t_proj = ((vx - ax) * dx_ab + (vy - ay) * dy_ab) * inv_l2
+                        if t_proj <= 0.0:
+                            qx, qy = ax, ay
+                        elif t_proj >= 1.0:
+                            qx, qy = bx, by
+                        else:
+                            qx = ax + t_proj * dx_ab
+                            qy = ay + t_proj * dy_ab
+                    else:
+                        qx, qy = ax, ay
+                    d_c = math.hypot(vx - qx, vy - qy)
+                    margin = d_c - (req_v + miter_extra)
+                    if margin < 0.0:
+                        return False, margin
+                    if v_nid != partner_id and margin < min_extra:
+                        min_extra = margin
+
+        line = LineString([(ax, ay), (bx, by)])
+
+        if layer_tree is not None:
+            q_pad = hw + max(checker.min_cu_clr, pad_fcu_clr) + guard_soft_mm + 0.08
+            q_box = box(s_xmin - q_pad, s_ymin - q_pad, s_xmax + q_pad, s_ymax + q_pad)
+            for idx in layer_tree.query(q_box):
+                onid, kind, geom = layer_items[int(idx)]
+                if onid == net_id:
+                    if kind == "segment":
+                        if (
+                            math.hypot(ax - start_p.x, ay - start_p.y) > 0.85
+                            and math.hypot(ax - start_n.x, ay - start_n.y) > 0.85
+                            and math.hypot(ax - goal_p.x, ay - goal_p.y) > 0.85
+                            and math.hypot(ax - goal_n.x, ay - goal_n.y) > 0.85
+                            and math.hypot(bx - start_p.x, by - start_p.y) > 0.85
+                            and math.hypot(bx - start_n.x, by - start_n.y) > 0.85
+                            and math.hypot(bx - goal_p.x, by - goal_p.y) > 0.85
+                            and math.hypot(bx - goal_n.x, by - goal_n.y) > 0.85
+                        ):
+                            d_self = float(line.distance(geom)) - hw
+                            if d_self < 0.165:
+                                return False, d_self - 0.165
+                    continue
+                if onid == partner_id:
+                    if kind in ("pad", "via"):
+                        req = checker.min_cu_clr + miter_extra
+                    else:
+                        near_portal = (
+                            min(
+                                math.hypot(ax - start_p.x, ay - start_p.y),
+                                math.hypot(ax - goal_p.x, ay - goal_p.y),
+                                math.hypot(bx - start_p.x, by - start_p.y),
+                                math.hypot(bx - goal_p.x, by - goal_p.y),
+                            )
+                            <= 0.85
+                        )
+                        req = (min(g_diff - 0.012, checker.min_cu_clr) if near_portal else (checker.min_cu_clr + 0.04))
+                elif kind == "pad" and layer == "F.Cu" and geom.area > 0.22:
+                    req = pad_fcu_clr + miter_extra
+                else:
+                    req = checker.min_cu_clr + miter_extra
+                d_e2e = float(line.distance(geom)) - hw
+                margin = d_e2e - req
+                if margin < 0.0:
+                    return False, margin
+                if onid != partner_id and margin < min_extra:
+                    min_extra = margin
+
+        return True, min_extra
+
+    start_portals: List[
+        Tuple[int, int, int, float, Point2D, Optional[Tuple[Point2D, ...]], Optional[Tuple[Point2D, ...]], float]
+    ] = []
+    in_seg_p, in_seg_n = start_in_segs if start_in_segs is not None else (None, None)
+    in_dir_p: Optional[Tuple[float, float]] = None
+    in_dir_n: Optional[Tuple[float, float]] = None
+    if in_seg_p is not None and in_seg_p.length_mm > 1e-5:
+        in_dir_p = _unit_frame(in_seg_p.start, in_seg_p.end)[0]
+    if in_seg_n is not None and in_seg_n.length_mm > 1e-5:
+        in_dir_n = _unit_frame(in_seg_n.start, in_seg_n.end)[0]
+
+    if fixed_start_portal is not None:
+        c0_fix, d0_fix, sgn_fix = fixed_start_portal
+        tx0, ty0 = _OCT_UNITS[d0_fix]
+        nx0, ny0 = -ty0, tx0
+        p_fix = _pt(c0_fix.x + sgn_fix * half_c2c * nx0, c0_fix.y + sgn_fix * half_c2c * ny0)
+        n_fix = _pt(c0_fix.x - sgn_fix * half_c2c * nx0, c0_fix.y - sgn_fix * half_c2c * ny0)
+        p_pre_stub = TraceSegment(
+            pos_net_id, layer, _pt(p_fix.x - 0.25 * tx0, p_fix.y - 0.25 * ty0), p_fix, w_diff
+        )
+        n_pre_stub = TraceSegment(
+            neg_net_id, layer, _pt(n_fix.x - 0.25 * tx0, n_fix.y - 0.25 * ty0), n_fix, w_diff
+        )
+        for lead_mul in (1, 2, 3, 4):
+            gx0 = int(round((c0_fix.x + lead_mul * step * tx0) / step))
+            gy0 = int(round((c0_fix.y + lead_mul * step * ty0) / step))
+            gx1 = gx0 + _OCT_STEPS[d0_fix][0]
+            gy1 = gy0 + _OCT_STEPS[d0_fix][1]
+            if not (gx_min <= gx0 <= gx_max and gy_min <= gy0 <= gy_max):
+                continue
+            if not (gx_min <= gx1 <= gx_max and gy_min <= gy1 <= gy_max):
+                continue
+            c0_g = _pt(gx0 * step, gy0 * step)
+            c1_pt = _pt(gx1 * step, gy1 * step)
+            if c0_fix.distance_to(c0_g) >= 0.18 and _is_octilinear_dir(c0_g.x - c0_fix.x, c0_g.y - c0_fix.y):
+                p_lead = offset_polyline_mitered([c0_fix, c0_g, c1_pt], +sgn_fix * half_c2c)
+                n_lead = offset_polyline_mitered([c0_fix, c0_g, c1_pt], -sgn_fix * half_c2c)
+                ps_test = _pts_to_segments(pos_net_id, layer, p_lead, w_diff)
+                ns_test = _pts_to_segments(neg_net_id, layer, n_lead, w_diff)
+                if (
+                    count_non_obtuse_bends([p_pre_stub] + ps_test)[0] == 0
+                    and count_non_obtuse_bends([n_pre_stub] + ns_test)[0] == 0
+                    and checker.segments_are_clean(ps_test, partner_net_id=neg_net_id)[0]
+                    and checker.segments_are_clean(ns_test, partner_net_id=pos_net_id)[0]
+                ):
+                    start_portals.append((gx1, gy1, d0_fix, sgn_fix, c0_fix, None, None, c0_fix.distance_to(c1_pt)))
+                    break
+            elif lead_mul >= 2:
+                p_c0 = _pt(c0_g.x + sgn_fix * half_c2c * nx0, c0_g.y + sgn_fix * half_c2c * ny0)
+                n_c0 = _pt(c0_g.x - sgn_fix * half_c2c * nx0, c0_g.y - sgn_fix * half_c2c * ny0)
+                p_c1 = _pt(c1_pt.x + sgn_fix * half_c2c * nx0, c1_pt.y + sgn_fix * half_c2c * ny0)
+                n_c1 = _pt(c1_pt.x - sgn_fix * half_c2c * nx0, c1_pt.y - sgn_fix * half_c2c * ny0)
+                fp_pts = _chamfer_octilinear_polyline(
+                    _octilinear_route_between(p_fix, p_c0, start_dir=(tx0, ty0), end_dir=(tx0, ty0)),
+                    chamfer_mm=0.18,
+                    preserve_first_seg_mm=0.06,
+                    preserve_last_seg_mm=0.06,
+                )
+                fn_pts = _chamfer_octilinear_polyline(
+                    _octilinear_route_between(n_fix, n_c0, start_dir=(tx0, ty0), end_dir=(tx0, ty0)),
+                    chamfer_mm=0.18,
+                    preserve_first_seg_mm=0.06,
+                    preserve_last_seg_mm=0.06,
+                )
+                ps_test = _pts_to_segments(pos_net_id, layer, list(fp_pts) + [p_c1], w_diff)
+                ns_test = _pts_to_segments(neg_net_id, layer, list(fn_pts) + [n_c1], w_diff)
+                if not ps_test or not ns_test:
+                    continue
+                if (
+                    count_non_obtuse_bends([p_pre_stub] + ps_test)[0] > 0
+                    or count_non_obtuse_bends([n_pre_stub] + ns_test)[0] > 0
+                ):
+                    continue
+                pu = unary_union([s.to_copper_polygon() for s in ps_test])
+                nu = unary_union([s.to_copper_polygon() for s in ns_test])
+                if float(pu.distance(nu)) < min(checker.min_cu_clr, g_diff - 0.012):
+                    continue
+                if (
+                    checker.segments_are_clean(ps_test, partner_net_id=neg_net_id)[0]
+                    and checker.segments_are_clean(ns_test, partner_net_id=pos_net_id)[0]
+                ):
+                    cost0 = 0.5 * (polyline_length_mm(fp_pts) + polyline_length_mm(fn_pts)) + c0_g.distance_to(c1_pt)
+                    start_portals.append((gx1, gy1, d0_fix, sgn_fix, c0_g, tuple(fp_pts), tuple(fn_pts), cost0))
+                    break
+    else:
+        base_launch = max(0.48, 0.58 * start_p.distance_to(start_n))
+        for d_idx in range(8):
+            if allowed_start_dirs is not None and d_idx not in allowed_start_dirs:
+                continue
+            tx, ty = _OCT_UNITS[d_idx]
+            nx_l, ny_l = -ty, tx
+            lat = (start_p.x - start_n.x) * nx_l + (start_p.y - start_n.y) * ny_l
+            if abs(lat) < 0.14:
+                continue
+            p_sign = 1.0 if lat > 0.0 else -1.0
+            if fixed_pos_sign is not None and p_sign != fixed_pos_sign:
+                continue
+            added_for_dir = 0
+            for l_off in (0.0, step, 2.0 * step, 3.0 * step):
+                L_try = base_launch + l_off
+                gx0 = int(round((m_start.x + L_try * tx) / step))
+                gy0 = int(round((m_start.y + L_try * ty) / step))
+                gx1 = gx0 + _OCT_STEPS[d_idx][0]
+                gy1 = gy0 + _OCT_STEPS[d_idx][1]
+                if not (gx_min <= gx0 <= gx_max and gy_min <= gy0 <= gy_max):
+                    continue
+                if not (gx_min <= gx1 <= gx_max and gy_min <= gy1 <= gy_max):
+                    continue
+                c0 = _pt(gx0 * step, gy0 * step)
+                c0_lead = _pt(gx1 * step, gy1 * step)
+                p_c0 = _pt(c0.x + p_sign * half_c2c * nx_l, c0.y + p_sign * half_c2c * ny_l)
+                n_c0 = _pt(c0.x - p_sign * half_c2c * nx_l, c0.y - p_sign * half_c2c * ny_l)
+                p_c1 = _pt(c0_lead.x + p_sign * half_c2c * nx_l, c0_lead.y + p_sign * half_c2c * ny_l)
+                n_c1 = _pt(c0_lead.x - p_sign * half_c2c * nx_l, c0_lead.y - p_sign * half_c2c * ny_l)
+
+                def _valid_leg_flares(
+                    s_pt: Point2D,
+                    c0_pt: Point2D,
+                    c1_pt: Point2D,
+                    in_seg: Optional[TraceSegment],
+                    in_d: Optional[Tuple[float, float]],
+                    nid: int,
+                    pid: int,
+                ) -> List[Tuple[List[Point2D], List[TraceSegment]]]:
+                    raw0 = _octilinear_route_between(s_pt, c0_pt, start_dir=in_d, end_dir=(tx, ty))
+                    cands_pts: List[List[Point2D]] = [
+                        _chamfer_octilinear_polyline(raw0, chamfer_mm=0.18, preserve_last_seg_mm=0.08)
+                    ]
+                    if in_d is not None:
+                        d_in_oct = _nearest_oct_dir(in_d[0], in_d[1])
+                        for step_c in (0.14, 0.19):
+                            for n_st in (1, 2, 3):
+                                for t_sgn in (1, -1):
+                                    collar = [s_pt]
+                                    cur_p = s_pt
+                                    cur_d = d_in_oct
+                                    for _k_s in range(n_st):
+                                        cur_d = (cur_d + t_sgn) % 8
+                                        ux_s, uy_s = _OCT_UNITS[cur_d]
+                                        cur_p = _pt(cur_p.x + step_c * ux_s, cur_p.y + step_c * uy_s)
+                                        collar.append(cur_p)
+                                    tail_raw = _octilinear_route_between(
+                                        cur_p, c0_pt, start_dir=_OCT_UNITS[cur_d], end_dir=(tx, ty)
+                                    )
+                                    tail_pts = _chamfer_octilinear_polyline(
+                                        tail_raw,
+                                        chamfer_mm=0.15,
+                                        preserve_first_seg_mm=0.05,
+                                        preserve_last_seg_mm=0.08,
+                                    )
+                                    cands_pts.append(collar + tail_pts[1:])
+                    valid_out: List[Tuple[List[Point2D], List[TraceSegment]]] = []
+                    for c_pts in cands_pts:
+                        s_test = _pts_to_segments(nid, layer, list(c_pts) + [c1_pt], w_diff)
+                        if not s_test:
+                            continue
+                        if count_non_obtuse_bends(([in_seg] if in_seg else []) + s_test)[0] > 0:
+                            continue
+                        if not checker.segments_are_clean(s_test, partner_net_id=pid)[0]:
+                            continue
+                        valid_out.append((c_pts, s_test))
+                        if len(valid_out) >= 3:
+                            break
+                    return valid_out
+
+                p_flares = _valid_leg_flares(
+                    start_p, p_c0, p_c1, in_seg_p, in_dir_p, pos_net_id, neg_net_id
+                )
+                if not p_flares:
+                    continue
+                n_flares = _valid_leg_flares(
+                    start_n, n_c0, n_c1, in_seg_n, in_dir_n, neg_net_id, pos_net_id
+                )
+                if not n_flares:
+                    continue
+                chosen_pair: Optional[Tuple[List[Point2D], List[Point2D]]] = None
+                req_pn = min(checker.min_cu_clr, g_diff - 0.012)
+                for fp_cand, ps_cand in p_flares:
+                    p_u = unary_union([s.to_copper_polygon() for s in ps_cand])
+                    for fn_cand, ns_cand in n_flares:
+                        n_u = unary_union([s.to_copper_polygon() for s in ns_cand])
+                        if float(p_u.distance(n_u)) >= req_pn:
+                            chosen_pair = (fp_cand, fn_cand)
+                            break
+                    if chosen_pair is not None:
+                        break
+                if chosen_pair is None:
+                    continue
+                fp_pts, fn_pts = chosen_pair
+                cost0 = 0.5 * (polyline_length_mm(fp_pts) + polyline_length_mm(fn_pts)) + c0.distance_to(c0_lead)
+                start_portals.append((gx1, gy1, d_idx, p_sign, c0, tuple(fp_pts), tuple(fn_pts), cost0))
+                added_for_dir += 1
+                if added_for_dir >= 2:
+                    break
+
+    goal_portals: Dict[
+        Tuple[int, int, int, float],
+        Tuple[Point2D, Tuple[Point2D, ...], Tuple[Point2D, ...], float],
+    ] = {}
+    base_land = max(0.48, 0.58 * goal_p.distance_to(goal_n))
+    for d_idx in range(8):
+        if allowed_goal_dirs is not None and d_idx not in allowed_goal_dirs:
+            continue
+        tx, ty = _OCT_UNITS[d_idx]
+        nx_l, ny_l = -ty, tx
+        lat = (goal_p.x - goal_n.x) * nx_l + (goal_p.y - goal_n.y) * ny_l
+        if abs(lat) < 0.14:
+            continue
+        p_sign = 1.0 if lat > 0.0 else -1.0
+        if fixed_pos_sign is not None and p_sign != fixed_pos_sign:
+            continue
+        added_for_dir = 0
+        for l_off in (0.0, step, 2.0 * step, 3.0 * step):
+            L_try = base_land + l_off
+            gx1 = int(round((m_goal.x - L_try * tx) / step))
+            gy1 = int(round((m_goal.y - L_try * ty) / step))
+            gx_pre = gx1 - _OCT_STEPS[d_idx][0]
+            gy_pre = gy1 - _OCT_STEPS[d_idx][1]
+            if not (gx_min <= gx1 <= gx_max and gy_min <= gy1 <= gy_max):
+                continue
+            if not (gx_min <= gx_pre <= gx_max and gy_min <= gy_pre <= gy_max):
+                continue
+            c1 = _pt(gx1 * step, gy1 * step)
+            c1_pre = _pt(gx_pre * step, gy_pre * step)
+            p_c1 = _pt(c1.x + p_sign * half_c2c * nx_l, c1.y + p_sign * half_c2c * ny_l)
+            n_c1 = _pt(c1.x - p_sign * half_c2c * nx_l, c1.y - p_sign * half_c2c * ny_l)
+            p_pre = _pt(c1_pre.x + p_sign * half_c2c * nx_l, c1_pre.y + p_sign * half_c2c * ny_l)
+            n_pre = _pt(c1_pre.x - p_sign * half_c2c * nx_l, c1_pre.y - p_sign * half_c2c * ny_l)
+
+            efp_raw = _octilinear_route_between(p_c1, goal_p, start_dir=(tx, ty))
+            efn_raw = _octilinear_route_between(n_c1, goal_n, start_dir=(tx, ty))
+            efp_pts = _chamfer_octilinear_polyline(efp_raw, chamfer_mm=0.18, preserve_first_seg_mm=0.08)
+            efn_pts = _chamfer_octilinear_polyline(efn_raw, chamfer_mm=0.18, preserve_first_seg_mm=0.08)
+            ps_test = _pts_to_segments(pos_net_id, layer, [p_pre] + list(efp_pts), w_diff)
+            ns_test = _pts_to_segments(neg_net_id, layer, [n_pre] + list(efn_pts), w_diff)
+            if not ps_test or not ns_test:
+                continue
+            if count_non_obtuse_bends(ps_test)[0] > 0 or count_non_obtuse_bends(ns_test)[0] > 0:
+                continue
+            p_union = unary_union([s.to_copper_polygon() for s in ps_test])
+            n_union = unary_union([s.to_copper_polygon() for s in ns_test])
+            if float(p_union.distance(n_union)) < min(checker.min_cu_clr, g_diff - 0.012):
+                continue
+            if not checker.segments_are_clean(ps_test, partner_net_id=neg_net_id)[0]:
+                continue
+            if not checker.segments_are_clean(ns_test, partner_net_id=pos_net_id)[0]:
+                continue
+            if require_passthrough_goal:
+                has_fwd = False
+                in_last_p = ps_test[-1]
+                in_last_n = ns_test[-1]
+                in_dp = _unit_frame(in_last_p.start, in_last_p.end)[0]
+                in_dn = _unit_frame(in_last_n.start, in_last_n.end)[0]
+                L_fwd = max(0.50, 0.60 * goal_p.distance_to(goal_n))
+                for d_out in (d_idx, (d_idx + 1) % 8, (d_idx - 1) % 8):
+                    tx_o, ty_o = _OCT_UNITS[d_out]
+                    nx_o, ny_o = -ty_o, tx_o
+                    lat_o = (goal_p.x - goal_n.x) * nx_o + (goal_p.y - goal_n.y) * ny_o
+                    if abs(lat_o) < 0.14:
+                        continue
+                    p_sign_o = 1.0 if lat_o > 0.0 else -1.0
+                    co0 = _pt(m_goal.x + L_fwd * tx_o, m_goal.y + L_fwd * ty_o)
+                    co1 = _pt(m_goal.x + (L_fwd + step) * tx_o, m_goal.y + (L_fwd + step) * ty_o)
+                    po0 = _pt(co0.x + p_sign_o * half_c2c * nx_o, co0.y + p_sign_o * half_c2c * ny_o)
+                    no0 = _pt(co0.x - p_sign_o * half_c2c * nx_o, co0.y - p_sign_o * half_c2c * ny_o)
+                    po1 = _pt(co1.x + p_sign_o * half_c2c * nx_o, co1.y + p_sign_o * half_c2c * ny_o)
+                    no1 = _pt(co1.x - p_sign_o * half_c2c * nx_o, co1.y - p_sign_o * half_c2c * ny_o)
+                    fpo = list(
+                        _chamfer_octilinear_polyline(
+                            _octilinear_route_between(goal_p, po0, start_dir=in_dp, end_dir=(tx_o, ty_o)),
+                            chamfer_mm=0.18,
+                            preserve_last_seg_mm=0.08,
+                        )
+                    ) + [po1]
+                    fno = list(
+                        _chamfer_octilinear_polyline(
+                            _octilinear_route_between(goal_n, no0, start_dir=in_dn, end_dir=(tx_o, ty_o)),
+                            chamfer_mm=0.18,
+                            preserve_last_seg_mm=0.08,
+                        )
+                    ) + [no1]
+                    pso = _pts_to_segments(pos_net_id, layer, fpo, w_diff)
+                    nso = _pts_to_segments(neg_net_id, layer, fno, w_diff)
+                    if not pso or not nso:
+                        continue
+                    if count_non_obtuse_bends(ps_test + pso)[0] > 0 or count_non_obtuse_bends(ns_test + nso)[0] > 0:
+                        continue
+                    puo = unary_union([s.to_copper_polygon() for s in (ps_test + pso)])
+                    nuo = unary_union([s.to_copper_polygon() for s in (ns_test + nso)])
+                    if float(puo.distance(nuo)) < min(checker.min_cu_clr, g_diff - 0.012):
+                        continue
+                    if (
+                        checker.segments_are_clean(ps_test + pso, partner_net_id=neg_net_id)[0]
+                        and checker.segments_are_clean(ns_test + nso, partner_net_id=pos_net_id)[0]
+                    ):
+                        has_fwd = True
+                        break
+                if not has_fwd:
+                    continue
+            land_cost = c1_pre.distance_to(c1) + 0.5 * (polyline_length_mm(efp_pts) + polyline_length_mm(efn_pts))
+            gkey = (gx_pre, gy_pre, d_idx, p_sign)
+            if gkey not in goal_portals or land_cost < goal_portals[gkey][3]:
+                goal_portals[gkey] = (c1, tuple(efp_pts), tuple(efn_pts), land_cost)
+            added_for_dir += 1
+            if added_for_dir >= 2:
+                break
+
+    if not start_portals or not goal_portals:
+        raise RuntimeError(
+            f"Universal coupled A* could not open start/goal portals on {layer} "
+            f"between {m_start} and {m_goal} (starts={len(start_portals)}, goals={len(goal_portals)})"
+        )
+
+    goal_xy_by_sign: Dict[float, List[Tuple[float, float]]] = defaultdict(list)
+    for (gx_p, gy_p, _d, psgn) in goal_portals:
+        goal_xy_by_sign[psgn].append((gx_p * step, gy_p * step))
+
+    def _heuristic(gx: int, gy: int, psgn: float) -> float:
+        x, y = gx * step, gy * step
+        g_list = goal_xy_by_sign.get(psgn)
+        if not g_list:
+            return 1e6
+        best_h = 1e9
+        for tx_g, ty_g in g_list:
+            adx = abs(tx_g - x)
+            ady = abs(ty_g - y)
+            dmin = min(adx, ady)
+            h = (adx + ady) + (_SQRT2 - 2.0) * dmin
+            if h < best_h:
+                best_h = h
+        return best_h
+
+    edge_cache: Dict[Tuple[int, int, int, float], Tuple[bool, float]] = {}
+    banned_edges: Set[Tuple[int, int, int]] = set()
+
+    def _check_dual_edge(gx: int, gy: int, d_idx: int, psgn: float) -> Tuple[bool, float]:
+        if (gx, gy, d_idx) in banned_edges:
+            return False, 0.0
+        ck = (gx, gy, d_idx, psgn)
+        cached = edge_cache.get(ck)
+        if cached is not None:
+            return cached
+
+        dsx, dsy = _OCT_STEPS[d_idx]
+        ngx, ngy = gx + dsx, gy + dsy
+        if not (gx_min <= ngx <= gx_max and gy_min <= ngy <= gy_max):
+            edge_cache[ck] = (False, 0.0)
+            return False, 0.0
+
+        x0, y0 = gx * step, gy * step
+        x1, y1 = ngx * step, ngy * step
+        tx, ty = _OCT_UNITS[d_idx]
+        nx_l, ny_l = -ty, tx
+        off_x = psgn * half_c2c * nx_l
+        off_y = psgn * half_c2c * ny_l
+
+        ok_p, mp = _leg_line_ok(x0 + off_x, y0 + off_y, x1 + off_x, y1 + off_y, pos_net_id, neg_net_id)
+        if not ok_p:
+            edge_cache[ck] = (False, 0.0)
+            return False, 0.0
+        ok_n, mn = _leg_line_ok(x0 - off_x, y0 - off_y, x1 - off_x, y1 - off_y, neg_net_id, pos_net_id)
+        if not ok_n:
+            edge_cache[ck] = (False, 0.0)
+            return False, 0.0
+
+        step_len = step * _OCT_STEP_MULT[d_idx]
+        mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+        soft = 0.0
+        min_m = min(mp, mn)
+        if min_m < guard_soft_mm:
+            soft += 0.65 * step_len * (1.0 - max(0.0, min_m) / max(guard_soft_mm, 1e-6))
+
+        for bx0, by0, bx1, by1 in foreign_bga_bboxes:
+            if bx0 <= mx <= bx1 and by0 <= my <= by1:
+                soft += 3.2 * step_len
+                break
+        for bx0, by0, bx1, by1 in start_bga_bboxes:
+            if bx0 <= mx <= bx1 and by0 <= my <= by1:
+                soft += 0.85 * step_len
+                break
+
+        if in2_solid is not None and not in2_solid.covers(Point(mx, my)):
+            soft += 1.4 * step_len
+
+        res_val = (True, step_len + soft)
+        edge_cache[ck] = res_val
+        return res_val
+
+    for min_turn_run in (2, 1):
+        for _attempt in range(3):
+            pq: List[Tuple[float, float, int, Tuple[int, int, int, int, int]]] = []
+            best_g: Dict[Tuple[int, int, int, int, int], float] = {}
+            parent: Dict[Tuple[int, int, int, int, int], Optional[Tuple[int, int, int, int, int]]] = {}
+            portal_of_root: Dict[Tuple[int, int, int, int, int], int] = {}
+            push_id = 0
+
+            for pidx, (gx1, gy1, d0, psgn, _c0, _fp, _fn, cost0) in enumerate(start_portals):
+                if psgn not in goal_xy_by_sign:
+                    continue
+                ps_i = 1 if psgn > 0 else -1
+                st0 = (gx1, gy1, d0, ps_i, 1)
+                if cost0 < best_g.get(st0, 1e18):
+                    best_g[st0] = cost0
+                    parent[st0] = None
+                    portal_of_root[st0] = pidx
+                    h0 = _heuristic(gx1, gy1, psgn)
+                    heapq.heappush(pq, (cost0 + 1.12 * h0, cost0, push_id, st0))
+                    push_id += 1
+
+            best_goal_total = 1e18
+            best_goal_state: Optional[Tuple[int, int, int, int, int]] = None
+            best_goal_key: Optional[Tuple[int, int, int, float]] = None
+            expansions = 0
+            max_expansions = 85000
+
+            while pq and expansions < max_expansions:
+                f_cur, g_cur, _pid, st = heapq.heappop(pq)
+                if f_cur >= best_goal_total:
+                    break
+                if g_cur > best_g.get(st, 1e18) + 1e-7:
+                    continue
+                expansions += 1
+                gx, gy, d_idx, ps_i, run_cap = st
+                psgn = 1.0 if ps_i > 0 else -1.0
+
+                if run_cap >= min_turn_run or min_turn_run == 1:
+                    gkey = (gx, gy, d_idx, psgn)
+                    g_portal = goal_portals.get(gkey)
+                    if g_portal is not None:
+                        tot = g_cur + g_portal[3]
+                        if tot < best_goal_total:
+                            best_goal_total = tot
+                            best_goal_state = st
+                            best_goal_key = gkey
+                            break
+
+                cand_dirs = (d_idx,) if run_cap < min_turn_run else (d_idx, (d_idx + 1) % 8, (d_idx - 1) % 8)
+                for ndir in cand_dirs:
+                    ok_e, e_cost = _check_dual_edge(gx, gy, ndir, psgn)
+                    if not ok_e:
+                        continue
+                    turn_pen = 0.0 if ndir == d_idx else 0.34
+                    ng = g_cur + e_cost + turn_pen
+                    ngx = gx + _OCT_STEPS[ndir][0]
+                    ngy = gy + _OCT_STEPS[ndir][1]
+                    nrun = min(2, run_cap + 1) if ndir == d_idx else 1
+                    nst = (ngx, ngy, ndir, ps_i, nrun)
+                    if ng + 1e-6 < best_g.get(nst, 1e18):
+                        best_g[nst] = ng
+                        parent[nst] = st
+                        nh = _heuristic(ngx, ngy, psgn)
+                        heapq.heappush(pq, (ng + 1.12 * nh, ng, push_id, nst))
+                        push_id += 1
+
+            if best_goal_state is None or best_goal_key is None:
+                break
+
+            chain_states: List[Tuple[int, int, int, int, int]] = []
+            cur_s: Optional[Tuple[int, int, int, int, int]] = best_goal_state
+            while cur_s is not None:
+                chain_states.append(cur_s)
+                cur_s = parent.get(cur_s)
+            chain_states.reverse()
+
+            root_st = chain_states[0]
+            pidx = portal_of_root[root_st]
+            _gx1, _gy1, d_start, psgn, c0_pt, fp_tup, fn_tup, _c0 = start_portals[pidx]
+            c1_pt, efp_tup, efn_tup, _lc = goal_portals[best_goal_key]
+            d_end = best_goal_key[2]
+
+            raw_center: List[Point2D] = [c0_pt] + [_pt(s[0] * step, s[1] * step) for s in chain_states] + [c1_pt]
+            clean_center = _chamfer_octilinear_polyline(
+                _dedup_points(raw_center, tol=0.004),
+                chamfer_mm=0.34,
+                preserve_first_seg_mm=0.22,
+                preserve_last_seg_mm=0.22,
+            )
+
+            p_off = offset_polyline_mitered(clean_center, +psgn * half_c2c)
+            n_off = offset_polyline_mitered(clean_center, -psgn * half_c2c)
+            p_full = (list(fp_tup)[:-1] if fp_tup and fp_tup[-1].distance_to(p_off[0]) <= 1e-4 else list(fp_tup or ())) + list(p_off)
+            if efp_tup:
+                p_full.extend(list(efp_tup)[1:] if efp_tup[0].distance_to(p_full[-1]) <= 1e-4 else list(efp_tup))
+            n_full = (list(fn_tup)[:-1] if fn_tup and fn_tup[-1].distance_to(n_off[0]) <= 1e-4 else list(fn_tup or ())) + list(n_off)
+            if efn_tup:
+                n_full.extend(list(efn_tup)[1:] if efn_tup[0].distance_to(n_full[-1]) <= 1e-4 else list(efn_tup))
+
+            p_segs_chk = _pts_to_segments(pos_net_id, layer, _chamfer_octilinear_polyline(p_full, chamfer_mm=0.22), w_diff)
+            n_segs_chk = _pts_to_segments(neg_net_id, layer, _chamfer_octilinear_polyline(n_full, chamfer_mm=0.22), w_diff)
+
+            bad_p = count_non_obtuse_bends(([in_seg_p] if in_seg_p else []) + p_segs_chk)[0]
+            bad_n = count_non_obtuse_bends(([in_seg_n] if in_seg_n else []) + n_segs_chk)[0]
+            ok_ps = checker.segments_are_clean(p_segs_chk, partner_net_id=neg_net_id)[0]
+            ok_ns = checker.segments_are_clean(n_segs_chk, partner_net_id=pos_net_id)[0]
+
+            if bad_p == 0 and bad_n == 0 and ok_ps and ok_ns:
+                return _UniversalCoupledRoute(
+                    centerline=clean_center,
+                    pos_sign=psgn,
+                    start_dir=d_start,
+                    end_dir=d_end,
+                    start_flare_pos=fp_tup,
+                    start_flare_neg=fn_tup,
+                    end_flare_pos=efp_tup,
+                    end_flare_neg=efn_tup,
+                )
+
+            banned_any = False
+            for k_idx in range(len(chain_states) - 1):
+                st_a = chain_states[k_idx]
+                st_b = chain_states[k_idx + 1]
+                pt_a = _pt(st_a[0] * step, st_a[1] * step)
+                pt_b = _pt(st_b[0] * step, st_b[1] * step)
+                sub_p = _pts_to_segments(pos_net_id, layer, offset_polyline_mitered([pt_a, pt_b], +psgn * half_c2c), w_diff)
+                sub_n = _pts_to_segments(neg_net_id, layer, offset_polyline_mitered([pt_a, pt_b], -psgn * half_c2c), w_diff)
+                if not (
+                    checker.segments_are_clean(sub_p, partner_net_id=neg_net_id)[0]
+                    and checker.segments_are_clean(sub_n, partner_net_id=pos_net_id)[0]
+                ):
+                    banned_edges.add((st_a[0], st_a[1], st_b[2]))
+                    banned_any = True
+            if not banned_any and len(chain_states) >= 2:
+                mid_i = len(chain_states) // 2
+                banned_edges.add((chain_states[mid_i - 1][0], chain_states[mid_i - 1][1], chain_states[mid_i][2]))
+
+    raise RuntimeError(
+        f"Universal coupled A* failed to route collision-free {layer} path between {m_start} and {m_goal}"
+    )
+
+
+def _extract_hop_from_universal_route(
+    route: _UniversalCoupledRoute,
+    checker: _BackboneCollisionChecker,
+    *,
+    pair_name: str,
+    hop_id: str,
+    layer: str,
+    pos_net_id: int,
+    neg_net_id: int,
+    w_diff: float,
+    g_diff: float,
+    guard_clearance_mm: float,
+    half_pitch_mm: float,
+    initial_extra_mm: float,
+    sink_refs_affected: Tuple[str, ...],
+    bga_bboxes: Sequence[Tuple[float, float, float, float]] = (),
+    desired_amp_mm: float = 3.0,
+) -> _CoupledHopScaffold:
+    """Extract longest-straight open-channel trombone bay with bilateral amplitude probing."""
+    pts = list(route.centerline)
+    if len(pts) < 2:
+        raise ValueError(f"Empty centerline for {pair_name}/{hop_id}")
+
+    best_choice: Optional[Tuple[float, int, Point2D, Point2D, float, float, float, bool]] = None
+    n_segs = len(pts) - 1
+
+    for i in range(n_segs):
+        pa, pb = pts[i], pts[i + 1]
+        t_vec, _n_vec, seg_len = _unit_frame(pa, pb)
+        if seg_len <= 1e-4 or not _is_octilinear_dir(pb.x - pa.x, pb.y - pa.y):
+            continue
+        keep_a = 0.26 if (i == 0 and seg_len > 0.85) else 0.0
+        keep_b = 0.26 if (i == n_segs - 1 and seg_len > 0.85) else 0.0
+        usable = seg_len - keep_a - keep_b
+        if usable <= 0.15:
+            cand_o, cand_e = pa, pb
+            usable = seg_len
+        else:
+            cand_o = _pt(pa.x + keep_a * t_vec[0], pa.y + keep_a * t_vec[1])
+            cand_e = _pt(pb.x - keep_b * t_vec[0], pb.y - keep_b * t_vec[1])
+
+        probe_hop = _CoupledHopScaffold(
+            pair_name=pair_name,
+            hop_id=hop_id,
+            layer=layer,
+            pos_net_id=pos_net_id,
+            neg_net_id=neg_net_id,
+            width_mm=w_diff,
+            gap_mm=g_diff,
+            pos_sign=route.pos_sign,
+            pre_bay_centerline=[cand_o],
+            bay_origin=cand_o,
+            bay_end=cand_e,
+            post_bay_centerline=[cand_e],
+            start_flare_pos=None,
+            start_flare_neg=None,
+            end_flare_pos=None,
+            end_flare_neg=None,
+            bay_side=1.0,
+            bay_bilateral=True,
+            reserved_amp_pos_mm=desired_amp_mm,
+            reserved_amp_neg_mm=desired_amp_mm,
+            max_probe_amp_mm=max(5.5, desired_amp_mm + 2.5),
+            guard_clearance_mm=guard_clearance_mm,
+            half_pitch_mm=half_pitch_mm,
+            initial_extra_mm=initial_extra_mm,
+            current_extra_mm=initial_extra_mm,
+            sink_refs_affected=sink_refs_affected,
+        )
+        amp_left, amp_right = _probe_max_safe_bay_amplitudes(
+            probe_hop,
+            checker,
+            desired_pos_mm=desired_amp_mm,
+            desired_neg_mm=desired_amp_mm,
+        )
+        mx, my = 0.5 * (cand_o.x + cand_e.x), 0.5 * (cand_o.y + cand_e.y)
+        in_bga = any(bx0 <= mx <= bx1 and by0 <= my <= by1 for bx0, by0, bx1, by1 in bga_bboxes)
+        if amp_left >= amp_right:
+            b_side = 1.0
+            a_pos, a_neg = amp_left, amp_right
+        else:
+            b_side = -1.0
+            a_pos, a_neg = amp_right, amp_left
+        bilat = bool(a_pos >= 0.45 and a_neg >= 0.45 and not in_bga)
+        sc = usable * (0.65 + min(3.6, a_pos + (0.65 * a_neg if bilat else 0.0))) * (0.28 if in_bga else 1.0)
+        if best_choice is None or sc > best_choice[0]:
+            best_choice = (sc, i, cand_o, cand_e, b_side, a_pos, a_neg, bilat)
+
+    if best_choice is None:
+        best_i = 0
+        bay_o, bay_e = pts[0], pts[1]
+        b_side, a_pos, a_neg, bilat = 1.0, 0.35, 0.0, False
+    else:
+        _, best_i, bay_o, bay_e, b_side, a_pos, a_neg, bilat = best_choice
+
+    pre_pts = list(pts[: best_i + 1])
+    if pre_pts[-1].distance_to(bay_o) > 1e-4:
+        pre_pts.append(bay_o)
+    post_pts = list(pts[best_i + 1 :])
+    if post_pts[0].distance_to(bay_e) > 1e-4:
+        post_pts = [bay_e] + post_pts
+
+    return _CoupledHopScaffold(
+        pair_name=pair_name,
+        hop_id=hop_id,
+        layer=layer,
+        pos_net_id=pos_net_id,
+        neg_net_id=neg_net_id,
+        width_mm=w_diff,
+        gap_mm=g_diff,
+        pos_sign=route.pos_sign,
+        pre_bay_centerline=pre_pts,
+        bay_origin=bay_o,
+        bay_end=bay_e,
+        post_bay_centerline=post_pts,
+        start_flare_pos=route.start_flare_pos,
+        start_flare_neg=route.start_flare_neg,
+        end_flare_pos=route.end_flare_pos,
+        end_flare_neg=route.end_flare_neg,
+        bay_side=b_side,
+        bay_bilateral=bilat,
+        reserved_amp_pos_mm=max(0.35, a_pos),
+        reserved_amp_neg_mm=a_neg if bilat else 0.0,
+        max_probe_amp_mm=max(5.5, desired_amp_mm + 2.5),
+        guard_clearance_mm=guard_clearance_mm,
+        half_pitch_mm=half_pitch_mm,
+        initial_extra_mm=initial_extra_mm,
+        current_extra_mm=initial_extra_mm,
+        sink_refs_affected=sink_refs_affected,
+    )
+
+
+def _try_universal_ctrl_fcu_collar_escape(
+    board: BoardModel,
+    checker: _BackboneCollisionChecker,
+    pad_p: Pad,
+    pad_n: Pad,
+    ctrl_bbox: Tuple[float, float, float, float],
+    target_pt: Point2D,
+    *,
+    w_diff: float,
+    g_diff: float,
+) -> Optional[Tuple[List[TraceSegment], Point2D, int, float]]:
+    """Try zero-via 2D-vector symmetric F.Cu collar escape from controller shoreline CK pads."""
+    cx0, cy0, cx1, cy1 = ctrl_bbox
+    m_ck = _pt(0.5 * (pad_p.pos.x + pad_n.pos.x), 0.5 * (pad_p.pos.y + pad_n.pos.y))
+    bga_info = board.bgas.get(pad_p.footprint_ref)
+    pitch = float(bga_info.pitch_mm) if bga_info is not None else max(0.80, round(pad_p.pos.distance_to(pad_n.pos), 2))
+    half_pitch = 0.5 * pitch
+    half_c2c = 0.5 * (w_diff + g_diff)
+    collar_w = min(w_diff, 0.130) if w_diff > 0.160 else w_diff
+
+    tdx, tdy = target_pt.x - m_ck.x, target_pt.y - m_ck.y
+    tlen = max(1e-6, math.hypot(tdx, tdy))
+    faces = [
+        (6, 0.0, -1.0, m_ck.y - cy0, -cy0),
+        (2, 0.0, 1.0, cy1 - m_ck.y, cy1),
+        (4, -1.0, 0.0, m_ck.x - cx0, -cx0),
+        (0, 1.0, 0.0, cx1 - m_ck.x, cx1),
+    ]
+    faces.sort(key=lambda it: it[3] - 0.8 * ((it[1] * tdx + it[2] * tdy) / tlen))
+
+    for d_idx, ex, ey, dist_face, face_proj in faces:
+        if dist_face > 2.6 * pitch + 0.15:
+            continue
+        lx, ly = -ey, ex
+        p_lat = (pad_p.pos.x - m_ck.x) * lx + (pad_p.pos.y - m_ck.y) * ly
+        n_lat = (pad_n.pos.x - m_ck.x) * lx + (pad_n.pos.y - m_ck.y) * ly
+
+        if abs(p_lat - n_lat) >= 0.45 * pitch:
+            sgn_p = 1.0 if p_lat > n_lat else -1.0
+            p_chan = _pt(pad_p.pos.x + half_pitch * ex + sgn_p * half_pitch * lx, pad_p.pos.y + half_pitch * ey + sgn_p * half_pitch * ly)
+            n_chan = _pt(pad_n.pos.x + half_pitch * ex - sgn_p * half_pitch * lx, pad_n.pos.y + half_pitch * ey - sgn_p * half_pitch * ly)
+            p_chan_e = p_chan.x * ex + p_chan.y * ey
+            n_chan_e = n_chan.x * ex + n_chan.y * ey
+            e_exit = max(face_proj + 0.42, p_chan_e + 0.10, n_chan_e + 0.10)
+            e_clear = e_exit + 0.43
+
+            def _at_el(e_coord: float, base_pt: Point2D) -> Point2D:
+                l_coord = base_pt.x * lx + base_pt.y * ly
+                return _pt(e_coord * ex + l_coord * lx, e_coord * ey + l_coord * ly)
+
+            p_exit = _at_el(e_exit, p_chan)
+            n_exit = _at_el(e_exit, n_chan)
+            p_clr = _at_el(e_clear, p_chan)
+            n_clr = _at_el(e_clear, n_chan)
+            half_chan = 0.5 * p_clr.distance_to(n_clr)
+            conv_de = max(0.20, half_chan - half_c2c)
+            e_join = e_clear + conv_de
+            e_portal = e_join + 0.32
+            m_lat = 0.5 * ((p_chan.x * lx + p_chan.y * ly) + (n_chan.x * lx + n_chan.y * ly))
+
+            def _mk_el(ec: float, lc: float) -> Point2D:
+                return _pt(ec * ex + lc * lx, ec * ey + lc * ly)
+
+            c_portal = _mk_el(e_portal, m_lat)
+            p_neck = [pad_p.pos, p_chan, p_exit]
+            n_neck = [pad_n.pos, n_chan, n_exit]
+            p_wide = [p_exit, p_clr, _mk_el(e_join, m_lat + sgn_p * half_c2c), _mk_el(e_portal, m_lat + sgn_p * half_c2c)]
+            n_wide = [n_exit, n_clr, _mk_el(e_join, m_lat - sgn_p * half_c2c), _mk_el(e_portal, m_lat - sgn_p * half_c2c)]
+
+            segs_p = _pts_to_segments(pad_p.net_id, "F.Cu", p_neck, collar_w) + _pts_to_segments(pad_p.net_id, "F.Cu", p_wide, w_diff)
+            segs_n = _pts_to_segments(pad_n.net_id, "F.Cu", n_neck, collar_w) + _pts_to_segments(pad_n.net_id, "F.Cu", n_wide, w_diff)
+            if count_non_obtuse_bends(segs_p)[0] > 0 or count_non_obtuse_bends(segs_n)[0] > 0:
+                continue
+            p_u = unary_union([s.to_copper_polygon() for s in segs_p])
+            n_u = unary_union([s.to_copper_polygon() for s in segs_n])
+            if float(p_u.distance(n_u)) < min(checker.min_cu_clr, g_diff - 0.012):
+                continue
+            if (
+                checker.segments_are_clean(segs_p, partner_net_id=pad_n.net_id)[0]
+                and checker.segments_are_clean(segs_n, partner_net_id=pad_p.net_id)[0]
+            ):
+                return segs_p + segs_n, c_portal, d_idx, sgn_p
+
+    return None
+
+
+def _place_clean_paired_transition_vias(
+    checker: _BackboneCollisionChecker,
+    pos_net_id: int,
+    neg_net_id: int,
+    anchor: Point2D,
+    sep_unit: Tuple[float, float],
+    *,
+    xcfg: XPConfig,
+    pos_on_positive_sep: bool = True,
+    search_radii: Sequence[float] = (0.0, 0.45, 0.90, 1.35, 1.85, 2.40, 3.00),
+) -> Tuple[Point2D, Point2D, Via, Via]:
+    """Place a collision-free symmetric transition via pair separated along ``sep_unit``."""
+    dv = max(0.28, 0.5 * xcfg.min_via_pitch_mm + 0.02)
+    sgn = 1.0 if pos_on_positive_sep else -1.0
+    ux, uy = sep_unit
+
+    best_v: Optional[Tuple[float, Point2D, Point2D, Via, Via]] = None
+    for r in search_radii:
+        dirs = [(0.0, 0.0)] if r <= 1e-6 else list(_OCT_UNITS)
+        for dx_u, dy_u in dirs:
+            cx = round(anchor.x + r * dx_u, 4)
+            cy = round(anchor.y + r * dy_u, 4)
+            vp = _pt(cx + sgn * dv * ux, cy + sgn * dv * uy)
+            vn = _pt(cx - sgn * dv * ux, cy - sgn * dv * uy)
+            vo_p = Via(pos_net_id, vp, xcfg.via_pad_mm, xcfg.via_drill_mm)
+            vo_n = Via(neg_net_id, vn, xcfg.via_pad_mm, xcfg.via_drill_mm)
+            ok_p, mp = checker.via_is_clean(vp, pos_net_id, extra_vias=[vo_n])
+            if not ok_p:
+                continue
+            ok_n, mn = checker.via_is_clean(vn, neg_net_id, extra_vias=[vo_p])
+            if not ok_n:
+                continue
+            sc = 25.0 * min(min(mp, mn), 0.25) - 1.2 * r
+            if best_v is None or sc > best_v[0]:
+                best_v = (sc, vp, vn, vo_p, vo_n)
+        if best_v is not None and r >= 0.45:
+            break
+
+    if best_v is None:
+        raise RuntimeError(f"Could not place clean paired transition vias near {anchor}")
+    return best_v[1], best_v[2], best_v[3], best_v[4]
+
+
+def _open_bcu_goal_pos_signs(
+    checker: _BackboneCollisionChecker,
+    goal_p: Point2D,
+    goal_n: Point2D,
+    pos_net_id: int,
+    neg_net_id: int,
+    w_diff: float,
+    g_diff: float,
+) -> Optional[Set[float]]:
+    """Return the set of ``pos_sign`` values (+1.0 / -1.0) with open B.Cu arrival portals at ``(goal_p, goal_n)``."""
+    half_c2c = 0.5 * (w_diff + g_diff)
+    m_g = _pt(0.5 * (goal_p.x + goal_n.x), 0.5 * (goal_p.y + goal_n.y))
+    L_land = max(0.50, 0.60 * goal_p.distance_to(goal_n))
+    signs: Set[float] = set()
+    for tx, ty in _OCT_UNITS:
+        nx_l, ny_l = -ty, tx
+        lat = (goal_p.x - goal_n.x) * nx_l + (goal_p.y - goal_n.y) * ny_l
+        if abs(lat) < 0.14:
+            continue
+        ps = 1.0 if lat > 0.0 else -1.0
+        c1 = _pt(m_g.x - L_land * tx, m_g.y - L_land * ty)
+        c0 = _pt(m_g.x - (L_land + 0.35) * tx, m_g.y - (L_land + 0.35) * ty)
+        p_c1 = _pt(c1.x + ps * half_c2c * nx_l, c1.y + ps * half_c2c * ny_l)
+        n_c1 = _pt(c1.x - ps * half_c2c * nx_l, c1.y - ps * half_c2c * ny_l)
+        p_c0 = _pt(c0.x + ps * half_c2c * nx_l, c0.y + ps * half_c2c * ny_l)
+        n_c0 = _pt(c0.x - ps * half_c2c * nx_l, c0.y - ps * half_c2c * ny_l)
+        efp = [p_c0] + list(
+            _chamfer_octilinear_polyline(
+                _octilinear_route_between(p_c1, goal_p, start_dir=(tx, ty)),
+                chamfer_mm=0.18,
+                preserve_first_seg_mm=0.08,
+            )
+        )
+        efn = [n_c0] + list(
+            _chamfer_octilinear_polyline(
+                _octilinear_route_between(n_c1, goal_n, start_dir=(tx, ty)),
+                chamfer_mm=0.18,
+                preserve_first_seg_mm=0.08,
+            )
+        )
+        ps_t = _pts_to_segments(pos_net_id, "B.Cu", efp, w_diff)
+        ns_t = _pts_to_segments(neg_net_id, "B.Cu", efn, w_diff)
+        if not ps_t or not ns_t:
+            continue
+        if count_non_obtuse_bends(ps_t)[0] > 0 or count_non_obtuse_bends(ns_t)[0] > 0:
+            continue
+        pu = unary_union([s.to_copper_polygon() for s in ps_t])
+        nu = unary_union([s.to_copper_polygon() for s in ns_t])
+        if float(pu.distance(nu)) < min(checker.min_cu_clr, g_diff - 0.012):
+            continue
+        if (
+            checker.segments_are_clean(ps_t, partner_net_id=neg_net_id)[0]
+            and checker.segments_are_clean(ns_t, partner_net_id=pos_net_id)[0]
+        ):
+            signs.add(ps)
+    return signs if signs else None
+
+
+def _clone_collision_checker(src: _BackboneCollisionChecker) -> _BackboneCollisionChecker:
+    dst = copy.copy(src)
+    dst._items_by_layer = defaultdict(list, {k: list(v) for k, v in src._items_by_layer.items()})
+    dst._trees_by_layer = {}
+    dst._dirty = set(dst._items_by_layer.keys())
+    dst._all_vias = list(src._all_vias)
+    return dst
+
+
+def _build_universal_dqs_pair_scaffold(
+    board: BoardModel,
+    checker: _BackboneCollisionChecker,
+    lane_id: int,
+    dram_ref: str,
+    pair: DiffPairSpec,
+    *,
+    w_diff: float,
+    g_diff: float,
+    xcfg: XPConfig,
+    extra_slack_mm: Optional[Union[float, Mapping[str, float]]],
+    ctrl_ref: str,
+    all_bga_bboxes: Sequence[Tuple[float, float, float, float]],
+    dram_bbox: Tuple[float, float, float, float],
+    prefer_bridged_fcu_alley: bool = False,
+    ctrl_reservation: Optional[
+        Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]
+    ] = None,
+) -> _PairScaffold:
+    """Universal orientation- & designator-invariant DQS pair scaffold synthesizer.
+
+    ``ctrl_reservation`` optionally pins a pre-assigned (jointly reserved) controller dogbone candidate
+    that is tried first, so dense 1.00 mm-pitch controller BGAs never starve later byte lanes of escapes.
+    """
+
+    def _with_reservation(
+        cands: List[Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]],
+    ) -> List[Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]]:
+        if ctrl_reservation is None:
+            return cands
+        r_p, r_n = ctrl_reservation[1], ctrl_reservation[2]
+        rest = [
+            c for c in cands if not (c[1].distance_to(r_p) <= 1e-4 and c[2].distance_to(r_n) <= 1e-4)
+        ]
+        return [ctrl_reservation] + rest
+
+    ctrl_pad_p = next(p for p in board.get_pads_by_net(pair.pos_net_id) if p.footprint_ref == ctrl_ref)
+    ctrl_pad_n = next(p for p in board.get_pads_by_net(pair.neg_net_id) if p.footprint_ref == ctrl_ref)
+    dr_pad_p = next(p for p in board.get_pads_by_net(pair.pos_net_id) if p.footprint_ref == dram_ref)
+    dr_pad_n = next(p for p in board.get_pads_by_net(pair.neg_net_id) if p.footprint_ref == dram_ref)
+
+    ctrl_mid = _pt(0.5 * (ctrl_pad_p.pos.x + ctrl_pad_n.pos.x), 0.5 * (ctrl_pad_p.pos.y + ctrl_pad_n.pos.y))
+    dr_mid = _pt(0.5 * (dr_pad_p.pos.x + dr_pad_n.pos.x), 0.5 * (dr_pad_p.pos.y + dr_pad_n.pos.y))
+    dr_cx = 0.5 * (dram_bbox[0] + dram_bbox[2])
+    dr_cy = 0.5 * (dram_bbox[1] + dram_bbox[3])
+
+    pname = f"DQS{lane_id}"
+    guard_4w = max(0.420, xcfg.inter_group_gap_mm)
+    hp_dqs = round((2.0 * w_diff + g_diff) + max(0.380, 0.90 * guard_4w), 4)
+    init_extra = _resolve_extra_slack(extra_slack_mm, pname, 0.0)
+
+    def _try_bridged_fcu_alley(d_offsets: Sequence[float], lat_offsets: Sequence[float]) -> Optional[_PairScaffold]:
+        to_ctrl_dx = ctrl_mid.x - dr_cx
+        to_ctrl_dy = ctrl_mid.y - dr_cy
+        to_ctrl_len = max(1e-6, math.hypot(to_ctrl_dx, to_ctrl_dy))
+        ux_c, uy_c = to_ctrl_dx / to_ctrl_len, to_ctrl_dy / to_ctrl_len
+        lx_c, ly_c = -uy_c, ux_c
+        half_span_dr = 0.5 * (abs(ux_c) * (dram_bbox[2] - dram_bbox[0]) + abs(uy_c) * (dram_bbox[3] - dram_bbox[1]))
+        p_sep_vec = (dr_pad_p.pos.x - dr_pad_n.pos.x, dr_pad_p.pos.y - dr_pad_n.pos.y)
+        p_sep_len = max(1e-6, math.hypot(p_sep_vec[0], p_sep_vec[1]))
+        sep_u = (p_sep_vec[0] / p_sep_len, p_sep_vec[1] / p_sep_len)
+
+        for d_off in d_offsets:
+            for l_off in lat_offsets:
+                v2_anchor = _pt(
+                    dr_cx + (half_span_dr + d_off) * ux_c + l_off * lx_c,
+                    dr_cy + (half_span_dr + d_off) * uy_c + l_off * ly_c,
+                )
+                for pos_positive in (True, False):
+                    try:
+                        base_chk = _clone_collision_checker(checker)
+                        vp2, vn2, vo2_p, vo2_n = _place_clean_paired_transition_vias(
+                            base_chk,
+                            pair.pos_net_id,
+                            pair.neg_net_id,
+                            v2_anchor,
+                            sep_u,
+                            xcfg=xcfg,
+                            pos_on_positive_sep=pos_positive,
+                            search_radii=(0.0, 0.45, 0.90, 1.45),
+                        )
+                        base_chk.register_via(vo2_p)
+                        base_chk.register_via(vo2_n)
+
+                        fcu_route = _route_coupled_centerline_astar(
+                            board,
+                            base_chk,
+                            layer="F.Cu",
+                            pos_net_id=pair.pos_net_id,
+                            neg_net_id=pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            start_p=vp2,
+                            start_n=vn2,
+                            goal_p=dr_pad_p.pos,
+                            goal_n=dr_pad_n.pos,
+                            bga_bboxes=(),
+                            guard_soft_mm=0.22,
+                        )
+                        fcu_hop_dummy = _extract_hop_from_universal_route(
+                            fcu_route,
+                            base_chk,
+                            pair_name=pname,
+                            hop_id="FCU_ALLEY",
+                            layer="F.Cu",
+                            pos_net_id=pair.pos_net_id,
+                            neg_net_id=pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            guard_clearance_mm=guard_4w,
+                            half_pitch_mm=hp_dqs,
+                            initial_extra_mm=0.0,
+                            sink_refs_affected=(dram_ref,),
+                            desired_amp_mm=0.2,
+                        )
+                        fcu_p_segs, fcu_n_segs, _, _, _ = _materialize_hop_segments(
+                            fcu_hop_dummy, [fcu_hop_dummy.bay_origin, fcu_hop_dummy.bay_end]
+                        )
+                        base_chk.register_segments(fcu_p_segs + fcu_n_segs)
+
+                        v2_signs = _open_bcu_goal_pos_signs(
+                            base_chk, vp2, vn2, pair.pos_net_id, pair.neg_net_id, w_diff, g_diff
+                        )
+                        ctrl_cands = _rank_paired_dogbone_vias(
+                            base_chk,
+                            ctrl_pad_p,
+                            ctrl_pad_n,
+                            stub_width_mm=w_diff,
+                            target_pt=v2_anchor,
+                            board=board,
+                            prefer_interior_bga=True,
+                            required_bcu_pos_signs=v2_signs,
+                        )
+                        for _sc, v_ctrl_p, v_ctrl_n, s_ctrl_p, s_ctrl_n, via_ctrl_p, via_ctrl_n in _with_reservation(
+                            ctrl_cands
+                        )[:4]:
+                            try:
+                                trial_chk = _clone_collision_checker(base_chk)
+                                trial_chk.register_via(via_ctrl_p)
+                                trial_chk.register_via(via_ctrl_n)
+                                trial_chk.register_segments([s_ctrl_p, s_ctrl_n])
+                                bcu_route = _route_coupled_centerline_astar(
+                                    board,
+                                    trial_chk,
+                                    layer="B.Cu",
+                                    pos_net_id=pair.pos_net_id,
+                                    neg_net_id=pair.neg_net_id,
+                                    w_diff=w_diff,
+                                    g_diff=g_diff,
+                                    start_p=v_ctrl_p,
+                                    start_n=v_ctrl_n,
+                                    goal_p=vp2,
+                                    goal_n=vn2,
+                                    bga_bboxes=all_bga_bboxes,
+                                    guard_soft_mm=guard_4w,
+                                )
+                                hop_bcu = _extract_hop_from_universal_route(
+                                    bcu_route,
+                                    trial_chk,
+                                    pair_name=pname,
+                                    hop_id="P2P",
+                                    layer="B.Cu",
+                                    pos_net_id=pair.pos_net_id,
+                                    neg_net_id=pair.neg_net_id,
+                                    w_diff=w_diff,
+                                    g_diff=g_diff,
+                                    guard_clearance_mm=guard_4w,
+                                    half_pitch_mm=hp_dqs,
+                                    initial_extra_mm=init_extra,
+                                    sink_refs_affected=(dram_ref,),
+                                    bga_bboxes=all_bga_bboxes,
+                                    desired_amp_mm=2.8,
+                                )
+                                checker.register_via(via_ctrl_p)
+                                checker.register_via(via_ctrl_n)
+                                checker.register_via(vo2_p)
+                                checker.register_via(vo2_n)
+                                checker.register_segments([s_ctrl_p, s_ctrl_n] + fcu_p_segs + fcu_n_segs)
+                                return _PairScaffold(
+                                    pair_name=pname,
+                                    signal_class="DDR_DQS",
+                                    byte_lane_id=lane_id,
+                                    pos_net_id=pair.pos_net_id,
+                                    neg_net_id=pair.neg_net_id,
+                                    pos_net_name=pair.pos_name,
+                                    neg_net_name=pair.neg_name,
+                                    sink_refs=(dram_ref,),
+                                    width_mm=w_diff,
+                                    gap_mm=g_diff,
+                                    fixed_segments=[s_ctrl_p, s_ctrl_n] + fcu_p_segs + fcu_n_segs,
+                                    vias=[via_ctrl_p, via_ctrl_n, vo2_p, vo2_n],
+                                    hops=[hop_bcu],
+                                )
+                            except Exception:
+                                continue
+                    except Exception:
+                        continue
+        return None
+
+    to_c_dx = ctrl_mid.x - dr_cx
+    to_c_dy = ctrl_mid.y - dr_cy
+    to_c_l = max(1e-6, math.hypot(to_c_dx, to_c_dy))
+    lx_0, ly_0 = -(to_c_dy / to_c_l), (to_c_dx / to_c_l)
+    lat_s0 = 1.0 if ((ctrl_mid.x - dr_cx) * lx_0 + (ctrl_mid.y - dr_cy) * ly_0) >= 0.0 else -1.0
+
+    dram_center_pt = _pt(dr_cx, dr_cy)
+    dram_cands = _rank_paired_dogbone_vias(
+        checker,
+        dr_pad_p,
+        dr_pad_n,
+        stub_width_mm=w_diff,
+        target_pt=dram_center_pt,
+        board=board,
+        prefer_interior_bga=False,
+    )
+    last_err: Optional[Exception] = None
+    for _dsc, v_dr_p, v_dr_n, s_dr_p, s_dr_n, via_dr_p, via_dr_n in dram_cands[:4]:
+        dr_chk = _clone_collision_checker(checker)
+        dr_chk.register_via(via_dr_p)
+        dr_chk.register_via(via_dr_n)
+        dr_chk.register_segments([s_dr_p, s_dr_n])
+
+        goal_signs = _open_bcu_goal_pos_signs(
+            dr_chk, v_dr_p, v_dr_n, pair.pos_net_id, pair.neg_net_id, w_diff, g_diff
+        )
+        ctrl_cands = _rank_paired_dogbone_vias(
+            dr_chk,
+            ctrl_pad_p,
+            ctrl_pad_n,
+            stub_width_mm=w_diff,
+            target_pt=dr_mid,
+            board=board,
+            prefer_interior_bga=True,
+            required_bcu_pos_signs=goal_signs,
+        )
+        if not ctrl_cands and goal_signs is not None:
+            ctrl_cands = _rank_paired_dogbone_vias(
+                dr_chk,
+                ctrl_pad_p,
+                ctrl_pad_n,
+                stub_width_mm=w_diff,
+                target_pt=dr_mid,
+                board=board,
+                prefer_interior_bga=True,
+            )
+
+        for _csc, v_ctrl_p, v_ctrl_n, s_ctrl_p, s_ctrl_n, via_ctrl_p, via_ctrl_n in _with_reservation(
+            ctrl_cands
+        )[:5]:
+            trial_chk = _clone_collision_checker(dr_chk)
+            trial_chk.register_via(via_ctrl_p)
+            trial_chk.register_via(via_ctrl_n)
+            trial_chk.register_segments([s_ctrl_p, s_ctrl_n])
+            try:
+                route_bcu = _route_coupled_centerline_astar(
+                    board,
+                    trial_chk,
+                    layer="B.Cu",
+                    pos_net_id=pair.pos_net_id,
+                    neg_net_id=pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    start_p=v_ctrl_p,
+                    start_n=v_ctrl_n,
+                    goal_p=v_dr_p,
+                    goal_n=v_dr_n,
+                    bga_bboxes=all_bga_bboxes,
+                    guard_soft_mm=guard_4w,
+                )
+                hop = _extract_hop_from_universal_route(
+                    route_bcu,
+                    trial_chk,
+                    pair_name=pname,
+                    hop_id="P2P",
+                    layer="B.Cu",
+                    pos_net_id=pair.pos_net_id,
+                    neg_net_id=pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    guard_clearance_mm=guard_4w,
+                    half_pitch_mm=hp_dqs,
+                    initial_extra_mm=init_extra,
+                    sink_refs_affected=(dram_ref,),
+                    bga_bboxes=all_bga_bboxes,
+                    desired_amp_mm=2.8,
+                )
+                checker.register_via(via_dr_p)
+                checker.register_via(via_dr_n)
+                checker.register_via(via_ctrl_p)
+                checker.register_via(via_ctrl_n)
+                checker.register_segments([s_dr_p, s_dr_n, s_ctrl_p, s_ctrl_n])
+                return _PairScaffold(
+                    pair_name=pname,
+                    signal_class="DDR_DQS",
+                    byte_lane_id=lane_id,
+                    pos_net_id=pair.pos_net_id,
+                    neg_net_id=pair.neg_net_id,
+                    pos_net_name=pair.pos_name,
+                    neg_net_name=pair.neg_name,
+                    sink_refs=(dram_ref,),
+                    width_mm=w_diff,
+                    gap_mm=g_diff,
+                    fixed_segments=[s_ctrl_p, s_ctrl_n, s_dr_p, s_dr_n],
+                    vias=[via_ctrl_p, via_ctrl_n, via_dr_p, via_dr_n],
+                    hops=[hop],
+                )
+            except Exception as exc:
+                last_err = exc
+                continue
+
+    # Automatic B.Cu -> Via 2 -> F.Cu central-alley bridge fallback (ONLY when local B.Cu dogbones are blocked!)
+    bridged_offsets = (
+        (1.35, 2.80, 4.20)
+        if prefer_bridged_fcu_alley
+        else (1.55, 3.10, 4.65)
+    )
+    bridged_fb = _try_bridged_fcu_alley(bridged_offsets, (0.0, lat_s0 * 1.65, -lat_s0 * 1.65))
+    if bridged_fb is not None:
+        return bridged_fb
+
+    raise RuntimeError(f"Could not synthesize universal DQS scaffold for {pname}->{dram_ref}: {last_err}")
+
+
+def _route_universal_vtt_tail(
+    board: BoardModel,
+    checker: _BackboneCollisionChecker,
+    ck_pair: DiffPairSpec,
+    last_dram_vp: Point2D,
+    last_dram_vn: Point2D,
+    last_in_segs_bcu: Tuple[Optional[TraceSegment], Optional[TraceSegment]],
+    last_end_dir_bcu: Optional[int],
+    vtt_p: Pad,
+    vtt_n: Pad,
+    *,
+    w_diff: float,
+    g_diff: float,
+    xcfg: XPConfig,
+    all_bga_bboxes: Sequence[Tuple[float, float, float, float]],
+) -> Tuple[List[TraceSegment], List[Via]]:
+    """Connect last DRAM CK vias cleanly to VTT termination pads (with automatic polarity-inverting F.Cu->B.Cu bridge)."""
+    vtt_on_bcu = "B.Cu" in vtt_p.layers or "*.Cu" in vtt_p.layers
+    vtt_layer = "B.Cu" if vtt_on_bcu else "F.Cu"
+    direct_dist = _pt(0.5 * (last_dram_vp.x + last_dram_vn.x), 0.5 * (last_dram_vp.y + last_dram_vn.y)).distance_to(
+        _pt(0.5 * (vtt_p.pos.x + vtt_n.pos.x), 0.5 * (vtt_p.pos.y + vtt_n.pos.y))
+    )
+
+    if vtt_layer == "B.Cu":
+        allowed_starts = (
+            {last_end_dir_bcu, (last_end_dir_bcu + 1) % 8, (last_end_dir_bcu - 1) % 8}
+            if last_end_dir_bcu is not None
+            else None
+        )
+        for s_try in ([allowed_starts, None] if allowed_starts is not None else [None]):
+            try:
+                r_vtt = _route_coupled_centerline_astar(
+                    board,
+                    checker,
+                    layer="B.Cu",
+                    pos_net_id=ck_pair.pos_net_id,
+                    neg_net_id=ck_pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    start_p=last_dram_vp,
+                    start_n=last_dram_vn,
+                    goal_p=vtt_p.pos,
+                    goal_n=vtt_n.pos,
+                    bga_bboxes=all_bga_bboxes,
+                    allowed_start_dirs=s_try,
+                    start_in_segs=last_in_segs_bcu,
+                    guard_soft_mm=0.28,
+                )
+                if polyline_length_mm(r_vtt.centerline) <= 2.65 * max(4.0, direct_dist):
+                    dummy_hop = _extract_hop_from_universal_route(
+                        r_vtt,
+                        checker,
+                        pair_name="CK",
+                        hop_id="VTT_TAIL",
+                        layer="B.Cu",
+                        pos_net_id=ck_pair.pos_net_id,
+                        neg_net_id=ck_pair.neg_net_id,
+                        w_diff=w_diff,
+                        g_diff=g_diff,
+                        guard_clearance_mm=0.35,
+                        half_pitch_mm=1.0,
+                        initial_extra_mm=0.0,
+                        sink_refs_affected=(),
+                        desired_amp_mm=0.1,
+                    )
+                    ps, ns, _, _, _ = _materialize_hop_segments(dummy_hop, [dummy_hop.bay_origin, dummy_hop.bay_end])
+                    checker.register_segments(ps + ns)
+                    return ps + ns, []
+            except Exception:
+                continue
+
+    # Open-space B.Cu -> V_T1 (F.Cu) [-> V_T2 (B.Cu)] bridge for F.Cu VTT pads or B.Cu polarity inversion
+    m_dram = _pt(0.5 * (last_dram_vp.x + last_dram_vn.x), 0.5 * (last_dram_vp.y + last_dram_vn.y))
+    m_vtt = _pt(0.5 * (vtt_p.pos.x + vtt_n.pos.x), 0.5 * (vtt_p.pos.y + vtt_n.pos.y))
+    if vtt_layer == "B.Cu":
+        a1 = _pt(0.58 * m_dram.x + 0.42 * m_vtt.x, 0.58 * m_dram.y + 0.42 * m_vtt.y)
+        a2 = _pt(0.28 * m_dram.x + 0.72 * m_vtt.x, 0.28 * m_dram.y + 0.72 * m_vtt.y)
+        allowed_starts_b = (
+            {last_end_dir_bcu, (last_end_dir_bcu + 1) % 8, (last_end_dir_bcu - 1) % 8}
+            if last_end_dir_bcu is not None
+            else None
+        )
+        for sep1 in ((_INV_SQRT2, -_INV_SQRT2), (_INV_SQRT2, _INV_SQRT2), (0.0, -1.0), (1.0, 0.0)):
+            for pp1 in (True, False):
+                try:
+                    trial_chk = _clone_collision_checker(checker)
+                    vt1_p, vt1_n, vo1_p, vo1_n = _place_clean_paired_transition_vias(
+                        trial_chk,
+                        ck_pair.pos_net_id,
+                        ck_pair.neg_net_id,
+                        a1,
+                        sep1,
+                        xcfg=xcfg,
+                        pos_on_positive_sep=pp1,
+                        search_radii=(0.0, 0.7, 1.4, 2.2),
+                    )
+                    trial_chk.register_via(vo1_p)
+                    trial_chk.register_via(vo1_n)
+                    r1 = _route_coupled_centerline_astar(
+                        board,
+                        trial_chk,
+                        layer="B.Cu",
+                        pos_net_id=ck_pair.pos_net_id,
+                        neg_net_id=ck_pair.neg_net_id,
+                        w_diff=w_diff,
+                        g_diff=g_diff,
+                        start_p=last_dram_vp,
+                        start_n=last_dram_vn,
+                        goal_p=vt1_p,
+                        goal_n=vt1_n,
+                        bga_bboxes=all_bga_bboxes,
+                        allowed_start_dirs=allowed_starts_b,
+                        start_in_segs=last_in_segs_bcu,
+                        guard_soft_mm=0.25,
+                    )
+                    h1 = _extract_hop_from_universal_route(
+                        r1,
+                        trial_chk,
+                        pair_name="CK",
+                        hop_id="VTT_B1",
+                        layer="B.Cu",
+                        pos_net_id=ck_pair.pos_net_id,
+                        neg_net_id=ck_pair.neg_net_id,
+                        w_diff=w_diff,
+                        g_diff=g_diff,
+                        guard_clearance_mm=0.35,
+                        half_pitch_mm=1.0,
+                        initial_extra_mm=0.0,
+                        sink_refs_affected=(),
+                        desired_amp_mm=0.1,
+                    )
+                    ps1, ns1, _, _, _ = _materialize_hop_segments(h1, [h1.bay_origin, h1.bay_end])
+                    trial_chk.register_segments(ps1 + ns1)
+
+                    for sep2 in ((_INV_SQRT2, _INV_SQRT2), (_INV_SQRT2, -_INV_SQRT2), (0.0, 1.0), (1.0, 0.0)):
+                        for pp2 in (True, False):
+                            try:
+                                tc2 = _clone_collision_checker(trial_chk)
+                                vt2_p, vt2_n, vo2_p, vo2_n = _place_clean_paired_transition_vias(
+                                    tc2,
+                                    ck_pair.pos_net_id,
+                                    ck_pair.neg_net_id,
+                                    a2,
+                                    sep2,
+                                    xcfg=xcfg,
+                                    pos_on_positive_sep=pp2,
+                                    search_radii=(0.0, 0.7, 1.4, 2.2),
+                                )
+                                tc2.register_via(vo2_p)
+                                tc2.register_via(vo2_n)
+                                rf = _route_coupled_centerline_astar(
+                                    board,
+                                    tc2,
+                                    layer="F.Cu",
+                                    pos_net_id=ck_pair.pos_net_id,
+                                    neg_net_id=ck_pair.neg_net_id,
+                                    w_diff=w_diff,
+                                    g_diff=g_diff,
+                                    start_p=vt1_p,
+                                    start_n=vt1_n,
+                                    goal_p=vt2_p,
+                                    goal_n=vt2_n,
+                                    bga_bboxes=all_bga_bboxes,
+                                    guard_soft_mm=0.25,
+                                )
+                                hf = _extract_hop_from_universal_route(
+                                    rf,
+                                    tc2,
+                                    pair_name="CK",
+                                    hop_id="VTT_FMID",
+                                    layer="F.Cu",
+                                    pos_net_id=ck_pair.pos_net_id,
+                                    neg_net_id=ck_pair.neg_net_id,
+                                    w_diff=w_diff,
+                                    g_diff=g_diff,
+                                    guard_clearance_mm=0.35,
+                                    half_pitch_mm=1.0,
+                                    initial_extra_mm=0.0,
+                                    sink_refs_affected=(),
+                                    desired_amp_mm=0.1,
+                                )
+                                psf, nsf, _, _, _ = _materialize_hop_segments(hf, [hf.bay_origin, hf.bay_end])
+                                tc2.register_segments(psf + nsf)
+                                r2 = _route_coupled_centerline_astar(
+                                    board,
+                                    tc2,
+                                    layer="B.Cu",
+                                    pos_net_id=ck_pair.pos_net_id,
+                                    neg_net_id=ck_pair.neg_net_id,
+                                    w_diff=w_diff,
+                                    g_diff=g_diff,
+                                    start_p=vt2_p,
+                                    start_n=vt2_n,
+                                    goal_p=vtt_p.pos,
+                                    goal_n=vtt_n.pos,
+                                    bga_bboxes=all_bga_bboxes,
+                                    guard_soft_mm=0.25,
+                                )
+                                h2 = _extract_hop_from_universal_route(
+                                    r2,
+                                    tc2,
+                                    pair_name="CK",
+                                    hop_id="VTT_B2",
+                                    layer="B.Cu",
+                                    pos_net_id=ck_pair.pos_net_id,
+                                    neg_net_id=ck_pair.neg_net_id,
+                                    w_diff=w_diff,
+                                    g_diff=g_diff,
+                                    guard_clearance_mm=0.35,
+                                    half_pitch_mm=1.0,
+                                    initial_extra_mm=0.0,
+                                    sink_refs_affected=(),
+                                    desired_amp_mm=0.1,
+                                )
+                                ps2, ns2, _, _, _ = _materialize_hop_segments(h2, [h2.bay_origin, h2.bay_end])
+                                checker.register_via(vo1_p)
+                                checker.register_via(vo1_n)
+                                checker.register_via(vo2_p)
+                                checker.register_via(vo2_n)
+                                all_s = ps1 + ns1 + psf + nsf + ps2 + ns2
+                                checker.register_segments(all_s)
+                                return all_s, [vo1_p, vo1_n, vo2_p, vo2_n]
+                            except Exception:
+                                continue
+                except Exception:
+                    continue
+    anchor_vt = _pt(0.35 * m_dram.x + 0.65 * m_vtt.x, 0.35 * m_dram.y + 0.65 * m_vtt.y)
+    for sep_u in ((_INV_SQRT2, -_INV_SQRT2), (_INV_SQRT2, _INV_SQRT2), (0.0, -1.0), (1.0, 0.0)):
+        for pos_pos in (True, False):
+            try:
+                vt_p, vt_n, vo_p, vo_n = _place_clean_paired_transition_vias(
+                    checker,
+                    ck_pair.pos_net_id,
+                    ck_pair.neg_net_id,
+                    anchor_vt,
+                    sep_u,
+                    xcfg=xcfg,
+                    pos_on_positive_sep=pos_pos,
+                    search_radii=(0.0, 0.60, 1.20, 1.80, 2.50),
+                )
+                trial_chk = copy.copy(checker)
+                trial_chk._items_by_layer = defaultdict(list, {k: list(v) for k, v in checker._items_by_layer.items()})
+                trial_chk._trees_by_layer = {}
+                trial_chk._dirty = set(trial_chk._items_by_layer.keys())
+                trial_chk._all_vias = list(checker._all_vias)
+                trial_chk.register_via(vo_p)
+                trial_chk.register_via(vo_n)
+
+                r_fcu = _route_coupled_centerline_astar(
+                    board,
+                    trial_chk,
+                    layer="F.Cu",
+                    pos_net_id=ck_pair.pos_net_id,
+                    neg_net_id=ck_pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    start_p=last_dram_vp,
+                    start_n=last_dram_vn,
+                    goal_p=vt_p,
+                    goal_n=vt_n,
+                    bga_bboxes=(),
+                    guard_soft_mm=0.25,
+                )
+                h_fcu = _extract_hop_from_universal_route(
+                    r_fcu,
+                    trial_chk,
+                    pair_name="CK",
+                    hop_id="VTT_FCU",
+                    layer="F.Cu",
+                    pos_net_id=ck_pair.pos_net_id,
+                    neg_net_id=ck_pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    guard_clearance_mm=0.35,
+                    half_pitch_mm=1.0,
+                    initial_extra_mm=0.0,
+                    sink_refs_affected=(),
+                    desired_amp_mm=0.1,
+                )
+                ps_f, ns_f, _, _, _ = _materialize_hop_segments(h_fcu, [h_fcu.bay_origin, h_fcu.bay_end])
+                trial_chk.register_segments(ps_f + ns_f)
+
+                r_bcu = _route_coupled_centerline_astar(
+                    board,
+                    trial_chk,
+                    layer=vtt_layer,
+                    pos_net_id=ck_pair.pos_net_id,
+                    neg_net_id=ck_pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    start_p=vt_p,
+                    start_n=vt_n,
+                    goal_p=vtt_p.pos,
+                    goal_n=vtt_n.pos,
+                    bga_bboxes=(),
+                    guard_soft_mm=0.25,
+                )
+                h_bcu = _extract_hop_from_universal_route(
+                    r_bcu,
+                    trial_chk,
+                    pair_name="CK",
+                    hop_id="VTT_BCU",
+                    layer=vtt_layer,
+                    pos_net_id=ck_pair.pos_net_id,
+                    neg_net_id=ck_pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    guard_clearance_mm=0.35,
+                    half_pitch_mm=1.0,
+                    initial_extra_mm=0.0,
+                    sink_refs_affected=(),
+                    desired_amp_mm=0.1,
+                )
+                ps_b, ns_b, _, _, _ = _materialize_hop_segments(h_bcu, [h_bcu.bay_origin, h_bcu.bay_end])
+                checker.register_via(vo_p)
+                checker.register_via(vo_n)
+                checker.register_segments(ps_f + ns_f + ps_b + ns_b)
+                return ps_f + ns_f + ps_b + ns_b, [vo_p, vo_n]
+            except Exception:
+                continue
+
+    raise RuntimeError(f"Could not route clean coupled CK VTT tail to {vtt_p.footprint_ref}/{vtt_n.footprint_ref}")
+
+
+def _build_universal_ck_pair_scaffold(
+    board: BoardModel,
+    checker: _BackboneCollisionChecker,
+    ck_pair: DiffPairSpec,
+    dram_refs: Sequence[str],
+    *,
+    topology_mode: TopologyMode,
+    w_diff: float,
+    g_diff: float,
+    xcfg: XPConfig,
+    extra_slack_mm: Optional[Union[float, Mapping[str, float]]],
+    ctrl_ref: str,
+    ctrl_bbox: Tuple[float, float, float, float],
+    dram_bboxes: Mapping[str, Tuple[float, float, float, float]],
+    all_bga_bboxes: Sequence[Tuple[float, float, float, float]],
+) -> _PairScaffold:
+    """Universal N-DRAM arbitrary-orientation CK scaffold synthesizer across all 5 topologies."""
+    ctrl_pad_p = next(p for p in board.get_pads_by_net(ck_pair.pos_net_id) if p.footprint_ref == ctrl_ref)
+    ctrl_pad_n = next(p for p in board.get_pads_by_net(ck_pair.neg_net_id) if p.footprint_ref == ctrl_ref)
+
+    dram_set = set(dram_refs)
+    vtt_pads_p = [
+        p
+        for p in board.get_pads_by_net(ck_pair.pos_net_id)
+        if p.footprint_ref != ctrl_ref and p.footprint_ref not in dram_set
+    ]
+    vtt_pads_n = [
+        p
+        for p in board.get_pads_by_net(ck_pair.neg_net_id)
+        if p.footprint_ref != ctrl_ref and p.footprint_ref not in dram_set
+    ]
+
+    guard_5w = max(0.560, xcfg.clock_gap_mm)
+    hp_ck = round((2.0 * w_diff + g_diff) + max(0.460, 0.85 * guard_5w), 4)
+    fixed_segs: List[TraceSegment] = []
+    vias: List[Via] = []
+    hops: List[_CoupledHopScaffold] = []
+
+    dram_centers: Dict[str, Point2D] = {
+        r: _pt(0.5 * (dram_bboxes[r][0] + dram_bboxes[r][2]), 0.5 * (dram_bboxes[r][1] + dram_bboxes[r][3]))
+        for r in dram_refs
+    }
+    ctrl_center = _pt(0.5 * (ctrl_bbox[0] + ctrl_bbox[2]), 0.5 * (ctrl_bbox[1] + ctrl_bbox[3]))
+
+    is_tree_topo = topology_mode in ("t_topology", "star", "multidrop") and len(dram_refs) >= 2
+    has_vtt = bool(vtt_pads_p and vtt_pads_n)
+
+    dram_vias: Dict[str, Tuple[Point2D, Point2D]] = {}
+    dram_dogbone_info: Dict[str, Tuple[Pad, Pad, TraceSegment, TraceSegment, Via, Via]] = {}
+    for d_idx_r, dref in enumerate(dram_refs):
+        dp_p = next(p for p in board.get_pads_by_net(ck_pair.pos_net_id) if p.footprint_ref == dref)
+        dp_n = next(p for p in board.get_pads_by_net(ck_pair.neg_net_id) if p.footprint_ref == dref)
+        if not is_tree_topo:
+            needs_pt = (d_idx_r + 1 < len(dram_refs)) or has_vtt
+        else:
+            mid_i = len(dram_refs) // 2
+            is_leaf = d_idx_r in (0, len(dram_refs) - 1)
+            needs_pt = (not is_leaf and len(dram_refs) > 2) or (d_idx_r == len(dram_refs) - 1 and has_vtt) or (mid_i > 1 and d_idx_r in (mid_i - 1, mid_i))
+        vp_pt, vn_pt, sp, sn, vp_v, vn_v = _select_paired_dogbone_vias(
+            checker,
+            dp_p,
+            dp_n,
+            stub_width_mm=w_diff,
+            target_pt=dram_centers[dref],
+            board=board,
+            prefer_interior_bga=False,
+            prefer_passthrough_bcu=needs_pt,
+        )
+        checker.register_via(vp_v)
+        checker.register_via(vn_v)
+        checker.register_segments([sp, sn])
+        vias.extend([vp_v, vp_v if False else vn_v])
+        fixed_segs.extend([sp, sn])
+        dram_vias[dref] = (vp_pt, vn_pt)
+        dram_dogbone_info[dref] = (dp_p, dp_n, sp, sn, vp_v, vn_v)
+
+    def _register_hop_zero_trunk(hop_obj: _CoupledHopScaffold) -> Tuple[Optional[TraceSegment], Optional[TraceSegment]]:
+        ps0, ns0, _, _, _ = _materialize_hop_segments(hop_obj, [hop_obj.bay_origin, hop_obj.bay_end])
+        checker.register_segments(ps0 + ns0)
+        return (ps0[-1] if ps0 else None, ns0[-1] if ns0 else None)
+
+    if not is_tree_topo:
+        first_dram = dram_refs[0]
+        vp0, vn0 = dram_vias[first_dram]
+        m_d0 = _pt(0.5 * (vp0.x + vn0.x), 0.5 * (vp0.y + vn0.y))
+        init_ck0 = _resolve_extra_slack(extra_slack_mm, "CK_HOP0", 0.0)
+
+        fcu_esc = _try_universal_ctrl_fcu_collar_escape(
+            board,
+            checker,
+            ctrl_pad_p,
+            ctrl_pad_n,
+            ctrl_bbox,
+            m_d0,
+            w_diff=w_diff,
+            g_diff=g_diff,
+        )
+        routed_hop0 = False
+        last_in_segs: Tuple[Optional[TraceSegment], Optional[TraceSegment]] = (None, None)
+        last_end_dir: Optional[int] = None
+
+        def _compute_d0_front_v1_anchor() -> Point2D:
+            d0_bb = dram_bboxes[first_dram]
+            to_ctrl_dx = ctrl_center.x - dram_centers[first_dram].x
+            to_ctrl_dy = ctrl_center.y - dram_centers[first_dram].y
+            tc_len = max(1e-6, math.hypot(to_ctrl_dx, to_ctrl_dy))
+            ux_tc, uy_tc = to_ctrl_dx / tc_len, to_ctrl_dy / tc_len
+            if len(dram_refs) >= 2:
+                ch_dx = dram_centers[dram_refs[1]].x - dram_centers[first_dram].x
+                ch_dy = dram_centers[dram_refs[1]].y - dram_centers[first_dram].y
+                ch_len = max(1e-6, math.hypot(ch_dx, ch_dy))
+                ux_ch, uy_ch = ch_dx / ch_len, ch_dy / ch_len
+                ux_fr, uy_fr = -uy_ch, ux_ch
+                if ux_fr * ux_tc + uy_fr * uy_tc < 0.0:
+                    ux_fr, uy_fr = -ux_fr, -uy_fr
+                half_span_fr = 0.5 * (abs(ux_fr) * (d0_bb[2] - d0_bb[0]) + abs(uy_fr) * (d0_bb[3] - d0_bb[1]))
+                return _pt(
+                    dram_centers[first_dram].x + (half_span_fr + 2.55) * ux_fr - 1.15 * ux_ch,
+                    dram_centers[first_dram].y + (half_span_fr + 2.55) * uy_fr - 1.15 * uy_ch,
+                )
+            half_span_d0 = 0.5 * (abs(ux_tc) * (d0_bb[2] - d0_bb[0]) + abs(uy_tc) * (d0_bb[3] - d0_bb[1]))
+            return _pt(
+                dram_centers[first_dram].x + (half_span_d0 + 2.45) * ux_tc,
+                dram_centers[first_dram].y + (half_span_d0 + 2.45) * uy_tc,
+            )
+
+        if fcu_esc is not None:
+            esc_segs, c_portal, d_esc, sgn_esc = fcu_esc
+            v1_anchor = _compute_d0_front_v1_anchor()
+            sep_v1 = (vp0.x - vn0.x, vp0.y - vn0.y)
+            sv1_len = max(1e-6, math.hypot(sep_v1[0], sep_v1[1]))
+            sep_v1_u = (sep_v1[0] / sv1_len, sep_v1[1] / sv1_len)
+            cand_seps_v1 = (
+                sep_v1_u,
+                (-sep_v1_u[1], sep_v1_u[0]),
+                (_INV_SQRT2, -_INV_SQRT2),
+                (_INV_SQRT2, _INV_SQRT2),
+            )
+
+            for cur_sep_u in cand_seps_v1:
+                for pos_pos in (True, False):
+                    try:
+                        trial_chk = _clone_collision_checker(checker)
+                        trial_chk.register_segments(esc_segs)
+
+                        v1_p, v1_n, vo1_p, vo1_n = _place_clean_paired_transition_vias(
+                            trial_chk,
+                            ck_pair.pos_net_id,
+                            ck_pair.neg_net_id,
+                            v1_anchor,
+                            cur_sep_u,
+                            xcfg=xcfg,
+                            pos_on_positive_sep=pos_pos,
+                        )
+                        trial_chk.register_via(vo1_p)
+                        trial_chk.register_via(vo1_n)
+
+                        r_hop0 = _route_coupled_centerline_astar(
+                            board,
+                            trial_chk,
+                            layer="F.Cu",
+                            pos_net_id=ck_pair.pos_net_id,
+                            neg_net_id=ck_pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            start_p=c_portal,
+                            start_n=c_portal,
+                            goal_p=v1_p,
+                            goal_n=v1_n,
+                            bga_bboxes=all_bga_bboxes,
+                            fixed_start_portal=(c_portal, d_esc, sgn_esc),
+                            fixed_pos_sign=sgn_esc,
+                            guard_soft_mm=guard_5w,
+                        )
+                        hop0 = _extract_hop_from_universal_route(
+                            r_hop0,
+                            trial_chk,
+                            pair_name="CK",
+                            hop_id="HOP_0",
+                            layer="F.Cu",
+                            pos_net_id=ck_pair.pos_net_id,
+                            neg_net_id=ck_pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            guard_clearance_mm=guard_5w,
+                            half_pitch_mm=hp_ck,
+                            initial_extra_mm=init_ck0,
+                            sink_refs_affected=tuple(dram_refs),
+                            bga_bboxes=all_bga_bboxes,
+                            desired_amp_mm=3.2,
+                        )
+                        ps0, ns0, _, _, _ = _materialize_hop_segments(hop0, [hop0.bay_origin, hop0.bay_end])
+                        trial_chk.register_segments(ps0 + ns0)
+
+                        goal_dirs_d0: Optional[Set[int]] = None
+                        if len(dram_refs) >= 2:
+                            d_chain = _nearest_oct_dir(
+                                dram_centers[dram_refs[1]].x - dram_centers[first_dram].x,
+                                dram_centers[dram_refs[1]].y - dram_centers[first_dram].y,
+                            )
+                            goal_dirs_d0 = {d_chain, (d_chain + 1) % 8, (d_chain - 1) % 8}
+
+                        need_d0_pt = len(dram_refs) >= 2
+                        r_bcu_in: Optional[_UniversalCoupledRoute] = None
+                        for req_pt in ([True, False] if need_d0_pt else [False]):
+                            for gdirs in ([goal_dirs_d0, None] if goal_dirs_d0 is not None else [None]):
+                                try:
+                                    r_bcu_in = _route_coupled_centerline_astar(
+                                        board,
+                                        trial_chk,
+                                        layer="B.Cu",
+                                        pos_net_id=ck_pair.pos_net_id,
+                                        neg_net_id=ck_pair.neg_net_id,
+                                        w_diff=w_diff,
+                                        g_diff=g_diff,
+                                        start_p=v1_p,
+                                        start_n=v1_n,
+                                        goal_p=vp0,
+                                        goal_n=vn0,
+                                        bga_bboxes=(),
+                                        allowed_goal_dirs=gdirs,
+                                        guard_soft_mm=0.28,
+                                        require_passthrough_goal=req_pt,
+                                    )
+                                    break
+                                except Exception:
+                                    continue
+                            if r_bcu_in is not None:
+                                break
+                        if r_bcu_in is None:
+                            continue
+                        h_bcu_in = _extract_hop_from_universal_route(
+                            r_bcu_in,
+                            trial_chk,
+                            pair_name="CK",
+                            hop_id="BCU_ENTRY",
+                            layer="B.Cu",
+                            pos_net_id=ck_pair.pos_net_id,
+                            neg_net_id=ck_pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            guard_clearance_mm=0.35,
+                            half_pitch_mm=hp_ck,
+                            initial_extra_mm=0.0,
+                            sink_refs_affected=tuple(dram_refs),
+                            desired_amp_mm=0.1,
+                        )
+                        ps_in, ns_in, _, _, _ = _materialize_hop_segments(
+                            h_bcu_in, [h_bcu_in.bay_origin, h_bcu_in.bay_end]
+                        )
+
+                        checker.register_segments(esc_segs)
+                        checker.register_via(vo1_p)
+                        checker.register_via(vo1_n)
+                        checker.register_segments(ps0 + ns0 + ps_in + ns_in)
+                        fixed_segs.extend(esc_segs + ps_in + ns_in)
+                        vias.extend([vo1_p, vo1_n])
+                        hops.append(hop0)
+                        last_in_segs = (ps_in[-1] if ps_in else None, ns_in[-1] if ns_in else None)
+                        last_end_dir = r_bcu_in.end_dir
+                        routed_hop0 = True
+                        break
+                    except Exception:
+                        continue
+                if routed_hop0:
+                    break
+
+        if not routed_hop0 and len(dram_refs) <= 2:
+            goal_dirs_d0 = None
+            if len(dram_refs) >= 2:
+                d_chain = _nearest_oct_dir(
+                    dram_centers[dram_refs[1]].x - dram_centers[first_dram].x,
+                    dram_centers[dram_refs[1]].y - dram_centers[first_dram].y,
+                )
+                goal_dirs_d0 = {d_chain, (d_chain + 1) % 8, (d_chain - 1) % 8}
+
+            d0_goal_signs = _open_bcu_goal_pos_signs(
+                checker, vp0, vn0, ck_pair.pos_net_id, ck_pair.neg_net_id, w_diff, g_diff
+            )
+            ck_ctrl_cands = _rank_paired_dogbone_vias(
+                checker,
+                ctrl_pad_p,
+                ctrl_pad_n,
+                stub_width_mm=w_diff,
+                target_pt=m_d0,
+                board=board,
+                prefer_interior_bga=True,
+                required_bcu_pos_signs=d0_goal_signs,
+            )
+            if not ck_ctrl_cands and d0_goal_signs is not None:
+                ck_ctrl_cands = _rank_paired_dogbone_vias(
+                    checker,
+                    ctrl_pad_p,
+                    ctrl_pad_n,
+                    stub_width_mm=w_diff,
+                    target_pt=m_d0,
+                    board=board,
+                    prefer_interior_bga=True,
+                )
+
+            r_hop0_bcu: Optional[_UniversalCoupledRoute] = None
+            chosen_ck_ctrl: Optional[Tuple[Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]] = None
+            need_d0_pt = len(dram_refs) >= 2
+            for _sc, vc_p, vc_n, sc_p, sc_n, vc_vp, vc_vn in ck_ctrl_cands[:2]:
+                trial_chk = _clone_collision_checker(checker)
+                trial_chk.register_via(vc_vp)
+                trial_chk.register_via(vc_vn)
+                trial_chk.register_segments([sc_p, sc_n])
+                for req_pt in ([True, False] if need_d0_pt else [False]):
+                    for gdirs in ([goal_dirs_d0, None] if goal_dirs_d0 is not None else [None]):
+                        try:
+                            r_hop0_bcu = _route_coupled_centerline_astar(
+                                board,
+                                trial_chk,
+                                layer="B.Cu",
+                                pos_net_id=ck_pair.pos_net_id,
+                                neg_net_id=ck_pair.neg_net_id,
+                                w_diff=w_diff,
+                                g_diff=g_diff,
+                                start_p=vc_p,
+                                start_n=vc_n,
+                                goal_p=vp0,
+                                goal_n=vn0,
+                                bga_bboxes=all_bga_bboxes,
+                                allowed_goal_dirs=gdirs,
+                                guard_soft_mm=guard_5w,
+                                require_passthrough_goal=req_pt,
+                            )
+                            chosen_ck_ctrl = (vc_p, vc_n, sc_p, sc_n, vc_vp, vc_vn)
+                            break
+                        except Exception:
+                            continue
+                    if r_hop0_bcu is not None:
+                        break
+                if r_hop0_bcu is not None:
+                    break
+
+            if r_hop0_bcu is not None and chosen_ck_ctrl is not None:
+                _, _, sc_p, sc_n, vc_vp, vc_vn = chosen_ck_ctrl
+                checker.register_via(vc_vp)
+                checker.register_via(vc_vn)
+                checker.register_segments([sc_p, sc_n])
+                vias.extend([vc_vp, vc_vn])
+                fixed_segs.extend([sc_p, sc_n])
+
+                hop0 = _extract_hop_from_universal_route(
+                    r_hop0_bcu,
+                    checker,
+                    pair_name="CK",
+                    hop_id="HOP_0",
+                    layer="B.Cu",
+                    pos_net_id=ck_pair.pos_net_id,
+                    neg_net_id=ck_pair.neg_net_id,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    guard_clearance_mm=guard_5w,
+                    half_pitch_mm=hp_ck,
+                    initial_extra_mm=init_ck0,
+                    sink_refs_affected=tuple(dram_refs),
+                    bga_bboxes=all_bga_bboxes,
+                    desired_amp_mm=3.2,
+                )
+                hops.append(hop0)
+                last_in_segs = _register_hop_zero_trunk(hop0)
+                last_end_dir = r_hop0_bcu.end_dir
+                routed_hop0 = True
+
+        if not routed_hop0:
+            # Deep-BGA B.Cu escape -> V_ESC (B.Cu->F.Cu) -> open F.Cu HOP_0 -> V_CK1 (F.Cu->B.Cu) -> B.Cu DRAM_0
+            dram_mid_all = _pt(
+                sum(dram_centers[r].x for r in dram_refs) / len(dram_refs),
+                sum(dram_centers[r].y for r in dram_refs) / len(dram_refs),
+            )
+            vc_p, vc_n, sc_p, sc_n, vc_vp, vc_vn = _select_paired_dogbone_vias(
+                checker,
+                ctrl_pad_p,
+                ctrl_pad_n,
+                stub_width_mm=w_diff,
+                target_pt=dram_mid_all,
+                board=board,
+                prefer_interior_bga=True,
+            )
+            checker.register_via(vc_vp)
+            checker.register_via(vc_vn)
+            checker.register_segments([sc_p, sc_n])
+            vias.extend([vc_vp, vc_vn])
+            fixed_segs.extend([sc_p, sc_n])
+
+            vc_mid = _pt(0.5 * (vc_p.x + vc_n.x), 0.5 * (vc_p.y + vc_n.y))
+            odx = dram_mid_all.x - ctrl_center.x
+            ody = dram_mid_all.y - ctrl_center.y
+            olen_c = max(1e-6, math.hypot(odx, ody))
+            ux_out, uy_out = odx / olen_c, ody / olen_c
+            esc_anchor = _pt(vc_mid.x + 2.2 * ux_out, vc_mid.y + 2.2 * uy_out)
+            for _sk in range(30):
+                if (
+                    (ctrl_bbox[0] - 1.2) <= esc_anchor.x <= (ctrl_bbox[2] + 1.2)
+                    and (ctrl_bbox[1] - 1.2) <= esc_anchor.y <= (ctrl_bbox[3] + 1.2)
+                ):
+                    esc_anchor = _pt(esc_anchor.x + 0.6 * ux_out, esc_anchor.y + 0.6 * uy_out)
+                else:
+                    break
+
+            sep_vc = (vc_p.x - vc_n.x, vc_p.y - vc_n.y)
+            svc_len = max(1e-6, math.hypot(sep_vc[0], sep_vc[1]))
+            sep_vc_u = (sep_vc[0] / svc_len, sep_vc[1] / svc_len)
+            ve_p, ve_n, voe_p, voe_n = _place_clean_paired_transition_vias(
+                checker,
+                ck_pair.pos_net_id,
+                ck_pair.neg_net_id,
+                esc_anchor,
+                sep_vc_u,
+                xcfg=xcfg,
+                pos_on_positive_sep=True,
+                search_radii=(0.0, 0.5, 1.0, 1.6, 2.2, 3.0),
+            )
+            checker.register_via(voe_p)
+            checker.register_via(voe_n)
+            vias.extend([voe_p, voe_n])
+
+            r_esc = _route_coupled_centerline_astar(
+                board,
+                checker,
+                layer="B.Cu",
+                pos_net_id=ck_pair.pos_net_id,
+                neg_net_id=ck_pair.neg_net_id,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                start_p=vc_p,
+                start_n=vc_n,
+                goal_p=ve_p,
+                goal_n=ve_n,
+                bga_bboxes=(),
+                guard_soft_mm=0.25,
+            )
+            h_esc = _extract_hop_from_universal_route(
+                r_esc,
+                checker,
+                pair_name="CK",
+                hop_id="CTRL_ESC",
+                layer="B.Cu",
+                pos_net_id=ck_pair.pos_net_id,
+                neg_net_id=ck_pair.neg_net_id,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                guard_clearance_mm=0.35,
+                half_pitch_mm=hp_ck,
+                initial_extra_mm=0.0,
+                sink_refs_affected=tuple(dram_refs),
+                desired_amp_mm=0.1,
+            )
+            ps_e, ns_e, _, _, _ = _materialize_hop_segments(h_esc, [h_esc.bay_origin, h_esc.bay_end])
+            checker.register_segments(ps_e + ns_e)
+            fixed_segs.extend(ps_e + ns_e)
+
+            goal_dirs_d0 = None
+            if len(dram_refs) >= 2:
+                d_chain = _nearest_oct_dir(
+                    dram_centers[dram_refs[1]].x - dram_centers[first_dram].x,
+                    dram_centers[dram_refs[1]].y - dram_centers[first_dram].y,
+                )
+                goal_dirs_d0 = {d_chain, (d_chain + 1) % 8, (d_chain - 1) % 8}
+
+            v1_anchor = _compute_d0_front_v1_anchor()
+            sep_v1 = (vp0.x - vn0.x, vp0.y - vn0.y)
+            sv1_len = max(1e-6, math.hypot(sep_v1[0], sep_v1[1]))
+            sep_v1_u = (sep_v1[0] / sv1_len, sep_v1[1] / sv1_len)
+            cand_seps_v1 = (
+                sep_v1_u,
+                (-sep_v1_u[1], sep_v1_u[0]),
+                (_INV_SQRT2, -_INV_SQRT2),
+                (_INV_SQRT2, _INV_SQRT2),
+            )
+
+            for cur_sep_u in cand_seps_v1:
+                for pos_pos in (True, False):
+                    try:
+                        trial_chk = _clone_collision_checker(checker)
+                        v1_p, v1_n, vo1_p, vo1_n = _place_clean_paired_transition_vias(
+                            trial_chk,
+                            ck_pair.pos_net_id,
+                            ck_pair.neg_net_id,
+                            v1_anchor,
+                            cur_sep_u,
+                            xcfg=xcfg,
+                            pos_on_positive_sep=pos_pos,
+                            search_radii=(0.0, 0.5, 1.0, 1.6, 2.3, 3.1),
+                        )
+                        trial_chk.register_via(vo1_p)
+                        trial_chk.register_via(vo1_n)
+
+                        r_hop0_f = _route_coupled_centerline_astar(
+                            board,
+                            trial_chk,
+                            layer="F.Cu",
+                            pos_net_id=ck_pair.pos_net_id,
+                            neg_net_id=ck_pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            start_p=ve_p,
+                            start_n=ve_n,
+                            goal_p=v1_p,
+                            goal_n=v1_n,
+                            bga_bboxes=all_bga_bboxes,
+                            guard_soft_mm=guard_5w,
+                        )
+                        hop0 = _extract_hop_from_universal_route(
+                            r_hop0_f,
+                            trial_chk,
+                            pair_name="CK",
+                            hop_id="HOP_0",
+                            layer="F.Cu",
+                            pos_net_id=ck_pair.pos_net_id,
+                            neg_net_id=ck_pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            guard_clearance_mm=guard_5w,
+                            half_pitch_mm=hp_ck,
+                            initial_extra_mm=init_ck0,
+                            sink_refs_affected=tuple(dram_refs),
+                            bga_bboxes=all_bga_bboxes,
+                            desired_amp_mm=3.2,
+                        )
+                        ps0, ns0, _, _, _ = _materialize_hop_segments(hop0, [hop0.bay_origin, hop0.bay_end])
+                        trial_chk.register_segments(ps0 + ns0)
+
+                        need_d0_pt = len(dram_refs) >= 2
+                        r_bcu_in = None
+                        for req_pt in ([True, False] if need_d0_pt else [False]):
+                            for gdirs in ([goal_dirs_d0, None] if goal_dirs_d0 is not None else [None]):
+                                try:
+                                    r_bcu_in = _route_coupled_centerline_astar(
+                                        board,
+                                        trial_chk,
+                                        layer="B.Cu",
+                                        pos_net_id=ck_pair.pos_net_id,
+                                        neg_net_id=ck_pair.neg_net_id,
+                                        w_diff=w_diff,
+                                        g_diff=g_diff,
+                                        start_p=v1_p,
+                                        start_n=v1_n,
+                                        goal_p=vp0,
+                                        goal_n=vn0,
+                                        bga_bboxes=(),
+                                        allowed_goal_dirs=gdirs,
+                                        guard_soft_mm=0.28,
+                                        require_passthrough_goal=req_pt,
+                                    )
+                                    break
+                                except Exception:
+                                    continue
+                            if r_bcu_in is not None:
+                                break
+                        if r_bcu_in is None:
+                            continue
+                        h_bcu_in = _extract_hop_from_universal_route(
+                            r_bcu_in,
+                            trial_chk,
+                            pair_name="CK",
+                            hop_id="BCU_ENTRY",
+                            layer="B.Cu",
+                            pos_net_id=ck_pair.pos_net_id,
+                            neg_net_id=ck_pair.neg_net_id,
+                            w_diff=w_diff,
+                            g_diff=g_diff,
+                            guard_clearance_mm=0.35,
+                            half_pitch_mm=hp_ck,
+                            initial_extra_mm=0.0,
+                            sink_refs_affected=tuple(dram_refs),
+                            desired_amp_mm=0.1,
+                        )
+                        ps_in, ns_in, _, _, _ = _materialize_hop_segments(
+                            h_bcu_in, [h_bcu_in.bay_origin, h_bcu_in.bay_end]
+                        )
+
+                        checker.register_via(vo1_p)
+                        checker.register_via(vo1_n)
+                        checker.register_segments(ps0 + ns0 + ps_in + ns_in)
+                        fixed_segs.extend(ps_in + ns_in)
+                        vias.extend([vo1_p, vo1_n])
+                        hops.append(hop0)
+                        last_in_segs = (ps_in[-1] if ps_in else None, ns_in[-1] if ns_in else None)
+                        last_end_dir = r_bcu_in.end_dir
+                        routed_hop0 = True
+                        break
+                    except Exception:
+                        continue
+                if routed_hop0:
+                    break
+
+            if not routed_hop0:
+                raise RuntimeError("Could not route universal CK HOP_0 on B.Cu or F.Cu bridge")
+
+        for h_idx in range(1, len(dram_refs)):
+            prev_dram = dram_refs[h_idx - 1]
+            nxt_dram = dram_refs[h_idx]
+            vp_prev, vn_prev = dram_vias[prev_dram]
+            vp_nxt, vn_nxt = dram_vias[nxt_dram]
+
+            allowed_starts_k = (
+                {last_end_dir, (last_end_dir + 1) % 8, (last_end_dir - 1) % 8}
+                if last_end_dir is not None
+                else None
+            )
+            allowed_goals_k: Optional[Set[int]] = None
+            if h_idx + 1 < len(dram_refs):
+                d_nxt = _nearest_oct_dir(
+                    dram_centers[dram_refs[h_idx + 1]].x - dram_centers[nxt_dram].x,
+                    dram_centers[dram_refs[h_idx + 1]].y - dram_centers[nxt_dram].y,
+                )
+                allowed_goals_k = {d_nxt, (d_nxt + 1) % 8, (d_nxt - 1) % 8}
+            elif has_vtt:
+                vtt_p_near = min(vtt_pads_p, key=lambda p: p.pos.distance_to(vp_nxt))
+                vtt_n_near = min(vtt_pads_n, key=lambda p: p.pos.distance_to(vn_nxt))
+                d_vtt = _nearest_oct_dir(
+                    0.5 * (vtt_p_near.pos.x + vtt_n_near.pos.x) - dram_centers[nxt_dram].x,
+                    0.5 * (vtt_p_near.pos.y + vtt_n_near.pos.y) - dram_centers[nxt_dram].y,
+                )
+                allowed_goals_k = {d_vtt, (d_vtt + 1) % 8, (d_vtt - 1) % 8}
+
+            need_k_pt = (h_idx + 1 < len(dram_refs)) or has_vtt
+            r_hopk: Optional[_UniversalCoupledRoute] = None
+            for req_pt in ([True, False] if need_k_pt else [False]):
+                for sdirs in ([allowed_starts_k, None] if allowed_starts_k is not None else [None]):
+                    for gdirs in ([allowed_goals_k, None] if allowed_goals_k is not None else [None]):
+                        try:
+                            r_hopk = _route_coupled_centerline_astar(
+                                board,
+                                checker,
+                                layer="B.Cu",
+                                pos_net_id=ck_pair.pos_net_id,
+                                neg_net_id=ck_pair.neg_net_id,
+                                w_diff=w_diff,
+                                g_diff=g_diff,
+                                start_p=vp_prev,
+                                start_n=vn_prev,
+                                goal_p=vp_nxt,
+                                goal_n=vn_nxt,
+                                bga_bboxes=all_bga_bboxes,
+                                allowed_start_dirs=sdirs,
+                                allowed_goal_dirs=gdirs,
+                                start_in_segs=last_in_segs,
+                                guard_soft_mm=guard_5w,
+                                require_passthrough_goal=req_pt,
+                            )
+                            break
+                        except Exception:
+                            continue
+                    if r_hopk is not None:
+                        break
+                if r_hopk is not None:
+                    break
+            if r_hopk is None:
+                raise RuntimeError(f"Could not route universal CK HOP_{h_idx} ({prev_dram} -> {nxt_dram})")
+
+            init_ck_k = _resolve_extra_slack(extra_slack_mm, f"CK_HOP{h_idx}", 0.0)
+            hop_k = _extract_hop_from_universal_route(
+                r_hopk,
+                checker,
+                pair_name="CK",
+                hop_id=f"HOP_{h_idx}",
+                layer="B.Cu",
+                pos_net_id=ck_pair.pos_net_id,
+                neg_net_id=ck_pair.neg_net_id,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                guard_clearance_mm=guard_5w,
+                half_pitch_mm=hp_ck,
+                initial_extra_mm=init_ck_k,
+                sink_refs_affected=tuple(dram_refs[h_idx:]),
+                bga_bboxes=all_bga_bboxes,
+                desired_amp_mm=3.0,
+            )
+            hops.append(hop_k)
+            last_in_segs = _register_hop_zero_trunk(hop_k)
+            last_end_dir = r_hopk.end_dir
+
+    else:
+        mid_idx = len(dram_refs) // 2
+        left_chain = list(reversed(dram_refs[:mid_idx]))
+        right_chain = list(dram_refs[mid_idx:])
+        c_left0 = dram_centers[left_chain[0]]
+        c_right0 = dram_centers[right_chain[0]]
+
+        row_dx = c_right0.x - c_left0.x
+        row_dy = c_right0.y - c_left0.y
+        d_right = _nearest_oct_dir(row_dx, row_dy)
+        d_left = (d_right + 4) % 8
+        ux_row, uy_row = _OCT_UNITS[d_right]
+        nx_row, ny_row = -uy_row, ux_row
+
+        mid_row = _pt(0.5 * (c_left0.x + c_right0.x), 0.5 * (c_left0.y + c_right0.y))
+        to_ctrl_x = ctrl_center.x - mid_row.x
+        to_ctrl_y = ctrl_center.y - mid_row.y
+        tc_dist = max(1e-6, math.hypot(to_ctrl_x, to_ctrl_y))
+        base_shift = min(4.8, 0.24 * tc_dist) if topology_mode == "star" else min(1.4, 0.08 * tc_dist)
+        ux_tc0, uy_tc0 = to_ctrl_x / tc_dist, to_ctrl_y / tc_dist
+        d_sh_order = (
+            (-2.6, -4.2, -1.2, 0.0, 2.2, 4.2)
+            if len(dram_refs) > 2
+            else (0.0, 2.2, 4.2, 6.2, -1.6, -3.2)
+        )
+        m0_candidates = [
+            _pt(mid_row.x + (base_shift + d_sh) * ux_tc0, mid_row.y + (base_shift + d_sh) * uy_tc0)
+            for d_sh in d_sh_order
+        ]
+        m0_anchor = m0_candidates[0]
+
+        init_stem = _resolve_extra_slack(extra_slack_mm, "CK_STEM", 0.0)
+        init_br = _resolve_extra_slack(extra_slack_mm, "CK_BRANCH", 0.0)
+
+        def _vm0_has_both_bcu_arms(chk_v: _BackboneCollisionChecker, vp_m: Point2D, vn_m: Point2D) -> bool:
+            half_c = 0.5 * (w_diff + g_diff)
+            for arm_d in (d_left, d_right):
+                tx_a, ty_a = _OCT_UNITS[arm_d]
+                nx_a, ny_a = -ty_a, tx_a
+                lat_a = (vp_m.x - vn_m.x) * nx_a + (vp_m.y - vn_m.y) * ny_a
+                if abs(lat_a) < 0.14:
+                    return False
+                ps_a = 1.0 if lat_a > 0.0 else -1.0
+                c_a = _pt(0.5 * (vp_m.x + vn_m.x) + 2.05 * tx_a, 0.5 * (vp_m.y + vn_m.y) + 2.05 * ty_a)
+                pa = _pt(c_a.x + ps_a * half_c * nx_a, c_a.y + ps_a * half_c * ny_a)
+                na = _pt(c_a.x - ps_a * half_c * nx_a, c_a.y - ps_a * half_c * ny_a)
+                sp_a = _pts_to_segments(
+                    ck_pair.pos_net_id,
+                    "B.Cu",
+                    _chamfer_octilinear_polyline(
+                        _octilinear_route_between(vp_m, pa, start_dir=(tx_a, ty_a), end_dir=(tx_a, ty_a)),
+                        chamfer_mm=0.16,
+                    ),
+                    w_diff,
+                )
+                sn_a = _pts_to_segments(
+                    ck_pair.neg_net_id,
+                    "B.Cu",
+                    _chamfer_octilinear_polyline(
+                        _octilinear_route_between(vn_m, na, start_dir=(tx_a, ty_a), end_dir=(tx_a, ty_a)),
+                        chamfer_mm=0.16,
+                    ),
+                    w_diff,
+                )
+                if not (
+                    sp_a
+                    and sn_a
+                    and chk_v.segments_are_clean(sp_a, partner_net_id=ck_pair.neg_net_id)[0]
+                    and chk_v.segments_are_clean(sn_a, partner_net_id=ck_pair.pos_net_id)[0]
+                ):
+                    return False
+            return True
+
+        fcu_esc = _try_universal_ctrl_fcu_collar_escape(
+            board,
+            checker,
+            ctrl_pad_p,
+            ctrl_pad_n,
+            ctrl_bbox,
+            m0_anchor,
+            w_diff=w_diff,
+            g_diff=g_diff,
+        )
+
+        routed_stem = False
+        vm0_p = Point2D(0.0, 0.0)
+        vm0_n = Point2D(0.0, 0.0)
+
+        if fcu_esc is not None:
+            esc_segs, c_portal, d_esc, sgn_esc = fcu_esc
+            for m0_try, pos_pos in [(m, pp) for m in m0_candidates for pp in (True, False)]:
+                try:
+                    trial_chk = _clone_collision_checker(checker)
+                    trial_chk.register_segments(esc_segs)
+
+                    cand_vp, cand_vn, vo_mp, vo_mn = _place_clean_paired_transition_vias(
+                        trial_chk,
+                        ck_pair.pos_net_id,
+                        ck_pair.neg_net_id,
+                        m0_try,
+                        (nx_row, ny_row),
+                        xcfg=xcfg,
+                        pos_on_positive_sep=pos_pos,
+                    )
+                    trial_chk.register_via(vo_mp)
+                    trial_chk.register_via(vo_mn)
+                    if not _vm0_has_both_bcu_arms(trial_chk, cand_vp, cand_vn):
+                        continue
+
+                    r_stem = _route_coupled_centerline_astar(
+                        board,
+                        trial_chk,
+                        layer="F.Cu",
+                        pos_net_id=ck_pair.pos_net_id,
+                        neg_net_id=ck_pair.neg_net_id,
+                        w_diff=w_diff,
+                        g_diff=g_diff,
+                        start_p=c_portal,
+                        start_n=c_portal,
+                        goal_p=cand_vp,
+                        goal_n=cand_vn,
+                        bga_bboxes=all_bga_bboxes,
+                        fixed_start_portal=(c_portal, d_esc, sgn_esc),
+                        fixed_pos_sign=sgn_esc,
+                        guard_soft_mm=guard_5w,
+                    )
+                    hop_stem = _extract_hop_from_universal_route(
+                        r_stem,
+                        trial_chk,
+                        pair_name="CK",
+                        hop_id="STEM",
+                        layer="F.Cu",
+                        pos_net_id=ck_pair.pos_net_id,
+                        neg_net_id=ck_pair.neg_net_id,
+                        w_diff=w_diff,
+                        g_diff=g_diff,
+                        guard_clearance_mm=guard_5w,
+                        half_pitch_mm=hp_ck,
+                        initial_extra_mm=init_stem,
+                        sink_refs_affected=tuple(dram_refs),
+                        bga_bboxes=all_bga_bboxes,
+                        desired_amp_mm=3.0,
+                    )
+                    ps_s, ns_s, _, _, _ = _materialize_hop_segments(
+                        hop_stem, [hop_stem.bay_origin, hop_stem.bay_end]
+                    )
+
+                    checker.register_segments(esc_segs)
+                    checker.register_via(vo_mp)
+                    checker.register_via(vo_mn)
+                    checker.register_segments(ps_s + ns_s)
+                    fixed_segs.extend(esc_segs)
+                    vias.extend([vo_mp, vo_mn])
+                    hops.append(hop_stem)
+                    vm0_p, vm0_n = cand_vp, cand_vn
+                    routed_stem = True
+                    break
+                except Exception:
+                    continue
+
+        if not routed_stem:
+            vc_p, vc_n, sc_p, sc_n, vc_vp, vc_vn = _select_paired_dogbone_vias(
+                checker,
+                ctrl_pad_p,
+                ctrl_pad_n,
+                stub_width_mm=w_diff,
+                target_pt=m0_anchor,
+                board=board,
+                prefer_interior_bga=True,
+            )
+            checker.register_via(vc_vp)
+            checker.register_via(vc_vn)
+            checker.register_segments([sc_p, sc_n])
+            vias.extend([vc_vp, vc_vn])
+            fixed_segs.extend([sc_p, sc_n])
+
+            vc_mid = _pt(0.5 * (vc_p.x + vc_n.x), 0.5 * (vc_p.y + vc_n.y))
+            ux_out = (m0_anchor.x - ctrl_center.x) / max(1e-6, math.hypot(m0_anchor.x - ctrl_center.x, m0_anchor.y - ctrl_center.y))
+            uy_out = (m0_anchor.y - ctrl_center.y) / max(1e-6, math.hypot(m0_anchor.x - ctrl_center.x, m0_anchor.y - ctrl_center.y))
+            half_ctrl_span = 0.5 * (abs(ux_out) * (ctrl_bbox[2] - ctrl_bbox[0]) + abs(uy_out) * (ctrl_bbox[3] - ctrl_bbox[1]))
+            esc_anchor = _pt(
+                vc_mid.x + max(2.2, half_ctrl_span * 0.45) * ux_out,
+                vc_mid.y + max(2.2, half_ctrl_span * 0.45) * uy_out,
+            )
+            for _step_k in range(30):
+                if (
+                    (ctrl_bbox[0] - 1.2) <= esc_anchor.x <= (ctrl_bbox[2] + 1.2)
+                    and (ctrl_bbox[1] - 1.2) <= esc_anchor.y <= (ctrl_bbox[3] + 1.2)
+                ):
+                    esc_anchor = _pt(esc_anchor.x + 0.6 * ux_out, esc_anchor.y + 0.6 * uy_out)
+                else:
+                    break
+
+            sep_vc = (vc_p.x - vc_n.x, vc_p.y - vc_n.y)
+            svc_len = max(1e-6, math.hypot(sep_vc[0], sep_vc[1]))
+            sep_vc_u = (sep_vc[0] / svc_len, sep_vc[1] / svc_len)
+
+            ve_p, ve_n, voe_p, voe_n = _place_clean_paired_transition_vias(
+                checker,
+                ck_pair.pos_net_id,
+                ck_pair.neg_net_id,
+                esc_anchor,
+                sep_vc_u,
+                xcfg=xcfg,
+                pos_on_positive_sep=True,
+                search_radii=(0.0, 0.5, 1.0, 1.6, 2.2),
+            )
+            checker.register_via(voe_p)
+            checker.register_via(voe_n)
+            vias.extend([voe_p, voe_n])
+
+            r_esc = _route_coupled_centerline_astar(
+                board,
+                checker,
+                layer="B.Cu",
+                pos_net_id=ck_pair.pos_net_id,
+                neg_net_id=ck_pair.neg_net_id,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                start_p=vc_p,
+                start_n=vc_n,
+                goal_p=ve_p,
+                goal_n=ve_n,
+                bga_bboxes=(),
+                guard_soft_mm=0.25,
+            )
+            h_esc = _extract_hop_from_universal_route(
+                r_esc,
+                checker,
+                pair_name="CK",
+                hop_id="CTRL_ESC",
+                layer="B.Cu",
+                pos_net_id=ck_pair.pos_net_id,
+                neg_net_id=ck_pair.neg_net_id,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                guard_clearance_mm=0.35,
+                half_pitch_mm=hp_ck,
+                initial_extra_mm=0.0,
+                sink_refs_affected=tuple(dram_refs),
+                desired_amp_mm=0.1,
+            )
+            ps_e, ns_e, _, _, _ = _materialize_hop_segments(h_esc, [h_esc.bay_origin, h_esc.bay_end])
+            checker.register_segments(ps_e + ns_e)
+            fixed_segs.extend(ps_e + ns_e)
+
+            for m0_try, pos_pos in [(m, pp) for m in m0_candidates for pp in (True, False)]:
+                try:
+                    cand_vp, cand_vn, vo_mp, vo_mn = _place_clean_paired_transition_vias(
+                        checker,
+                        ck_pair.pos_net_id,
+                        ck_pair.neg_net_id,
+                        m0_try,
+                        (nx_row, ny_row),
+                        xcfg=xcfg,
+                        pos_on_positive_sep=pos_pos,
+                    )
+                    trial_chk = _clone_collision_checker(checker)
+                    trial_chk.register_via(vo_mp)
+                    trial_chk.register_via(vo_mn)
+                    if not _vm0_has_both_bcu_arms(trial_chk, cand_vp, cand_vn):
+                        continue
+
+                    r_stem = _route_coupled_centerline_astar(
+                        board,
+                        trial_chk,
+                        layer="F.Cu",
+                        pos_net_id=ck_pair.pos_net_id,
+                        neg_net_id=ck_pair.neg_net_id,
+                        w_diff=w_diff,
+                        g_diff=g_diff,
+                        start_p=ve_p,
+                        start_n=ve_n,
+                        goal_p=cand_vp,
+                        goal_n=cand_vn,
+                        bga_bboxes=all_bga_bboxes,
+                        guard_soft_mm=guard_5w,
+                    )
+                    hop_stem = _extract_hop_from_universal_route(
+                        r_stem,
+                        trial_chk,
+                        pair_name="CK",
+                        hop_id="STEM",
+                        layer="F.Cu",
+                        pos_net_id=ck_pair.pos_net_id,
+                        neg_net_id=ck_pair.neg_net_id,
+                        w_diff=w_diff,
+                        g_diff=g_diff,
+                        guard_clearance_mm=guard_5w,
+                        half_pitch_mm=hp_ck,
+                        initial_extra_mm=init_stem,
+                        sink_refs_affected=tuple(dram_refs),
+                        bga_bboxes=all_bga_bboxes,
+                        desired_amp_mm=3.0,
+                    )
+                    checker.register_via(vo_mp)
+                    checker.register_via(vo_mn)
+                    vias.extend([vo_mp, vo_mn])
+                    hops.append(hop_stem)
+                    _register_hop_zero_trunk(hop_stem)
+                    vm0_p, vm0_n = cand_vp, cand_vn
+                    routed_stem = True
+                    break
+                except Exception:
+                    continue
+            if not routed_stem:
+                raise RuntimeError("Could not route universal CK STEM on F.Cu")
+
+        t_split_in_segs: Tuple[Optional[TraceSegment], Optional[TraceSegment]] = (None, None)
+
+        def _route_arm_step(
+            arm_chain: Sequence[str],
+            idx_a: int,
+            init_dir: int,
+            is_second_arm: bool,
+            prev_state: Optional[
+                Tuple[
+                    Point2D,
+                    Point2D,
+                    Tuple[Optional[TraceSegment], Optional[TraceSegment]],
+                    Optional[int],
+                ]
+            ],
+        ) -> Tuple[
+            Point2D,
+            Point2D,
+            Tuple[Optional[TraceSegment], Optional[TraceSegment]],
+            Optional[int],
+        ]:
+            nonlocal t_split_in_segs
+            if prev_state is None:
+                cur_p, cur_n = vm0_p, vm0_n
+                tx_init, ty_init = _OCT_UNITS[init_dir]
+                synth_first_arm_stubs: Tuple[Optional[TraceSegment], Optional[TraceSegment]] = (
+                    TraceSegment(
+                        ck_pair.pos_net_id,
+                        "B.Cu",
+                        _pt(vm0_p.x - 0.20 * tx_init, vm0_p.y - 0.20 * ty_init),
+                        vm0_p,
+                        w_diff,
+                    ),
+                    TraceSegment(
+                        ck_pair.neg_net_id,
+                        "B.Cu",
+                        _pt(vm0_n.x - 0.20 * tx_init, vm0_n.y - 0.20 * ty_init),
+                        vm0_n,
+                        w_diff,
+                    ),
+                )
+                cur_in_segs = t_split_in_segs if is_second_arm else synth_first_arm_stubs
+                cur_dirs: Optional[Set[int]] = {init_dir, (init_dir + 1) % 8, (init_dir - 1) % 8}
+            else:
+                cur_p, cur_n, cur_in_segs, prev_edir = prev_state
+                cur_dirs = (
+                    {prev_edir, (prev_edir + 1) % 8, (prev_edir - 1) % 8}
+                    if prev_edir is not None
+                    else {init_dir, (init_dir + 1) % 8, (init_dir - 1) % 8}
+                )
+
+            dref = arm_chain[idx_a]
+            vp_dst, vn_dst = dram_vias[dref]
+            g_dirs: Optional[Set[int]] = None
+            if idx_a + 1 < len(arm_chain):
+                d_nxt = _nearest_oct_dir(
+                    dram_centers[arm_chain[idx_a + 1]].x - dram_centers[dref].x,
+                    dram_centers[arm_chain[idx_a + 1]].y - dram_centers[dref].y,
+                )
+                g_dirs = {d_nxt, (d_nxt + 1) % 8, (d_nxt - 1) % 8}
+            elif is_second_arm and has_vtt:
+                vtt_p_near = min(vtt_pads_p, key=lambda p: p.pos.distance_to(vp_dst))
+                vtt_n_near = min(vtt_pads_n, key=lambda p: p.pos.distance_to(vn_dst))
+                d_vtt = _nearest_oct_dir(
+                    0.5 * (vtt_p_near.pos.x + vtt_n_near.pos.x) - dram_centers[dref].x,
+                    0.5 * (vtt_p_near.pos.y + vtt_n_near.pos.y) - dram_centers[dref].y,
+                )
+                g_dirs = {d_vtt, (d_vtt + 1) % 8, (d_vtt - 1) % 8}
+
+            need_arm_pt = (idx_a + 1 < len(arm_chain)) or (is_second_arm and has_vtt)
+            r_arm: Optional[_UniversalCoupledRoute] = None
+            s_cands: List[Optional[Set[int]]] = [{init_dir}] + ([cur_dirs, None] if idx_a > 0 else [cur_dirs])
+            for req_pt in ([True, False] if need_arm_pt else [False]):
+                for s_try in s_cands:
+                    for g_try in ([g_dirs, None] if g_dirs is not None else [None]):
+                        try:
+                            r_arm = _route_coupled_centerline_astar(
+                                board,
+                                checker,
+                                layer="B.Cu",
+                                pos_net_id=ck_pair.pos_net_id,
+                                neg_net_id=ck_pair.neg_net_id,
+                                w_diff=w_diff,
+                                g_diff=g_diff,
+                                start_p=cur_p,
+                                start_n=cur_n,
+                                goal_p=vp_dst,
+                                goal_n=vn_dst,
+                                bga_bboxes=all_bga_bboxes,
+                                allowed_start_dirs=s_try,
+                                allowed_goal_dirs=g_try,
+                                start_in_segs=cur_in_segs,
+                                guard_soft_mm=guard_5w,
+                                require_passthrough_goal=req_pt,
+                            )
+                            break
+                        except Exception:
+                            continue
+                    if r_arm is not None:
+                        break
+                if r_arm is not None:
+                    break
+            if r_arm is None and idx_a > 0:
+                # Outer multi-DRAM tree branch fallback: F.Cu from alley-facing tip of prev DRAM dogbone -> V_BR -> B.Cu
+                prev_dref = arm_chain[idx_a - 1]
+                prev_pp, prev_pn, sp_pr, sn_pr, vpv_pr, vnv_pr = dram_dogbone_info[prev_dref]
+                prev_c = dram_centers[prev_dref]
+                if vpv_pr.pos.distance_to(prev_c) < prev_pp.pos.distance_to(prev_c):
+                    f_start_p = vpv_pr.pos
+                    sp_pr_in = (
+                        sp_pr
+                        if sp_pr.end.distance_to(vpv_pr.pos) <= 1e-4
+                        else TraceSegment(sp_pr.net_id, sp_pr.layer, sp_pr.end, sp_pr.start, sp_pr.width_mm)
+                    )
+                else:
+                    f_start_p = prev_pp.pos
+                    sp_pr_in = (
+                        sp_pr
+                        if sp_pr.end.distance_to(prev_pp.pos) <= 1e-4
+                        else TraceSegment(sp_pr.net_id, sp_pr.layer, sp_pr.end, sp_pr.start, sp_pr.width_mm)
+                    )
+                if vnv_pr.pos.distance_to(prev_c) < prev_pn.pos.distance_to(prev_c):
+                    f_start_n = vnv_pr.pos
+                    sn_pr_in = (
+                        sn_pr
+                        if sn_pr.end.distance_to(vnv_pr.pos) <= 1e-4
+                        else TraceSegment(sn_pr.net_id, sn_pr.layer, sn_pr.end, sn_pr.start, sn_pr.width_mm)
+                    )
+                else:
+                    f_start_n = prev_pn.pos
+                    sn_pr_in = (
+                        sn_pr
+                        if sn_pr.end.distance_to(prev_pn.pos) <= 1e-4
+                        else TraceSegment(sn_pr.net_id, sn_pr.layer, sn_pr.end, sn_pr.start, sn_pr.width_mm)
+                    )
+                dst_bb = dram_bboxes[dref]
+                half_back = 0.5 * (abs(ux_tc0) * (dst_bb[2] - dst_bb[0]) + abs(uy_tc0) * (dst_bb[3] - dst_bb[1]))
+                br_anchor = _pt(
+                    dram_centers[dref].x - (half_back + 1.55) * ux_tc0,
+                    dram_centers[dref].y - (half_back + 1.55) * uy_tc0,
+                )
+                for sep_br in ((1.0, 0.0), (0.0, 1.0), (_INV_SQRT2, -_INV_SQRT2), (_INV_SQRT2, _INV_SQRT2)):
+                    for pp_br in (True, False):
+                        try:
+                            tc_br = _clone_collision_checker(checker)
+                            vbr_p, vbr_n, vobr_p, vobr_n = _place_clean_paired_transition_vias(
+                                tc_br,
+                                ck_pair.pos_net_id,
+                                ck_pair.neg_net_id,
+                                br_anchor,
+                                sep_br,
+                                xcfg=xcfg,
+                                pos_on_positive_sep=pp_br,
+                                search_radii=(0.0, 0.55, 1.15, 1.85),
+                            )
+                            tc_br.register_via(vobr_p)
+                            tc_br.register_via(vobr_n)
+                            rf_br = _route_coupled_centerline_astar(
+                                board,
+                                tc_br,
+                                layer="F.Cu",
+                                pos_net_id=ck_pair.pos_net_id,
+                                neg_net_id=ck_pair.neg_net_id,
+                                w_diff=w_diff,
+                                g_diff=g_diff,
+                                start_p=f_start_p,
+                                start_n=f_start_n,
+                                goal_p=vbr_p,
+                                goal_n=vbr_n,
+                                bga_bboxes=(),
+                                start_in_segs=(sp_pr_in, sn_pr_in),
+                                guard_soft_mm=0.32,
+                            )
+                            hop_br_f = _extract_hop_from_universal_route(
+                                rf_br,
+                                tc_br,
+                                pair_name="CK",
+                                hop_id=f"BRANCH_{dref}",
+                                layer="F.Cu",
+                                pos_net_id=ck_pair.pos_net_id,
+                                neg_net_id=ck_pair.neg_net_id,
+                                w_diff=w_diff,
+                                g_diff=g_diff,
+                                guard_clearance_mm=guard_5w,
+                                half_pitch_mm=hp_ck,
+                                initial_extra_mm=init_br,
+                                sink_refs_affected=tuple(arm_chain[idx_a:]),
+                                bga_bboxes=(),
+                                desired_amp_mm=2.0,
+                            )
+                            psf_br, nsf_br, _, _, _ = _materialize_hop_segments(
+                                hop_br_f, [hop_br_f.bay_origin, hop_br_f.bay_end]
+                            )
+                            tc_br.register_segments(psf_br + nsf_br)
+
+                            rb_br = None
+                            for req_pt_br in ([True, False] if need_arm_pt else [False]):
+                                for g_try_br in ([g_dirs, None] if g_dirs is not None else [None]):
+                                    try:
+                                        rb_br = _route_coupled_centerline_astar(
+                                            board,
+                                            tc_br,
+                                            layer="B.Cu",
+                                            pos_net_id=ck_pair.pos_net_id,
+                                            neg_net_id=ck_pair.neg_net_id,
+                                            w_diff=w_diff,
+                                            g_diff=g_diff,
+                                            start_p=vbr_p,
+                                            start_n=vbr_n,
+                                            goal_p=vp_dst,
+                                            goal_n=vn_dst,
+                                            bga_bboxes=(),
+                                            allowed_goal_dirs=g_try_br,
+                                            guard_soft_mm=0.28,
+                                            require_passthrough_goal=req_pt_br,
+                                        )
+                                        break
+                                    except Exception:
+                                        continue
+                                if rb_br is not None:
+                                    break
+                            if rb_br is None:
+                                continue
+                            hb_in = _extract_hop_from_universal_route(
+                                rb_br,
+                                tc_br,
+                                pair_name="CK",
+                                hop_id=f"BR_IN_{dref}",
+                                layer="B.Cu",
+                                pos_net_id=ck_pair.pos_net_id,
+                                neg_net_id=ck_pair.neg_net_id,
+                                w_diff=w_diff,
+                                g_diff=g_diff,
+                                guard_clearance_mm=0.35,
+                                half_pitch_mm=hp_ck,
+                                initial_extra_mm=0.0,
+                                sink_refs_affected=tuple(arm_chain[idx_a:]),
+                                desired_amp_mm=0.1,
+                            )
+                            psb_in, nsb_in, _, _, _ = _materialize_hop_segments(
+                                hb_in, [hb_in.bay_origin, hb_in.bay_end]
+                            )
+                            checker.register_via(vobr_p)
+                            checker.register_via(vobr_n)
+                            checker.register_segments(psf_br + nsf_br + psb_in + nsb_in)
+                            vias.extend([vobr_p, vobr_n])
+                            fixed_segs.extend(psb_in + nsb_in)
+                            hops.append(hop_br_f)
+                            nxt_in_br = (psb_in[-1] if psb_in else None, nsb_in[-1] if nsb_in else None)
+                            return vp_dst, vn_dst, nxt_in_br, rb_br.end_dir
+                        except Exception:
+                            continue
+
+            if r_arm is None:
+                raise RuntimeError(f"Could not route universal CK BRANCH_{dref} on B.Cu")
+
+            hop_br = _extract_hop_from_universal_route(
+                r_arm,
+                checker,
+                pair_name="CK",
+                hop_id=f"BRANCH_{dref}",
+                layer="B.Cu",
+                pos_net_id=ck_pair.pos_net_id,
+                neg_net_id=ck_pair.neg_net_id,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                guard_clearance_mm=guard_5w,
+                half_pitch_mm=hp_ck,
+                initial_extra_mm=init_br,
+                sink_refs_affected=tuple(arm_chain[idx_a:]),
+                bga_bboxes=all_bga_bboxes,
+                desired_amp_mm=2.6,
+            )
+            hops.append(hop_br)
+            ps_b, ns_b, _, _, _ = _materialize_hop_segments(hop_br, [hop_br.bay_origin, hop_br.bay_end])
+            checker.register_segments(ps_b + ns_b)
+            if idx_a == 0 and not is_second_arm and ps_b and ns_b:
+                s0p, s0n = ps_b[0], ns_b[0]
+                t_split_in_segs = (
+                    TraceSegment(s0p.net_id, s0p.layer, s0p.end, s0p.start, s0p.width_mm),
+                    TraceSegment(s0n.net_id, s0n.layer, s0n.end, s0n.start, s0n.width_mm),
+                )
+            nxt_in = (ps_b[-1] if ps_b else None, ns_b[-1] if ns_b else None)
+            return vp_dst, vn_dst, nxt_in, r_arm.end_dir
+
+        left_st = _route_arm_step(left_chain, 0, d_left, False, None)
+        right_st = _route_arm_step(right_chain, 0, d_right, True, None)
+        for idx_l in range(1, len(left_chain)):
+            left_st = _route_arm_step(left_chain, idx_l, d_left, False, left_st)
+        for idx_r in range(1, len(right_chain)):
+            right_st = _route_arm_step(right_chain, idx_r, d_right, True, right_st)
+        last_in_segs, last_end_dir = right_st[2], right_st[3]
+
+    if vtt_pads_p and vtt_pads_n:
+        last_dram = dram_refs[-1]
+        vp_last, vn_last = dram_vias[last_dram]
+        vtt_p = min(vtt_pads_p, key=lambda p: p.pos.distance_to(vp_last))
+        vtt_n = min(vtt_pads_n, key=lambda p: p.pos.distance_to(vn_last))
+        vtt_segs, vtt_vias = _route_universal_vtt_tail(
+            board,
+            checker,
+            ck_pair,
+            vp_last,
+            vn_last,
+            last_in_segs,
+            last_end_dir,
+            vtt_p,
+            vtt_n,
+            w_diff=w_diff,
+            g_diff=g_diff,
+            xcfg=xcfg,
+            all_bga_bboxes=all_bga_bboxes,
+        )
+        fixed_segs.extend(vtt_segs)
+        vias.extend(vtt_vias)
+
+    return _PairScaffold(
+        pair_name="CK",
+        signal_class="DDR_CK",
+        byte_lane_id=None,
+        pos_net_id=ck_pair.pos_net_id,
+        neg_net_id=ck_pair.neg_net_id,
+        pos_net_name=ck_pair.pos_name,
+        neg_net_name=ck_pair.neg_name,
+        sink_refs=tuple(dram_refs),
+        width_mm=w_diff,
+        gap_mm=g_diff,
+        fixed_segments=fixed_segs,
+        vias=vias,
+        hops=hops,
+    )
+
+
+def _is_south_of_2dram_horizontal_layout(
+    ctrl_bbox: Tuple[float, float, float, float],
+    dram_refs: Sequence[str],
+    dram_bboxes: Mapping[str, Tuple[float, float, float, float]],
+) -> bool:
+    """Return True iff ``ctrl`` sits South (larger Y) of a West-to-East 2-DRAM horizontal row."""
+    if len(dram_refs) != 2:
+        return False
+    d0 = dram_bboxes[dram_refs[0]]
+    d1 = dram_bboxes[dram_refs[1]]
+    d0_cx, d0_cy = 0.5 * (d0[0] + d0[2]), 0.5 * (d0[1] + d0[3])
+    d1_cx, d1_cy = 0.5 * (d1[0] + d1[2]), 0.5 * (d1[1] + d1[3])
+    ctrl_cx = 0.5 * (ctrl_bbox[0] + ctrl_bbox[2])
+    if abs(d0_cy - d1_cy) > 4.0:
+        return False
+    if (d1_cx - d0_cx) < 8.0:
+        return False
+    if ctrl_bbox[1] < max(d0[3], d1[3]) + 2.0:
+        return False
+    if not ((d0_cx - 6.0) <= ctrl_cx <= (d1_cx + 6.0)):
+        return False
+    return True
+
+
+def _verify_backbone_plan_clean(
+    board: BoardModel,
+    plan: DiffBackbonePlan,
+    xcfg: XPConfig,
+    *,
+    max_skew_mm: float = 0.030,
+) -> bool:
+    """Verify ``0`` non-obtuse bends, ``0`` 4-layer collisions, full connectivity, and phase match."""
+    if not plan.pairs or not plan.segments:
+        return False
+    bad_bends, _ = count_non_obtuse_bends(plan.segments)
+    if bad_bends > 0:
+        return False
+    for pr in plan.pairs.values():
+        if not pr.sink_refs:
+            return False
+        for sref in pr.sink_refs:
+            if sref not in pr.sink_lengths_pos_mm or sref not in pr.sink_lengths_neg_mm:
+                return False
+            if pr.sink_path_vias_pos.get(sref) != pr.sink_path_vias_neg.get(sref):
+                return False
+            if abs(pr.sink_lengths_pos_mm[sref] - pr.sink_lengths_neg_mm[sref]) > max_skew_mm:
+                return False
+
+    vchk = _BackboneCollisionChecker(board, xcfg, exclude_net_ids=plan.locked_net_ids)
+    for v in plan.vias:
+        ok_v, _ = vchk.via_is_clean(v.pos, v.net_id)
+        if not ok_v:
+            return False
+        vchk.register_via(v)
+    for pr in plan.pairs.values():
+        p_segs = [s for s in pr.segments if s.net_id == pr.pos_net_id]
+        n_segs = [s for s in pr.segments if s.net_id == pr.neg_net_id]
+        if not vchk.segments_are_clean(p_segs, partner_net_id=pr.neg_net_id)[0]:
+            return False
+        if not vchk.segments_are_clean(n_segs, partner_net_id=pr.pos_net_id)[0]:
+            return False
+        vchk.register_segments(pr.segments)
+    return True
+
+
+def _segments_properly_cross_2d(a0: Point2D, a1: Point2D, b0: Point2D, b1: Point2D) -> bool:
+    def _ccw(p1: Point2D, p2: Point2D, p3: Point2D) -> float:
+        return (p2.x - p1.x) * (p3.y - p1.y) - (p2.y - p1.y) * (p3.x - p1.x)
+
+    c1 = _ccw(a0, a1, b0) * _ccw(a0, a1, b1)
+    c2 = _ccw(b0, b1, a0) * _ccw(b0, b1, a1)
+    return c1 < -1e-3 and c2 < -1e-3
+
+
+# ---------------------------------------------------------------------------
 # Materialize & Phase-Trim Scaffolds into Complete DiffBackbonePlan
 # ---------------------------------------------------------------------------
 
@@ -2993,7 +6581,9 @@ def _assemble_backbone_plan(
     phase_trim_tol_mm: float = 0.018,
     probe_beyond_reserved: bool = False,
     fallback_pairs: Optional[Mapping[str, CoupledPairBackbone]] = None,
+    ctrl_ref: Optional[str] = None,
 ) -> DiffBackbonePlan:
+    resolved_ctrl_ref = ctrl_ref if (ctrl_ref and ctrl_ref in board.footprints) else _discover_ctrl_and_dram_refs(board)[0]
     c2c = round(w_diff + g_diff, 6)
     locked_ids: Set[int] = set()
     all_segments: List[TraceSegment] = []
@@ -3099,8 +6689,12 @@ def _assemble_backbone_plan(
                 # BOTH compact-board branches only need <= 0.85 mm residual trim!).
                 stem_hop = next((h for h in sc.hops if h.hop_id == "STEM"), None)
                 if stem_hop is not None and len(sc.sink_refs) >= 2:
-                    p_p0 = _measure_net_sink_paths(board, cand_segs, sc.vias, sc.pos_net_id)
-                    n_p0 = _measure_net_sink_paths(board, cand_segs, sc.vias, sc.neg_net_id)
+                    p_p0 = _measure_net_sink_paths(
+                        board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref
+                    )
+                    n_p0 = _measure_net_sink_paths(
+                        board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref
+                    )
                     signed_diffs = [
                         n_p0[r][0] - p_p0[r][0] for r in sc.sink_refs if r in p_p0 and r in n_p0
                     ]
@@ -3133,9 +6727,32 @@ def _assemble_backbone_plan(
                                         elif min(hset, default=0) > max_s:
                                             hop_seg_ranges[hid] = {idx + d_stem for idx in hset}
 
-                for sref in sc.sink_refs:
-                    p_paths = _measure_net_sink_paths(board, cand_segs, sc.vias, sc.pos_net_id)
-                    n_paths = _measure_net_sink_paths(board, cand_segs, sc.vias, sc.neg_net_id)
+                def _most_specific_hop_for_sink(sink_r: str) -> Optional[_CoupledHopScaffold]:
+                    matching = [
+                        h for h in sc.hops if sink_r in h.sink_refs_affected and h.hop_id != "STEM"
+                    ]
+                    if not matching:
+                        matching = [h for h in sc.hops if sink_r in h.sink_refs_affected]
+                    if not matching:
+                        return None
+                    return min(matching, key=lambda h: len(h.sink_refs_affected))
+
+                ordered_sinks = sorted(
+                    sc.sink_refs,
+                    key=lambda r: -(
+                        len(_most_specific_hop_for_sink(r).sink_refs_affected)  # type: ignore[union-attr]
+                        if _most_specific_hop_for_sink(r) is not None
+                        else 0
+                    ),
+                )
+
+                for sref in ordered_sinks:
+                    p_paths = _measure_net_sink_paths(
+                        board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref
+                    )
+                    n_paths = _measure_net_sink_paths(
+                        board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref
+                    )
                     if sref not in p_paths or sref not in n_paths:
                         continue
                     lp, _ = p_paths[sref]
@@ -3148,16 +6765,11 @@ def _assemble_backbone_plan(
                     partner_nid = sc.neg_net_id if lp < ln else sc.pos_net_id
 
                     allowed_idxs: Optional[Set[int]] = None
+                    spec_hop: Optional[_CoupledHopScaffold] = None
                     if len(sc.sink_refs) > 1:
-                        for hop in sc.hops:
-                            if hop.sink_refs_affected == (sref,):
-                                allowed_idxs = set(hop_seg_ranges.get(hop.hop_id, ()))
-                                break
-                        if allowed_idxs is None:
-                            for hop in sc.hops:
-                                if sref == sc.sink_refs[0] and hop.hop_id in ("HOP_0", "STEM", "P2P"):
-                                    allowed_idxs = set(hop_seg_ranges.get(hop.hop_id, ()))
-                                    break
+                        spec_hop = _most_specific_hop_for_sink(sref)
+                        if spec_hop is not None:
+                            allowed_idxs = set(hop_seg_ranges.get(spec_hop.hop_id, ()))
 
                     before_len = len(cand_segs)
                     cand_segs, added = _apply_localized_45_phase_trim(
@@ -3174,12 +6786,18 @@ def _assemble_backbone_plan(
                     if delta_cnt != 0 and allowed_idxs:
                         max_old = max(allowed_idxs)
                         for hid, hset in list(hop_seg_ranges.items()):
-                            if min(hset, default=0) > max_old:
+                            if spec_hop is not None and hid == spec_hop.hop_id:
+                                hop_seg_ranges[hid] = set(range(min(allowed_idxs), max_old + 1 + delta_cnt))
+                            elif min(hset, default=0) > max_old:
                                 hop_seg_ranges[hid] = {idx + delta_cnt for idx in hset}
                     cand_trims[sref] = round(added, 5)
 
-            p_pf = _measure_net_sink_paths(board, cand_segs, sc.vias, sc.pos_net_id)
-            n_pf = _measure_net_sink_paths(board, cand_segs, sc.vias, sc.neg_net_id)
+            p_pf = _measure_net_sink_paths(
+                board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref
+            )
+            n_pf = _measure_net_sink_paths(
+                board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref
+            )
             r_skew = max(
                 (
                     abs(p_pf[r][0] - n_pf[r][0])
@@ -3264,8 +6882,12 @@ def _assemble_backbone_plan(
             )
             if not best_is_clean or fb_skew < rem_skew:
                 pair_segs = list(fb_pr.segments)
-                p_paths_final = _measure_net_sink_paths(board, pair_segs, sc.vias, sc.pos_net_id)
-                n_paths_final = _measure_net_sink_paths(board, pair_segs, sc.vias, sc.neg_net_id)
+                p_paths_final = _measure_net_sink_paths(
+                    board, pair_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref
+                )
+                n_paths_final = _measure_net_sink_paths(
+                    board, pair_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref
+                )
                 phase_trims = dict(fb_pr.phase_trim_mm)
 
         materialized_by_pair[sc.pair_name] = pair_segs
@@ -3339,7 +6961,10 @@ def _assemble_backbone_plan(
             "worst_intra_pair_skew_mm": round(worst_intra_skew, 5),
             "min_open_coupled_pct": min_coupled_pct,
         },
-        _scaffold={"scaffolds": copy.deepcopy(list(scaffolds))},
+        _scaffold={
+            "scaffolds": copy.deepcopy(list(scaffolds)),
+            "ctrl_ref": resolved_ctrl_ref,
+        },
     )
 
 
@@ -3361,18 +6986,8 @@ def synthesize_coupled_diff_backbones(
     canon_preset, w_diff, g_diff, eff_xcfg = _resolve_diff_geometry(stackup_preset, xcfg)
     eff_xcfg.topology_mode = topology_mode
 
-    dram_refs = sorted(
-        {bl.dram_ref for bl in board.ddr_groups.byte_lanes.values() if bl.dram_ref in board.footprints},
-        key=lambda r: (board.footprints[r].pos.x, r),
-    )
-    if not dram_refs:
-        dram_refs = sorted(
-            [r for r in board.footprints if r.startswith("U") and r != "U1"],
-            key=lambda r: (board.footprints[r].pos.x, r),
-        )
-    ctrl_ref = "U1" if "U1" in board.footprints else next(iter(sorted(board.footprints)))
-
-    u1_bbox = _footprint_pad_bbox(board, ctrl_ref)
+    ctrl_ref, dram_refs = _discover_ctrl_and_dram_refs(board)
+    ctrl_bbox = _footprint_pad_bbox(board, ctrl_ref)
     dram_bboxes = {r: _footprint_pad_bbox(board, r) for r in dram_refs}
 
     diff_ids: Set[int] = set()
@@ -3382,77 +6997,314 @@ def synthesize_coupled_diff_backbones(
         if bl.dqs_pair is not None:
             diff_ids.update((bl.dqs_pair.pos_net_id, bl.dqs_pair.neg_net_id))
 
-    checker = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
-    scaffolds: List[_PairScaffold] = []
+    # Fast Zynq-7020 South-of-2-DRAM coupled-backbone scaffold path (strictly gated & verified)
+    if _is_south_of_2dram_horizontal_layout(ctrl_bbox, dram_refs, dram_bboxes):
+        try:
+            fast_checker = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
+            fast_scaffolds: List[_PairScaffold] = []
+            ordered_lanes = sorted(
+                board.ddr_groups.byte_lanes.items(),
+                key=lambda item: (0 if item[0] in (1, 3) else 1, item[0]),
+            )
+            for lane_id, bl in ordered_lanes:
+                if bl.dqs_pair is None:
+                    continue
+                dqs_sc = _build_dqs_pair_scaffold(
+                    board,
+                    fast_checker,
+                    lane_id,
+                    bl.dram_ref,
+                    bl.dqs_pair,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    xcfg=eff_xcfg,
+                    extra_slack_mm=extra_slack_mm,
+                    u1_bbox=ctrl_bbox,
+                    dram_bboxes=dram_bboxes,
+                    ctrl_ref=ctrl_ref,
+                )
+                for h in dqs_sc.hops:
+                    ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
+                    fast_checker.register_segments(ps0 + ns0)
+                fast_scaffolds.append(dqs_sc)
 
-    ordered_lanes = sorted(
-        board.ddr_groups.byte_lanes.items(),
-        key=lambda item: (0 if item[0] in (1, 3) else 1, item[0]),
-    )
-    for lane_id, bl in ordered_lanes:
-        if bl.dqs_pair is None:
+            for ck_pair in board.ddr_groups.clock_pairs:
+                ck_sc = _build_ck_pair_scaffold(
+                    board,
+                    fast_checker,
+                    ck_pair,
+                    dram_refs,
+                    topology_mode=topology_mode,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    xcfg=eff_xcfg,
+                    extra_slack_mm=extra_slack_mm,
+                    u1_bbox=ctrl_bbox,
+                    dram_bboxes=dram_bboxes,
+                    ctrl_ref=ctrl_ref,
+                )
+                for h in ck_sc.hops:
+                    ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
+                    fast_checker.register_segments(ps0 + ns0)
+                fast_scaffolds.append(ck_sc)
+
+            fast_scaffolds.sort(
+                key=lambda s: (0 if s.pair_name == "CK" else 1, s.byte_lane_id or 0, s.pair_name)
+            )
+            fast_mat_checker = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
+            for sc in fast_scaffolds:
+                for v in sc.vias:
+                    fast_mat_checker.register_via(v)
+                fast_mat_checker.register_segments(sc.fixed_segments)
+
+            fast_plan = _assemble_backbone_plan(
+                board,
+                fast_scaffolds,
+                fast_mat_checker,
+                eff_xcfg,
+                topology_mode=topology_mode,
+                stackup_preset=canon_preset,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                reserve_bay_keepouts=reserve_bay_keepouts,
+                apply_phase_trim=True,
+                phase_trim_tol_mm=0.015,
+                probe_beyond_reserved=False,
+                ctrl_ref=ctrl_ref,
+            )
+            if _verify_backbone_plan_clean(board, fast_plan, eff_xcfg, max_skew_mm=0.030):
+                fast_plan.diagnostics["synthesizer_mode"] = "fast_south_2dram"
+                fast_plan.diagnostics["used_fast_zynq_scaffold"] = True
+                fast_plan.diagnostics["ctrl_ref"] = ctrl_ref
+                fast_plan.diagnostics["dram_refs"] = list(dram_refs)
+                return fast_plan
+        except Exception:
+            pass
+
+    # Universal N-DRAM arbitrary-orientation / arbitrary-designator coupled backbone synthesis
+    all_bga_bboxes: List[Tuple[float, float, float, float]] = [ctrl_bbox] + [
+        dram_bboxes[r] for r in dram_refs
+    ]
+    for bga_ref in sorted(board.bgas):
+        if bga_ref != ctrl_ref and bga_ref not in dram_bboxes and bga_ref in board.footprints:
+            all_bga_bboxes.append(_footprint_pad_bbox(board, bga_ref))
+
+    lanes_by_dram: Dict[str, List[Tuple[int, Any, Point2D, Point2D]]] = defaultdict(list)
+    for lane_id, bl in sorted(board.ddr_groups.byte_lanes.items()):
+        if bl.dqs_pair is None or bl.dram_ref not in dram_bboxes:
             continue
-        dqs_sc = _build_dqs_pair_scaffold(
-            board,
-            checker,
-            lane_id,
-            bl.dram_ref,
-            bl.dqs_pair,
-            w_diff=w_diff,
-            g_diff=g_diff,
-            xcfg=eff_xcfg,
-            extra_slack_mm=extra_slack_mm,
-            u1_bbox=u1_bbox,
-            dram_bboxes=dram_bboxes,
-            ctrl_ref=ctrl_ref,
-        )
-        for h in dqs_sc.hops:
-            ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
-            checker.register_segments(ps0 + ns0)
-        scaffolds.append(dqs_sc)
+        cp_list = [p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == ctrl_ref]
+        cn_list = [p for p in board.get_pads_by_net(bl.dqs_pair.neg_net_id) if p.footprint_ref == ctrl_ref]
+        dp_list = [p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == bl.dram_ref]
+        dn_list = [p for p in board.get_pads_by_net(bl.dqs_pair.neg_net_id) if p.footprint_ref == bl.dram_ref]
+        if not (cp_list and cn_list and dp_list and dn_list):
+            continue
+        c_mid = _pt(0.5 * (cp_list[0].pos.x + cn_list[0].pos.x), 0.5 * (cp_list[0].pos.y + cn_list[0].pos.y))
+        d_mid = _pt(0.5 * (dp_list[0].pos.x + dn_list[0].pos.x), 0.5 * (dp_list[0].pos.y + dn_list[0].pos.y))
+        lanes_by_dram[bl.dram_ref].append((lane_id, bl, c_mid, d_mid))
 
-    for ck_pair in board.ddr_groups.clock_pairs:
-        ck_sc = _build_ck_pair_scaffold(
-            board,
-            checker,
-            ck_pair,
-            dram_refs,
-            topology_mode=topology_mode,
-            w_diff=w_diff,
-            g_diff=g_diff,
-            xcfg=eff_xcfg,
-            extra_slack_mm=extra_slack_mm,
-            u1_bbox=u1_bbox,
-            dram_bboxes=dram_bboxes,
-            ctrl_ref=ctrl_ref,
-        )
-        for h in ck_sc.hops:
-            ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
-            checker.register_segments(ps0 + ns0)
-        scaffolds.append(ck_sc)
+    uni_lane_queue: List[Tuple[float, int, Any, bool]] = []
+    for dref, dlanes in lanes_by_dram.items():
+        dlanes_sorted = sorted(dlanes, key=lambda it: (it[2].distance_to(it[3]), it[0]))
+        for idx_l, (lid, bl, cm, dm) in enumerate(dlanes_sorted):
+            crosses_earlier = any(
+                _segments_properly_cross_2d(cm, dm, dlanes_sorted[j][2], dlanes_sorted[j][3])
+                for j in range(idx_l)
+            )
+            uni_lane_queue.append((cm.distance_to(dm) + (2.0 if crosses_earlier else 0.0), lid, bl, crosses_earlier))
+    uni_lane_queue.sort(key=lambda it: (it[0], it[1]))
 
-    scaffolds.sort(key=lambda s: (0 if s.pair_name == "CK" else 1, s.byte_lane_id or 0, s.pair_name))
+    def _reserve_ctrl_dogbones(
+        chk: _BackboneCollisionChecker,
+    ) -> Dict[int, Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]]:
+        """Jointly pre-assign controller dogbone vias for all DQS lanes (most-constrained lane first)."""
+        lane_pads: Dict[int, Tuple[Pad, Pad, Point2D]] = {}
+        for _dk, lid, bl, _ub in uni_lane_queue:
+            cp = next(p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == ctrl_ref)
+            cn = next(p for p in board.get_pads_by_net(bl.dqs_pair.neg_net_id) if p.footprint_ref == ctrl_ref)
+            dp = next(p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == bl.dram_ref)
+            dn = next(p for p in board.get_pads_by_net(bl.dqs_pair.neg_net_id) if p.footprint_ref == bl.dram_ref)
+            lane_pads[lid] = (cp, cn, _pt(0.5 * (dp.pos.x + dn.pos.x), 0.5 * (dp.pos.y + dn.pos.y)))
+        bare_counts: Dict[int, int] = {}
+        for lid, (cp, cn, dm) in lane_pads.items():
+            bare_counts[lid] = len(
+                _rank_paired_dogbone_vias(
+                    chk, cp, cn, stub_width_mm=w_diff, target_pt=dm, board=board, prefer_interior_bga=True
+                )
+            )
+        reservations: Dict[int, Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]] = {}
+        for lid in sorted(lane_pads, key=lambda k: (bare_counts[k], k)):
+            cp, cn, dm = lane_pads[lid]
+            cands = _rank_paired_dogbone_vias(
+                chk, cp, cn, stub_width_mm=w_diff, target_pt=dm, board=board, prefer_interior_bga=True
+            )
+            if not cands:
+                continue
+            best = cands[0]
+            chk.register_via(best[5])
+            chk.register_via(best[6])
+            chk.register_segments([best[3], best[4]])
+            reservations[lid] = best
+        return reservations
 
-    mat_checker = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
-    for sc in scaffolds:
-        for v in sc.vias:
-            mat_checker.register_via(v)
-        mat_checker.register_segments(sc.fixed_segments)
-
-    return _assemble_backbone_plan(
-        board,
-        scaffolds,
-        mat_checker,
-        eff_xcfg,
-        topology_mode=topology_mode,
-        stackup_preset=canon_preset,
-        w_diff=w_diff,
-        g_diff=g_diff,
-        reserve_bay_keepouts=reserve_bay_keepouts,
-        apply_phase_trim=True,
-        phase_trim_tol_mm=0.015,
-        probe_beyond_reserved=False,
+    cc_pt = _pt(0.5 * (ctrl_bbox[0] + ctrl_bbox[2]), 0.5 * (ctrl_bbox[1] + ctrl_bbox[3]))
+    dc_pt = _pt(
+        sum(0.5 * (dram_bboxes[r][0] + dram_bboxes[r][2]) for r in dram_refs) / max(1, len(dram_refs)),
+        sum(0.5 * (dram_bboxes[r][1] + dram_bboxes[r][3]) for r in dram_refs) / max(1, len(dram_refs)),
     )
+    uo_len = max(1e-6, math.hypot(dc_pt.x - cc_pt.x, dc_pt.y - cc_pt.y))
+    uo_x, uo_y = (dc_pt.x - cc_pt.x) / uo_len, (dc_pt.y - cc_pt.y) / uo_len
+    ctrl_depth_by_lane: Dict[int, float] = {}
+    for dlanes in lanes_by_dram.values():
+        for lid, _bl_d, cm_d, _dm_d in dlanes:
+            ctrl_depth_by_lane[lid] = -((cm_d.x - cc_pt.x) * uo_x + (cm_d.y - cc_pt.y) * uo_y)
+
+    uni_lane_queue_depth = sorted(
+        uni_lane_queue,
+        key=lambda it: (round(ctrl_depth_by_lane.get(it[1], 0.0), 2), it[0], it[1]),
+    )
+
+    def _run_uni_order(
+        ck_first: bool,
+        use_reservations: bool = False,
+        by_ctrl_depth: bool = False,
+    ) -> List[_PairScaffold]:
+        chk = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
+        scs: List[_PairScaffold] = []
+        ctrl_res: Dict[int, Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]] = (
+            _reserve_ctrl_dogbones(chk) if use_reservations else {}
+        )
+        active_queue = uni_lane_queue_depth if by_ctrl_depth else uni_lane_queue
+        if ck_first:
+            for ck_pair in board.ddr_groups.clock_pairs:
+                ck_sc = _build_universal_ck_pair_scaffold(
+                    board,
+                    chk,
+                    ck_pair,
+                    dram_refs,
+                    topology_mode=topology_mode,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    xcfg=eff_xcfg,
+                    extra_slack_mm=extra_slack_mm,
+                    ctrl_ref=ctrl_ref,
+                    ctrl_bbox=ctrl_bbox,
+                    dram_bboxes=dram_bboxes,
+                    all_bga_bboxes=all_bga_bboxes,
+                )
+                for h in ck_sc.hops:
+                    ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
+                    chk.register_segments(ps0 + ns0)
+                scs.append(ck_sc)
+
+        for _dist_k, lane_id, bl, use_bridge in active_queue:
+            dqs_sc = _build_universal_dqs_pair_scaffold(
+                board,
+                chk,
+                lane_id,
+                bl.dram_ref,
+                bl.dqs_pair,
+                w_diff=w_diff,
+                g_diff=g_diff,
+                xcfg=eff_xcfg,
+                extra_slack_mm=extra_slack_mm,
+                ctrl_ref=ctrl_ref,
+                all_bga_bboxes=all_bga_bboxes,
+                dram_bbox=dram_bboxes[bl.dram_ref],
+                prefer_bridged_fcu_alley=use_bridge,
+                ctrl_reservation=ctrl_res.get(lane_id),
+            )
+            for h in dqs_sc.hops:
+                ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
+                chk.register_segments(ps0 + ns0)
+            scs.append(dqs_sc)
+
+        if not ck_first:
+            for ck_pair in board.ddr_groups.clock_pairs:
+                ck_sc = _build_universal_ck_pair_scaffold(
+                    board,
+                    chk,
+                    ck_pair,
+                    dram_refs,
+                    topology_mode=topology_mode,
+                    w_diff=w_diff,
+                    g_diff=g_diff,
+                    xcfg=eff_xcfg,
+                    extra_slack_mm=extra_slack_mm,
+                    ctrl_ref=ctrl_ref,
+                    ctrl_bbox=ctrl_bbox,
+                    dram_bboxes=dram_bboxes,
+                    all_bga_bboxes=all_bga_bboxes,
+                )
+                for h in ck_sc.hops:
+                    ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
+                    chk.register_segments(ps0 + ns0)
+                scs.append(ck_sc)
+        return scs
+
+    if len(dram_refs) > 2:
+        # Dense multi-DRAM controllers (e.g. 1.00 mm-pitch 900-ball Kintex-7): reserve DQS ctrl dogbones first,
+        # route DQS0..K on B.Cu, then route CK (with F.Cu outer-branch alley bridge if B.Cu is full)!
+        order_trials: List[Tuple[bool, bool, bool]] = [
+            (False, True, False),
+            (False, True, True),
+            (True, True, True),
+            (True, True, False),
+            (False, False, False),
+        ]
+    else:
+        order_trials = [
+            (False, True, False),
+            (True, False, False),
+            (False, False, False),
+            (True, True, True),
+        ]
+    def _assemble_uni(scs: List[_PairScaffold]) -> DiffBackbonePlan:
+        scs_sorted = sorted(scs, key=lambda s: (0 if s.pair_name == "CK" else 1, s.byte_lane_id or 0, s.pair_name))
+        mat_chk = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
+        for sc in scs_sorted:
+            for v in sc.vias:
+                mat_chk.register_via(v)
+            mat_chk.register_segments(sc.fixed_segments)
+        plan_u = _assemble_backbone_plan(
+            board,
+            scs_sorted,
+            mat_chk,
+            eff_xcfg,
+            topology_mode=topology_mode,
+            stackup_preset=canon_preset,
+            w_diff=w_diff,
+            g_diff=g_diff,
+            reserve_bay_keepouts=False,
+            apply_phase_trim=True,
+            phase_trim_tol_mm=0.015,
+            probe_beyond_reserved=False,
+            ctrl_ref=ctrl_ref,
+        )
+        plan_u.diagnostics["synthesizer_mode"] = "universal_octilinear_astar"
+        plan_u.diagnostics["used_fast_zynq_scaffold"] = False
+        plan_u.diagnostics["ctrl_ref"] = ctrl_ref
+        plan_u.diagnostics["dram_refs"] = list(dram_refs)
+        return plan_u
+
+    # Each (CK-order, DQS-dogbone-reservation) trial is fully assembled and accepted ONLY when it passes
+    # _verify_backbone_plan_clean (0 collisions, 0 non-obtuse bends, via parity, |L_P - L_N| <= 0.030 mm).
+    first_plan: Optional[DiffBackbonePlan] = None
+    last_uni_err: Optional[Exception] = None
+    for ck_first_try, use_res_try, by_depth_try in order_trials:
+        try:
+            plan_try = _assemble_uni(_run_uni_order(ck_first_try, use_res_try, by_depth_try))
+        except Exception as exc:
+            last_uni_err = exc
+            continue
+        if _verify_backbone_plan_clean(board, plan_try, eff_xcfg, max_skew_mm=0.030):
+            return plan_try
+        if first_plan is None:
+            first_plan = plan_try
+    if first_plan is not None:
+        first_plan.diagnostics["universal_verify_clean"] = False
+        return first_plan
+    raise RuntimeError(f"Universal coupled backbone synthesis failed: {last_uni_err}")
 
 
 def _lookup_dqs_target_override(
@@ -3491,6 +7343,13 @@ def retune_coupled_diff_backbones(
     se_only_segs = [s for s in se_segments if s.net_id not in locked]
     se_only_vias = [v for v in se_vias if v.net_id not in locked]
 
+    ctrl_ref_saved = backbone_plan._scaffold.get("ctrl_ref")
+    ctrl_ref = (
+        str(ctrl_ref_saved)
+        if (isinstance(ctrl_ref_saved, str) and ctrl_ref_saved in board.footprints)
+        else _discover_ctrl_and_dram_refs(board)[0]
+    )
+
     scaffolds_raw = backbone_plan._scaffold.get("scaffolds")
     if not scaffolds_raw:
         rebuilt = synthesize_coupled_diff_backbones(
@@ -3523,6 +7382,7 @@ def retune_coupled_diff_backbones(
         g_diff=g_diff,
         reserve_bay_keepouts=False,
         apply_phase_trim=False,
+        ctrl_ref=ctrl_ref,
     )
 
     resolved_dqs_targets: Dict[int, float] = {}
@@ -3547,7 +7407,9 @@ def retune_coupled_diff_backbones(
             dq_lens: List[float] = []
             members = list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else [])
             for nid in members:
-                pmap = _measure_net_sink_paths(board, se_only_segs, se_only_vias, nid)
+                pmap = _measure_net_sink_paths(
+                    board, se_only_segs, se_only_vias, nid, source_ref=ctrl_ref
+                )
                 if bl.dram_ref in pmap:
                     dq_lens.append(pmap[bl.dram_ref][0])
             if dq_lens:
@@ -3586,7 +7448,9 @@ def retune_coupled_diff_backbones(
         have_acc = False
 
         for nid in acc_ids:
-            pmap = _measure_net_sink_paths(board, se_only_segs, se_only_vias, nid)
+            pmap = _measure_net_sink_paths(
+                board, se_only_segs, se_only_vias, nid, source_ref=ctrl_ref
+            )
             for r in dram_refs:
                 if r in pmap:
                     have_acc = True
@@ -3661,12 +7525,26 @@ def retune_coupled_diff_backbones(
                 stem_hop.current_extra_mm = stem_used
             else:
                 stem_used = 0.0
-            for hop in ck_sc.hops:
-                if hop.hop_id == "STEM":
-                    continue
-                if len(hop.sink_refs_affected) == 1:
-                    r = hop.sink_refs_affected[0]
-                    hop.current_extra_mm = max(0.0, req_extras.get(r, 0.0) - stem_used)
+            rem_extras: Dict[str, float] = {
+                r: max(0.0, req_extras.get(r, 0.0) - stem_used) for r in dram_refs
+            }
+            branch_hops = sorted(
+                [h for h in ck_sc.hops if h.hop_id != "STEM" and h.sink_refs_affected],
+                key=lambda h: -len(h.sink_refs_affected),
+            )
+            for hop in branch_hops:
+                sub_req = min(rem_extras.get(r, 0.0) for r in hop.sink_refs_affected)
+                _, hop_cap = _solve_coupled_trombone_for_extra_mm(
+                    hop,
+                    sub_req,
+                    checker=None,
+                    max_amp_pos_mm=hop.reserved_amp_pos_mm,
+                    max_amp_neg_mm=hop.reserved_amp_neg_mm,
+                )
+                used_h = min(sub_req, hop_cap) if len(hop.sink_refs_affected) > 1 else sub_req
+                hop.current_extra_mm = max(0.0, used_h)
+                for r in hop.sink_refs_affected:
+                    rem_extras[r] = max(0.0, rem_extras.get(r, 0.0) - hop.current_extra_mm)
 
     retune_checker = _BackboneCollisionChecker(
         board,
@@ -3680,6 +7558,7 @@ def retune_coupled_diff_backbones(
             retune_checker.register_via(v)
         retune_checker.register_segments(sc.fixed_segments)
 
+    used_fast_scaffold = bool(backbone_plan.diagnostics.get("used_fast_zynq_scaffold", True))
     retuned_plan = _assemble_backbone_plan(
         board,
         scaffolds,
@@ -3689,12 +7568,16 @@ def retune_coupled_diff_backbones(
         stackup_preset=canon_preset,
         w_diff=w_diff,
         g_diff=g_diff,
-        reserve_bay_keepouts=True,
+        reserve_bay_keepouts=used_fast_scaffold,
         apply_phase_trim=True,
         phase_trim_tol_mm=phase_trim_tol_mm,
         probe_beyond_reserved=True,
         fallback_pairs=backbone_plan.pairs,
+        ctrl_ref=ctrl_ref,
     )
+    retuned_plan.diagnostics["used_fast_zynq_scaffold"] = used_fast_scaffold
+    if "synthesizer_mode" in backbone_plan.diagnostics:
+        retuned_plan.diagnostics["synthesizer_mode"] = backbone_plan.diagnostics["synthesizer_mode"]
     retuned_plan.diagnostics["resolved_dqs_targets_mm"] = {
         f"DQS{k}": round(v, 4) for k, v in sorted(resolved_dqs_targets.items())
     }

@@ -69,7 +69,7 @@ _RE_SUPPORT_NET = re.compile(
     re.IGNORECASE,
 )
 _RE_DIFF_NET = re.compile(
-    r"^(?:DDR3?_?|M_)?(?:CK|CLK|DQS)\d*(?:_[PNTC]|[PNTC])$",
+    r"^(?:[A-Za-z0-9]+_)*(?:DDR3?_?|M_|MEM_)?(?:CK|CLK|DQS)\d*(?:_[PNTC]|[PNTC]|[+-])$",
     re.IGNORECASE,
 )
 
@@ -77,6 +77,47 @@ VERDICT_HIGH_VACANCY = "HIGH_VACANCY_COMPRESSIBLE"
 VERDICT_MODERATE_SLACK = "MODERATE_SLACK"
 VERDICT_BALANCED = "BALANCED"
 VERDICT_CONGESTED = "CONGESTED_BOTTLENECK"
+
+
+@dataclass(frozen=True)
+class ICClusterDiscovery:
+    """Universal connectivity- and geometry-driven IC role and passive/via cluster partition."""
+
+    ctrl_ref: Optional[str]
+    dram_refs: Tuple[str, ...]
+    ic_crt_bboxes: Dict[str, Tuple[float, float, float, float]]
+    cluster_fp_refs: Dict[str, Set[str]]
+    fp_to_cluster: Dict[str, str]
+    cluster_sup_vias: Dict[str, Tuple[Tuple[float, float, float], ...]]
+    hs_net_count_by_ic: Dict[str, int]
+    dram_chain_axis: Tuple[float, float] = (1.0, 0.0)
+
+    @property
+    def controller_ref(self) -> Optional[str]:
+        return self.ctrl_ref
+
+    @property
+    def dram_order(self) -> Tuple[str, ...]:
+        return self.dram_refs
+
+    @property
+    def all_ic_refs(self) -> Tuple[str, ...]:
+        if self.ctrl_ref is not None:
+            return (self.ctrl_ref, *self.dram_refs)
+        return self.dram_refs
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "ctrl_ref": self.ctrl_ref,
+            "dram_refs": list(self.dram_refs),
+            "all_ic_refs": list(self.all_ic_refs),
+            "ic_crt_bboxes": dict(self.ic_crt_bboxes),
+            "cluster_fp_refs": {k: sorted(v) for k, v in self.cluster_fp_refs.items()},
+            "fp_to_cluster": dict(self.fp_to_cluster),
+            "cluster_sup_vias": {k: list(v) for k, v in self.cluster_sup_vias.items()},
+            "hs_net_count_by_ic": dict(self.hs_net_count_by_ic),
+            "dram_chain_axis": self.dram_chain_axis,
+        }
 
 
 @dataclass(frozen=True)
@@ -307,12 +348,21 @@ class ChannelHeatmapResult:
 # ---------------------------------------------------------------------------
 
 
-def _resolve_stackup_params(stackup: str) -> Tuple[str, float, float, float]:
+def _resolve_stackup_params(
+    stackup: str,
+    w_se_override_mm: Optional[float] = None,
+) -> Tuple[str, float, float, float]:
     """Return ``(canonical_stackup, w_se_mm, pitch_3w_mm, min_clearance_mm)``."""
     s = str(stackup or "JLC04161H-3313").strip()
-    if "7628" in s:
-        w_se = 0.340
+    if w_se_override_mm is not None and float(w_se_override_mm) > 0.0:
+        w_se = float(w_se_override_mm)
+        canon = s or "CUSTOM"
+    elif "7628" in s:
+        w_se = 0.470 if "40_80" in s else 0.340
         canon = "JLC04161H-7628"
+    elif "40_80" in s:
+        w_se = 0.215
+        canon = "JLC04161H-3313"
     else:
         w_se = 0.140
         canon = "JLC04161H-3313"
@@ -429,6 +479,25 @@ def _classify_signal_and_diff_nets(board: BoardModel) -> Tuple[Set[int], Set[int
             nname = board.nets[s.net_id].name if s.net_id in board.nets else f"NET_{s.net_id}"
             if not _RE_SUPPORT_NET.search(nname):
                 hs_ids.add(s.net_id)
+
+    # Unrouted synthetic/renamed fallback: multi-component non-power/non-support nets from pad connectivity
+    if not hs_ids and board.footprints:
+        net_fps: Dict[int, Set[str]] = defaultdict(set)
+        net_names: Dict[int, str] = {}
+        for ref, fp in board.footprints.items():
+            for pad in fp.pads:
+                if pad.net_id <= 0:
+                    continue
+                net_fps[pad.net_id].add(ref)
+                if pad.net_id not in net_names:
+                    net_names[pad.net_id] = (
+                        board.nets[pad.net_id].name
+                        if pad.net_id in board.nets
+                        else (pad.net_name or f"NET_{pad.net_id}")
+                    )
+        for nid, fps_on_net in net_fps.items():
+            if len(fps_on_net) >= 2 and not _RE_SUPPORT_NET.search(net_names.get(nid, "")):
+                hs_ids.add(nid)
 
     return hs_ids, diff_ids
 
@@ -575,94 +644,383 @@ def _detect_meander_boxes(
 # ---------------------------------------------------------------------------
 
 
+_CTRL_META_TOKENS = ("SOC", "CTRL", "FPGA", "ZYNQ", "KINTEX", "ARTIX", "VIRTEX", "CPU", "MPU", "MCU", "HOST")
+_DRAM_META_TOKENS = ("DRAM", "DDR", "SDRAM", "FBGA-96", "FBGA-78", "MICRON", "HYNIX", "SAMSUNG", "MEM", "RAM")
+
+
 def _point_to_bbox_dist(x: float, y: float, bbox: Tuple[float, float, float, float]) -> float:
     x0, y0, x1, y1 = bbox
     return math.hypot(max(x0 - x, 0.0, x - x1), max(y0 - y, 0.0, y - y1))
 
 
-def _identify_ic_clusters(
+def _meta_role_hint(fp: Footprint) -> int:
+    """Return +1 if metadata hints controller, -1 if DRAM, 0 if neutral/ambiguous."""
+    blob = f"{fp.reference} {fp.value} {fp.library_id}".upper()
+    has_ctrl = any(tok in blob for tok in _CTRL_META_TOKENS)
+    has_dram = any(tok in blob for tok in _DRAM_META_TOKENS)
+    if has_ctrl and not has_dram:
+        return 1
+    if has_dram and not has_ctrl:
+        return -1
+    return 0
+
+
+def _order_dram_chain(
+    dram_candidates: Sequence[str],
+    *,
+    ctrl_ref: Optional[str],
+    ic_centers: Dict[str, Tuple[float, float]],
+    term_passive_pts: Sequence[Tuple[float, float]],
+) -> Tuple[Tuple[str, ...], Tuple[float, float]]:
+    """Order DRAMs into a spatial chain via 2D PCA / nearest-neighbor traversal with VTT/controller awareness."""
+    refs = list(dram_candidates)
+    if not refs:
+        return (), (1.0, 0.0)
+    if len(refs) == 1:
+        return (refs[0],), (1.0, 0.0)
+
+    pts = np.asarray([ic_centers[r] for r in refs], dtype=np.float64)
+    mean_pt = np.mean(pts, axis=0)
+    centered = pts - mean_pt
+    cov = centered.T @ centered
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    # eigh returns ascending eigenvalues: eigvals[1] >= eigvals[0]
+    lam_minor = max(0.0, float(eigvals[0]))
+    lam_major = max(0.0, float(eigvals[1]))
+    axis_vec = eigvecs[:, 1] if lam_major > 1e-9 else np.array([1.0, 0.0], dtype=np.float64)
+    ux, uy = float(axis_vec[0]), float(axis_vec[1])
+    norm_u = math.hypot(ux, uy)
+    if norm_u > 1e-9:
+        ux /= norm_u
+        uy /= norm_u
+    else:
+        ux, uy = 1.0, 0.0
+
+    # Canonicalize axis sign so (+X, then +Y) is positive
+    if ux < -1e-6 or (abs(ux) <= 1e-6 and uy < 0.0):
+        ux, uy = -ux, -uy
+
+    def _min_term_dist(r: str) -> float:
+        if not term_passive_pts:
+            return float("inf")
+        cx, cy = ic_centers[r]
+        return min(math.hypot(cx - tx, cy - ty) for tx, ty in term_passive_pts)
+
+    def _ctrl_dist(r: str) -> float:
+        if ctrl_ref is None or ctrl_ref not in ic_centers:
+            return float("inf")
+        cx, cy = ic_centers[r]
+        ccx, ccy = ic_centers[ctrl_ref]
+        return math.hypot(cx - ccx, cy - ccy)
+
+    def _prefer_start_endpoint(end_a: str, end_b: str) -> bool:
+        """Return True if ``end_a`` should precede ``end_b`` as the chain start."""
+        # 1. Fly-by VTT termination passives sit at the FAR END of the DRAM chain
+        if term_passive_pts:
+            ta = _min_term_dist(end_a)
+            tb = _min_term_dist(end_b)
+            if abs(ta - tb) > 3.0:
+                return ta > tb
+        # 2. Asymmetric controller proximity: start at the endpoint closer to controller
+        if ctrl_ref is not None and ctrl_ref in ic_centers:
+            da = _ctrl_dist(end_a)
+            db = _ctrl_dist(end_b)
+            if abs(da - db) > 1.0:
+                return da < db
+        # 3. Canonical spatial tie-break (West->East, then North->South)
+        ca = (round(ic_centers[end_a][0], 3), round(ic_centers[end_a][1], 3), end_a)
+        cb = (round(ic_centers[end_b][0], 3), round(ic_centers[end_b][1], 3), end_b)
+        return ca <= cb
+
+    # Quasi-1D row / column / diagonal chain (includes all 2-DRAM and colinear 4-DRAM layouts)
+    if len(refs) == 2 or (lam_major > 1e-6 and (lam_minor / lam_major) <= 0.20):
+        projs = {
+            r: (ic_centers[r][0] - float(mean_pt[0])) * ux + (ic_centers[r][1] - float(mean_pt[1])) * uy
+            for r in refs
+        }
+        ordered = sorted(refs, key=lambda r: (round(projs[r], 4), ic_centers[r][0], ic_centers[r][1], r))
+        if not _prefer_start_endpoint(ordered[0], ordered[-1]):
+            ordered.reverse()
+            ux, uy = -ux, -uy
+        return tuple(ordered), (round(ux, 6), round(uy, 6))
+
+    # True 2D DRAM grid / L-bend: start from DRAM nearest to controller (tie-broken away from VTT
+    # termination passives and by canonical coordinates), then greedy 2D nearest-neighbor traversal
+    def _grid_start_key(r: str) -> Tuple[float, float, float, float, str]:
+        cd = round(_ctrl_dist(r), 2) if (ctrl_ref is not None and ctrl_ref in ic_centers) else 0.0
+        td = -round(_min_term_dist(r), 2) if term_passive_pts else 0.0
+        return (cd, td, round(ic_centers[r][0], 3), round(ic_centers[r][1], 3), r)
+
+    start_ref = min(refs, key=_grid_start_key)
+    ordered = [start_ref]
+    remaining: Set[str] = set(refs) - {start_ref}
+    while remaining:
+        cur = ordered[-1]
+        cur_x, cur_y = ic_centers[cur]
+        nxt = min(
+            remaining,
+            key=lambda r: (
+                round(math.hypot(ic_centers[r][0] - cur_x, ic_centers[r][1] - cur_y), 4),
+                round(_ctrl_dist(r), 3) if (ctrl_ref is not None and ctrl_ref in ic_centers) else 0.0,
+                round(ic_centers[r][0], 3),
+                round(ic_centers[r][1], 3),
+                r,
+            ),
+        )
+        ordered.append(nxt)
+        remaining.remove(nxt)
+
+    dx_c = ic_centers[ordered[-1]][0] - ic_centers[ordered[0]][0]
+    dy_c = ic_centers[ordered[-1]][1] - ic_centers[ordered[0]][1]
+    dn = math.hypot(dx_c, dy_c)
+    if dn > 1e-6:
+        ux, uy = dx_c / dn, dy_c / dn
+    return tuple(ordered), (round(ux, 6), round(uy, 6))
+
+
+def discover_ic_roles_and_clusters(
     board: BoardModel,
-    hs_net_ids: Set[int],
-) -> Tuple[
-    Optional[str],
-    List[str],
-    Dict[str, Tuple[float, float, float, float]],
-    Dict[str, Set[str]],
-    Dict[str, List[Tuple[float, float, float]]],
-]:
-    """Identify ``(ctrl_ref, dram_refs_sorted_x, ic_crt_bboxes, cluster_fp_refs, cluster_sup_vias)``."""
-    ic_refs: Set[str] = set(board.bgas.keys())
+    hs_net_ids: Optional[Set[int]] = None,
+    *,
+    pitch_3w_mm: Optional[float] = None,
+) -> ICClusterDiscovery:
+    """Discover controller IC, chain-ordered DRAM ICs, passive clusters, and support vias.
+
+    Uses zero hardcoded designators (no ``"U1"``, ``startswith("U")``, or ``pos.x`` assumptions):
+      1. Discovers multi-pin IC packages from BGA lattice / pad count / courtyard & HS connectivity.
+      2. Separates controller vs DRAMs from HS-net connectivity hub degree, pad count, courtyard area,
+         and BGA ball count (preserving controller-less peer-DRAM synthetic test boards).
+      3. Orders DRAMs via 2D PCA / nearest-neighbor traversal with VTT termination & controller awareness.
+      4. Clusters passives via electrical-affinity-first binding with courtyard-proximity tie-breaking.
+      5. Binds component-tied support/power vias within ``2.5 * pitch_3w``.
+    """
+    eff_hs_ids = set(hs_net_ids) if hs_net_ids is not None else _classify_signal_and_diff_nets(board)[0]
+    eff_pitch_3w = float(pitch_3w_mm) if (pitch_3w_mm is not None and pitch_3w_mm > 0.0) else 0.420
+    via_bind_radius_mm = 2.5 * eff_pitch_3w
+
+    fp_courtyards: Dict[str, Optional[Polygon]] = {
+        ref: _footprint_courtyard_polygon(fp) for ref, fp in board.footprints.items()
+    }
+    fp_hs_nets: Dict[str, Set[int]] = {}
     for ref, fp in board.footprints.items():
-        if ref.upper().startswith("U") and len(fp.pads) >= 24:
-            ic_refs.add(ref)
-    if len(ic_refs) < 2:
+        fp_hs_nets[ref] = {p.net_id for p in fp.pads if p.net_id > 0 and p.net_id in eff_hs_ids}
+
+    # 1. Discover IC footprints without any reference prefix assumptions
+    ic_refs_set: Set[str] = set(board.bgas.keys())
+    for ref, fp in board.footprints.items():
+        n_pads = len(fp.pads)
+        cpoly = fp_courtyards.get(ref)
+        c_area = float(cpoly.area) if cpoly is not None else 0.0
+        n_hs = len(fp_hs_nets.get(ref, ()))
+        if n_pads >= 24 or (n_pads >= 16 and (n_hs >= 6 or c_area >= 20.0 or _meta_role_hint(fp) != 0)):
+            ic_refs_set.add(ref)
+
+    if len(ic_refs_set) < 2:
         for ref, fp in board.footprints.items():
-            if ref.upper().startswith("U") and len(fp.pads) >= 4:
-                ic_refs.add(ref)
+            n_pads = len(fp.pads)
+            cpoly = fp_courtyards.get(ref)
+            c_area = float(cpoly.area) if cpoly is not None else 0.0
+            n_hs = len(fp_hs_nets.get(ref, ()))
+            if n_pads >= 12 or (n_pads >= 6 and n_hs >= 4 and c_area >= 12.0):
+                ic_refs_set.add(ref)
 
     ic_crt_bboxes: Dict[str, Tuple[float, float, float, float]] = {}
-    for ref in sorted(ic_refs):
+    ic_centers: Dict[str, Tuple[float, float]] = {}
+    ic_areas: Dict[str, float] = {}
+    for ref in sorted(ic_refs_set):
         fp = board.footprints[ref]
-        poly = _footprint_courtyard_polygon(fp)
-        if poly is not None:
+        poly = fp_courtyards.get(ref)
+        if poly is not None and not poly.is_empty:
             ic_crt_bboxes[ref] = poly.bounds
+            ic_areas[ref] = float(poly.area)
         elif ref in board.bgas:
-            ic_crt_bboxes[ref] = board.bgas[ref].bbox
+            bx0, by0, bx1, by1 = board.bgas[ref].bbox
+            ic_crt_bboxes[ref] = (bx0, by0, bx1, by1)
+            ic_areas[ref] = max(0.0, (bx1 - bx0) * (by1 - by0))
         else:
             ic_crt_bboxes[ref] = (fp.pos.x - 2.0, fp.pos.y - 2.0, fp.pos.x + 2.0, fp.pos.y + 2.0)
+            ic_areas[ref] = 16.0
+        bx0, by0, bx1, by1 = ic_crt_bboxes[ref]
+        ic_centers[ref] = (0.5 * (bx0 + bx1), 0.5 * (by0 + by1))
+
+    hs_net_count_by_ic: Dict[str, int] = {r: len(fp_hs_nets.get(r, ())) for r in ic_crt_bboxes}
 
     if len(ic_crt_bboxes) < 2:
-        return None, list(ic_crt_bboxes.keys()), ic_crt_bboxes, {}, {}
+        only_drams = tuple(sorted(ic_crt_bboxes.keys()))
+        cluster_fp_refs_single: Dict[str, Set[str]] = (
+            {only_drams[0]: set(board.footprints.keys())} if only_drams else {}
+        )
+        fp_to_cluster_single: Dict[str, str] = (
+            {r: only_drams[0] for r in board.footprints} if only_drams else {}
+        )
+        return ICClusterDiscovery(
+            ctrl_ref=None,
+            dram_refs=only_drams,
+            ic_crt_bboxes=ic_crt_bboxes,
+            cluster_fp_refs=cluster_fp_refs_single,
+            fp_to_cluster=fp_to_cluster_single,
+            cluster_sup_vias={},
+            hs_net_count_by_ic=hs_net_count_by_ic,
+            dram_chain_axis=(1.0, 0.0),
+        )
 
+    # 2. Compute IC-to-IC HS net hub degree (number of (hs_net, peer_ic) incidences)
+    hs_net_to_ics: Dict[int, Set[str]] = defaultdict(set)
+    all_net_to_ics: Dict[int, Set[str]] = defaultdict(set)
+    for ref in ic_crt_bboxes:
+        for pad in board.footprints[ref].pads:
+            if pad.net_id > 0:
+                all_net_to_ics[pad.net_id].add(ref)
+                if pad.net_id in eff_hs_ids:
+                    hs_net_to_ics[pad.net_id].add(ref)
+
+    ic_hub_links: Dict[str, int] = {r: 0 for r in ic_crt_bboxes}
+    for _nid, touching_ics in hs_net_to_ics.items():
+        if len(touching_ics) >= 2:
+            for r in touching_ics:
+                ic_hub_links[r] += len(touching_ics) - 1
+
+    # Geometric mean distance to all other ICs (tie-breaker if synthetic ICs have identical counts)
+    ic_mean_peer_dist: Dict[str, float] = {}
+    for r in ic_crt_bboxes:
+        cx, cy = ic_centers[r]
+        ic_mean_peer_dist[r] = float(
+            np.mean([math.hypot(cx - ic_centers[o][0], cy - ic_centers[o][1]) for o in ic_crt_bboxes if o != r])
+        )
+
+    def _ctrl_rank_key(r: str) -> Tuple[int, int, int, float, int, int, float]:
+        fp = board.footprints[r]
+        bga_balls = len(board.bgas[r].ball_grid) if r in board.bgas else 0
+        return (
+            hs_net_count_by_ic[r],
+            ic_hub_links[r],
+            len(fp.pads),
+            round(ic_areas[r], 2),
+            bga_balls,
+            _meta_role_hint(fp),
+            round(ic_mean_peer_dist[r], 3),
+        )
+
+    ctrl_ref: Optional[str]
+    raw_drams: List[str]
     if len(ic_crt_bboxes) == 2:
-        r0, r1 = sorted(ic_crt_bboxes.keys(), key=lambda r: board.footprints[r].pos.x)
-        p0, p1 = board.footprints[r0].pos, board.footprints[r1].pos
-        if abs(p1.x - p0.x) >= abs(p1.y - p0.y):
-            ctrl_ref = None
-            dram_refs = [r0, r1]
+        r0, r1 = sorted(ic_crt_bboxes.keys())
+        fp0, fp1 = board.footprints[r0], board.footprints[r1]
+        max_area = max(ic_areas[r0], ic_areas[r1], 1.0)
+        asymmetric_hs = hs_net_count_by_ic[r0] != hs_net_count_by_ic[r1]
+        asymmetric_pads = len(fp0.pads) != len(fp1.pads)
+        asymmetric_area = abs(ic_areas[r0] - ic_areas[r1]) > 0.15 * max_area
+        hint0, hint1 = _meta_role_hint(fp0), _meta_role_hint(fp1)
+        asymmetric_meta = hint0 != hint1
+        if asymmetric_hs or asymmetric_pads or asymmetric_area or asymmetric_meta:
+            ranked = sorted((r0, r1), key=_ctrl_rank_key, reverse=True)
+            ctrl_ref = ranked[0]
+            raw_drams = [ranked[1]]
         else:
-            # Vertically stacked controller + single DRAM
-            top_r, bot_r = (r0, r1) if p0.y <= p1.y else (r1, r0)
-            if len(board.footprints[bot_r].pads) >= len(board.footprints[top_r].pads):
-                ctrl_ref, dram_refs = bot_r, [top_r]
-            else:
-                ctrl_ref, dram_refs = top_r, [bot_r]
+            # Two identical peer DRAMs with no controller present on the board
+            ctrl_ref = None
+            raw_drams = [r0, r1]
     else:
-        # >= 3 ICs: controller is U1 if it has the largest pad count or sits off the DRAM Y-row
-        by_pads = sorted(
-            ic_crt_bboxes.keys(),
-            key=lambda r: (len(board.footprints[r].pads), r == "U1"),
-            reverse=True,
-        )
-        ctrl_ref = "U1" if "U1" in ic_crt_bboxes and len(board.footprints["U1"].pads) >= len(board.footprints[by_pads[1]].pads) else by_pads[0]
-        dram_refs = sorted(
-            [r for r in ic_crt_bboxes if r != ctrl_ref],
-            key=lambda r: board.footprints[r].pos.x,
-        )
+        ranked_all = sorted(ic_crt_bboxes.keys(), key=_ctrl_rank_key, reverse=True)
+        ctrl_ref = ranked_all[0]
+        raw_drams = [r for r in ic_crt_bboxes if r != ctrl_ref]
 
-    cluster_fp_refs: Dict[str, Set[str]] = {r: {r} for r in ic_crt_bboxes}
-    fp_to_cluster: Dict[str, str] = {r: r for r in ic_crt_bboxes}
+    # 3. Identify VTT/fly-by termination passives (non-IC footprints touching shared multi-DRAM HS nets)
+    dram_set = set(raw_drams)
+    shared_dram_hs_nets = {
+        nid for nid, t_ics in hs_net_to_ics.items() if len(t_ics & dram_set) >= 2
+    }
+    term_passive_pts: List[Tuple[float, float]] = []
+    if shared_dram_hs_nets:
+        for ref, fp in board.footprints.items():
+            if ref in ic_crt_bboxes or len(fp.pads) > 10:
+                continue
+            if any(p.net_id in shared_dram_hs_nets for p in fp.pads):
+                term_passive_pts.append((fp.pos.x, fp.pos.y))
+
+    dram_refs, dram_axis = _order_dram_chain(
+        raw_drams,
+        ctrl_ref=ctrl_ref,
+        ic_centers=ic_centers,
+        term_passive_pts=term_passive_pts,
+    )
+
+    # 4. Electrical-affinity-first passive clustering with courtyard-proximity tie-break
+    all_ic_keys = list(ic_crt_bboxes.keys())
+    cluster_fp_refs: Dict[str, Set[str]] = {r: {r} for r in all_ic_keys}
+    fp_to_cluster: Dict[str, str] = {r: r for r in all_ic_keys}
+
+    # Pre-index non-IC passive adjacency for 1-hop divider/filter networks
+    net_to_non_ic_fps: Dict[int, Set[str]] = defaultdict(set)
     for ref, fp in board.footprints.items():
         if ref in ic_crt_bboxes:
             continue
-        best_ic = min(
-            ic_crt_bboxes.keys(),
-            key=lambda ur: _point_to_bbox_dist(fp.pos.x, fp.pos.y, ic_crt_bboxes[ur]),
-        )
+        for pad in fp.pads:
+            if pad.net_id > 0 and not _RE_SUPPORT_NET.search(pad.net_name or ""):
+                net_to_non_ic_fps[pad.net_id].add(ref)
+
+    def _ic_proximity(fp_obj: Footprint, ic_r: str) -> Tuple[float, float, str]:
+        ic_poly = fp_courtyards.get(ic_r)
+        fp_poly = fp_courtyards.get(fp_obj.reference)
+        if ic_poly is not None and fp_poly is not None:
+            d_crt = float(ic_poly.distance(fp_poly))
+        elif ic_poly is not None:
+            d_crt = float(ic_poly.distance(Point(fp_obj.pos.x, fp_obj.pos.y)))
+        else:
+            d_crt = _point_to_bbox_dist(fp_obj.pos.x, fp_obj.pos.y, ic_crt_bboxes[ic_r])
+        cx, cy = ic_centers[ic_r]
+        d_ctr = math.hypot(fp_obj.pos.x - cx, fp_obj.pos.y - cy)
+        return (round(d_crt, 4), round(d_ctr, 4), ic_r)
+
+    for ref, fp in board.footprints.items():
+        if ref in ic_crt_bboxes:
+            continue
+        proper_subsets: List[Set[str]] = []
+        for pad in fp.pads:
+            if pad.net_id <= 0:
+                continue
+            ic_owners = all_net_to_ics.get(pad.net_id)
+            if ic_owners and 0 < len(ic_owners) < len(all_ic_keys):
+                proper_subsets.append(set(ic_owners))
+
+        # 1-hop passive bridge check if no direct proper IC subset was found
+        if not proper_subsets:
+            for pad in fp.pads:
+                if pad.net_id <= 0:
+                    continue
+                for nbr_ref in net_to_non_ic_fps.get(pad.net_id, ()):
+                    if nbr_ref == ref:
+                        continue
+                    for npad in board.footprints[nbr_ref].pads:
+                        ic_owners = all_net_to_ics.get(npad.net_id)
+                        if ic_owners and 0 < len(ic_owners) < len(all_ic_keys):
+                            proper_subsets.append(set(ic_owners))
+
+        candidates = list(all_ic_keys)
+        if proper_subsets:
+            min_card = min(len(s) for s in proper_subsets)
+            aff_ics = sorted({ic for s in proper_subsets if len(s) == min_card for ic in s})
+            nearest_any_dist = min(_ic_proximity(fp, ic)[0] for ic in all_ic_keys)
+            nearest_aff_dist = min(_ic_proximity(fp, ic)[0] for ic in aff_ics)
+            # Respect electrical affinity unless the passive is physically parked far away (> 8 mm
+            # further than a directly adjacent IC, e.g. a far-end fly-by termination resistor)
+            if nearest_aff_dist <= nearest_any_dist + 8.0:
+                candidates = aff_ics
+
+        best_ic = min(candidates, key=lambda ic_r: _ic_proximity(fp, ic_r))
         cluster_fp_refs[best_ic].add(ref)
         fp_to_cluster[ref] = best_ic
 
-    # Associate only component-tied fixed support/power vias (<= 1.05 mm from a same-net pad,
-    # excluding post-route open-channel GND stitching vias) with their parent IC cluster
+    # 5. Bind component-tied fixed support/power vias within 2.5 * pitch_3w of a same-net pad
     sup_pads_by_net: Dict[int, List[Tuple[float, float, str]]] = defaultdict(list)
     for ref, fp in board.footprints.items():
         for pad in fp.pads:
-            if pad.net_id not in hs_net_ids and pad.net_id > 0:
+            if pad.net_id not in eff_hs_ids and pad.net_id > 0:
                 sup_pads_by_net[pad.net_id].append((pad.pos.x, pad.pos.y, ref))
 
-    cluster_sup_vias: Dict[str, List[Tuple[float, float, float]]] = defaultdict(list)
+    raw_sup_vias: Dict[str, List[Tuple[float, float, float]]] = {r: [] for r in all_ic_keys}
     for v in board.vias:
-        if v.net_id in hs_net_ids:
+        if v.net_id in eff_hs_ids:
             continue
         same_net_pads = sup_pads_by_net.get(v.net_id, [])
         if not same_net_pads:
@@ -671,10 +1029,44 @@ def _identify_ic_clusters(
             same_net_pads,
             key=lambda it: math.hypot(v.pos.x - it[0], v.pos.y - it[1]),
         )
-        if math.hypot(v.pos.x - px, v.pos.y - py) <= 1.05:
-            cluster_sup_vias[fp_to_cluster[best_fp]].append((v.pos.x, v.pos.y, 0.5 * v.pad_mm))
+        if math.hypot(v.pos.x - px, v.pos.y - py) <= via_bind_radius_mm:
+            owner_ic = fp_to_cluster.get(best_fp)
+            if owner_ic is not None:
+                raw_sup_vias[owner_ic].append((v.pos.x, v.pos.y, 0.5 * v.pad_mm))
 
-    return ctrl_ref, dram_refs, ic_crt_bboxes, cluster_fp_refs, cluster_sup_vias
+    return ICClusterDiscovery(
+        ctrl_ref=ctrl_ref,
+        dram_refs=dram_refs,
+        ic_crt_bboxes=ic_crt_bboxes,
+        cluster_fp_refs=cluster_fp_refs,
+        fp_to_cluster=fp_to_cluster,
+        cluster_sup_vias={k: tuple(v) for k, v in raw_sup_vias.items()},
+        hs_net_count_by_ic=hs_net_count_by_ic,
+        dram_chain_axis=dram_axis,
+    )
+
+
+def _identify_ic_clusters(
+    board: BoardModel,
+    hs_net_ids: Set[int],
+    *,
+    pitch_3w_mm: float = 0.420,
+) -> Tuple[
+    Optional[str],
+    List[str],
+    Dict[str, Tuple[float, float, float, float]],
+    Dict[str, Set[str]],
+    Dict[str, List[Tuple[float, float, float]]],
+]:
+    """Backward-compatible tuple unpack wrapper around :func:`discover_ic_roles_and_clusters`."""
+    disc = discover_ic_roles_and_clusters(board, hs_net_ids, pitch_3w_mm=pitch_3w_mm)
+    return (
+        disc.ctrl_ref,
+        list(disc.dram_refs),
+        dict(disc.ic_crt_bboxes),
+        {k: set(v) for k, v in disc.cluster_fp_refs.items()},
+        {k: list(v) for k, v in disc.cluster_sup_vias.items()},
+    )
 
 
 def _classify_verdict(
@@ -731,285 +1123,56 @@ def _window_max_free_tracks(
     return int(round(float(np.max(sub[rmask]))))
 
 
-def _analyze_x_corridor(
+def _select_corridor_squeeze_axis(
     board: BoardModel,
-    left_ref: str,
-    right_ref: str,
+    group_a_refs: Sequence[str],
+    group_b_refs: Sequence[str],
+    ic_crt_bboxes: Dict[str, Tuple[float, float, float, float]],
+) -> str:
+    """Automatically select ``squeeze_axis`` (``"X"`` | ``"Y"``) from courtyard gap & centroid vector."""
+    boxes_a = [ic_crt_bboxes[r] for r in group_a_refs]
+    boxes_b = [ic_crt_bboxes[r] for r in group_b_refs]
+    ax0 = min(b[0] for b in boxes_a)
+    ay0 = min(b[1] for b in boxes_a)
+    ax1 = max(b[2] for b in boxes_a)
+    ay1 = max(b[3] for b in boxes_a)
+
+    bx0 = min(b[0] for b in boxes_b)
+    by0 = min(b[1] for b in boxes_b)
+    bx1 = max(b[2] for b in boxes_b)
+    by1 = max(b[3] for b in boxes_b)
+
+    gap_x = max(bx0 - ax1, ax0 - bx1)
+    gap_y = max(by0 - ay1, ay0 - by1)
+    if gap_x > 0.0 and gap_y <= 0.0:
+        return "X"
+    if gap_y > 0.0 and gap_x <= 0.0:
+        return "Y"
+    if abs(gap_x - gap_y) > 1e-4:
+        return "X" if gap_x > gap_y else "Y"
+
+    acx = float(np.mean([board.footprints[r].pos.x for r in group_a_refs]))
+    acy = float(np.mean([board.footprints[r].pos.y for r in group_a_refs]))
+    bcx = float(np.mean([board.footprints[r].pos.x for r in group_b_refs]))
+    bcy = float(np.mean([board.footprints[r].pos.y for r in group_b_refs]))
+    return "X" if abs(bcx - acx) >= abs(bcy - acy) else "Y"
+
+
+def _analyze_corridor_pair(
+    board: BoardModel,
     *,
+    corridor_id: str,
+    group_a_refs: Sequence[str],
+    group_a_label: str,
+    group_b_refs: Sequence[str],
+    group_b_label: str,
+    is_ctrl_corridor: bool,
+    ctrl_focus_ref: Optional[str] = None,
     ic_crt_bboxes: Dict[str, Tuple[float, float, float, float]],
     cluster_fp_refs: Dict[str, Set[str]],
-    cluster_sup_vias: Dict[str, List[Tuple[float, float, float]]],
+    cluster_sup_vias: Dict[str, Sequence[Tuple[float, float, float]]],
     segs_by_layer: Dict[str, List[TraceSegment]],
-    meander_boxes: Dict[Tuple[int, str], List[Tuple[float, float, float, float]]],
-    hs_net_ids: Set[int],
-    diff_net_ids: Set[int],
-    w_se: float,
-    pitch_3w: float,
-    min_clr: float,
-    elastic_buffer_mm: float,
-    xs_mm: np.ndarray,
-    ys_mm: np.ndarray,
-    vac_fcu: np.ndarray,
-    vac_bcu: np.ndarray,
-    vac_comb: np.ndarray,
-    free_tracks_comb: np.ndarray,
-    routable_any: np.ndarray,
-) -> CorridorVacancyAnalysis:
-    l_fp = board.footprints[left_ref]
-    r_fp = board.footprints[right_ref]
-    lx0, ly0, lx1, ly1 = ic_crt_bboxes[left_ref]
-    rx0, ry0, rx1, ry1 = ic_crt_bboxes[right_ref]
-
-    c2c_mm = round(float(r_fp.pos.x - l_fp.pos.x), 4)
-    ic_only_gap = round(max(0.0, float(rx0 - lx1)), 4)
-    y_band_lo = min(ly0, ry0)
-    y_band_hi = max(ly1, ry1)
-
-    # Exact pairwise Y-overlapping cluster bounds between left_fp.pos.x and right_fp.pos.x
-    l_items: List[Tuple[float, float, float, float]] = [(lx0, ly0, lx1, ly1)]
-    r_items: List[Tuple[float, float, float, float]] = [(rx0, ry0, rx1, ry1)]
-    l_crt_items: List[Tuple[float, float, float, float]] = [(lx0, ly0, lx1, ly1)]
-    r_crt_items: List[Tuple[float, float, float, float]] = [(rx0, ry0, rx1, ry1)]
-
-    for ref in cluster_fp_refs.get(left_ref, set()):
-        cpoly = _footprint_courtyard_polygon(board.footprints[ref])
-        if cpoly is not None:
-            bx0, by0, bx1, by1 = cpoly.bounds
-            if bx1 >= l_fp.pos.x - 0.5 and by1 >= y_band_lo - 0.5 and by0 <= y_band_hi + 0.5:
-                l_items.append((bx0, by0, bx1, by1))
-                l_crt_items.append((bx0, by0, bx1, by1))
-    for vx, vy, vr in cluster_sup_vias.get(left_ref, ()):
-        if vx + vr >= l_fp.pos.x - 0.5 and vy + vr >= y_band_lo - 0.5 and vy - vr <= y_band_hi + 0.5:
-            l_items.append((vx - vr, vy - vr, vx + vr, vy + vr))
-
-    for ref in cluster_fp_refs.get(right_ref, set()):
-        cpoly = _footprint_courtyard_polygon(board.footprints[ref])
-        if cpoly is not None:
-            bx0, by0, bx1, by1 = cpoly.bounds
-            if bx0 <= r_fp.pos.x + 0.5 and by1 >= y_band_lo - 0.5 and by0 <= y_band_hi + 0.5:
-                r_items.append((bx0, by0, bx1, by1))
-                r_crt_items.append((bx0, by0, bx1, by1))
-    for vx, vy, vr in cluster_sup_vias.get(right_ref, ()):
-        if vx - vr <= r_fp.pos.x + 0.5 and vy + vr >= y_band_lo - 0.5 and vy - vr <= y_band_hi + 0.5:
-            r_items.append((vx - vr, vy - vr, vx + vr, vy + vr))
-
-    # Minimum horizontal distance across all Y-overlapping (left_item, right_item) pairs
-    cluster_gap = ic_only_gap
-    for ax0, ay0, ax1, ay1 in l_items:
-        for bx0, by0, bx1, by1 in r_items:
-            if ay1 >= by0 - 0.25 and by1 >= ay0 - 0.25:
-                cluster_gap = min(cluster_gap, max(0.0, bx0 - ax1))
-    cluster_gap = round(float(cluster_gap), 4)
-
-    crt_gap = ic_only_gap
-    for ax0, ay0, ax1, ay1 in l_crt_items:
-        for bx0, by0, bx1, by1 in r_crt_items:
-            if ay1 >= by0 - 0.25 and by1 >= ay0 - 0.25:
-                crt_gap = min(crt_gap, max(0.0, bx0 - ax1))
-    crt_gap = round(float(crt_gap), 4)
-
-    max_phys_squeeze = round(max(0.0, cluster_gap - 0.50), 4)
-
-    l_east = min(rx0 - 0.40, max(it[2] for it in l_items if it[2] <= r_fp.pos.x))
-    r_west = max(l_east + 0.40, min(it[0] for it in r_items if it[0] >= l_fp.pos.x))
-    corr_bbox = (round(l_east, 4), round(y_band_lo, 4), round(r_west, 4), round(y_band_hi, 4))
-    ic_window_bbox = (round(lx1, 4), round(y_band_lo, 4), round(rx0, 4), round(y_band_hi, 4))
-    vac_bbox = ic_window_bbox if ic_only_gap > cluster_gap else corr_bbox
-
-    f_vac = _window_mean_vacancy_pct(vac_fcu, xs_mm, ys_mm, vac_bbox)
-    b_vac = _window_mean_vacancy_pct(vac_bcu, xs_mm, ys_mm, vac_bbox)
-    m_vac = _window_mean_vacancy_pct(vac_comb, xs_mm, ys_mm, vac_bbox)
-    max_ft = _window_max_free_tracks(free_tracks_comb, routable_any, xs_mm, ys_mm, vac_bbox)
-
-    # Sample horizontal cutlines y_k across [y_band_lo + 0.40, y_band_hi - 0.40]
-    y_lo_cut = y_band_lo + 0.40
-    y_hi_cut = y_band_hi - 0.40
-    if y_hi_cut <= y_lo_cut + 0.20:
-        cut_ys = np.array([0.5 * (y_band_lo + y_band_hi)], dtype=np.float64)
-    else:
-        n_cuts = max(9, int(round((y_hi_cut - y_lo_cut) / 0.25)) + 1)
-        cut_ys = np.linspace(y_lo_cut, y_hi_cut, n_cuts)
-
-    # Build layer-aware obstacle boxes for exact per-cutline available width avail_w(lyr, yk)
-    l_obs_by_lyr: Dict[str, List[Tuple[float, float, float, float]]] = {
-        "F.Cu": [(lx0, ly0, lx1, ly1)],
-        "B.Cu": [(lx0, ly0, lx1, ly1)],
-    }
-    r_obs_by_lyr: Dict[str, List[Tuple[float, float, float, float]]] = {
-        "F.Cu": [(rx0, ry0, rx1, ry1)],
-        "B.Cu": [(rx0, ry0, rx1, ry1)],
-    }
-    for ref in cluster_fp_refs.get(left_ref, set()):
-        fp_c = board.footprints[ref]
-        cpoly = _footprint_courtyard_polygon(fp_c)
-        if cpoly is not None:
-            bx0, by0, bx1, by1 = cpoly.bounds
-            if bx1 >= l_fp.pos.x - 0.5 and by1 >= y_band_lo - 0.5 and by0 <= y_band_hi + 0.5:
-                if fp_c.layer in ("F.Cu", "B.Cu"):
-                    l_obs_by_lyr[fp_c.layer].append((bx0, by0, bx1, by1))
-    for vx, vy, vr in cluster_sup_vias.get(left_ref, ()):
-        if vx + vr >= l_fp.pos.x - 0.5 and vy + vr >= y_band_lo - 0.5 and vy - vr <= y_band_hi + 0.5:
-            vbox = (vx - vr, vy - vr, vx + vr, vy + vr)
-            l_obs_by_lyr["F.Cu"].append(vbox)
-            l_obs_by_lyr["B.Cu"].append(vbox)
-
-    for ref in cluster_fp_refs.get(right_ref, set()):
-        fp_c = board.footprints[ref]
-        cpoly = _footprint_courtyard_polygon(fp_c)
-        if cpoly is not None:
-            bx0, by0, bx1, by1 = cpoly.bounds
-            if bx0 <= r_fp.pos.x + 0.5 and by1 >= y_band_lo - 0.5 and by0 <= y_band_hi + 0.5:
-                if fp_c.layer in ("F.Cu", "B.Cu"):
-                    r_obs_by_lyr[fp_c.layer].append((bx0, by0, bx1, by1))
-    for vx, vy, vr in cluster_sup_vias.get(right_ref, ()):
-        if vx - vr <= r_fp.pos.x + 0.5 and vy + vr >= y_band_lo - 0.5 and vy - vr <= y_band_hi + 0.5:
-            vbox = (vx - vr, vy - vr, vx + vr, vy + vr)
-            r_obs_by_lyr["F.Cu"].append(vbox)
-            r_obs_by_lyr["B.Cu"].append(vbox)
-
-    hs_vias_in_corr = [
-        v
-        for v in board.vias
-        if v.net_id in hs_net_ids
-        and lx1 < v.pos.x < rx0
-        and y_band_lo <= v.pos.y <= y_band_hi
-    ]
-
-    slacks_f: List[float] = []
-    slacks_b: List[float] = []
-    slacks_dual: List[float] = []
-
-    # Separate compressible horizontal-chord accordions (chord_dx >= chord_dy, which unwind as
-    # DRAMs push closer along X) from lateral X-meanders on vertical trunks (chord_dy > chord_dx).
-    horiz_meander_sids: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
-    vert_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
-    for (nid, m_lyr), mlist in meander_boxes.items():
-        if m_lyr not in ("F.Cu", "B.Cu") or nid not in hs_net_ids:
-            continue
-        for mx0, my0, mx1, my1, cdx, cdy, sids in mlist:
-            if cdx >= 0.85 * cdy:
-                horiz_meander_sids[m_lyr].update(sids)
-            else:
-                vert_meander_boxes[m_lyr].append((nid, mx0, my0, mx1, my1))
-                horiz_meander_sids[m_lyr].update(sids)
-
-    for yk in cut_ys:
-        lyr_slack: Dict[str, float] = {"F.Cu": 0.0, "B.Cu": 0.0}
-        for lyr in ("F.Cu", "B.Cu"):
-            x_left_yk = max(
-                (bx1 for (bx0, by0, bx1, by1) in l_obs_by_lyr[lyr] if by0 - 0.20 <= yk <= by1 + 0.20 and bx1 <= r_fp.pos.x),
-                default=lx1,
-            )
-            x_right_yk = min(
-                (bx0 for (bx0, by0, bx1, by1) in r_obs_by_lyr[lyr] if by0 - 0.20 <= yk <= by1 + 0.20 and bx0 >= l_fp.pos.x),
-                default=rx0,
-            )
-            avail_yk = max(0.0, x_right_yk - x_left_yk)
-            if avail_yk <= 1e-4:
-                lyr_slack[lyr] = 0.0
-                continue
-
-            used_mm = 0.0
-            seen_nets: Set[int] = set()
-
-            for nid, mx0, my0, mx1, my1 in vert_meander_boxes[lyr]:
-                if my0 - 0.15 <= yk <= my1 + 0.15 and mx1 > x_left_yk and mx0 < x_right_yk:
-                    x_span = min(mx1, x_right_yk) - max(mx0, x_left_yk)
-                    if x_span > 0.25 and nid not in seen_nets:
-                        used_mm += min(avail_yk, x_span + pitch_3w)
-                        seen_nets.add(nid)
-
-            for s in segs_by_layer[lyr]:
-                if s.net_id not in hs_net_ids or s.net_id in seen_nets or id(s) in horiz_meander_sids[lyr]:
-                    continue
-                sy0 = min(s.start.y, s.end.y)
-                sy1 = max(s.start.y, s.end.y)
-                if yk < sy0 - 1e-6 or yk > sy1 + 1e-6:
-                    continue
-                L_s = s.length_mm
-                if L_s <= 1e-5:
-                    continue
-                ty = abs(s.end.y - s.start.y) / L_s
-                if ty < 0.25:
-                    continue
-                dy_signed = s.end.y - s.start.y
-                t_param = 0.5 if abs(dy_signed) <= 1e-6 else (yk - s.start.y) / dy_signed
-                t_param = max(0.0, min(1.0, t_param))
-                x_cross = s.start.x + t_param * (s.end.x - s.start.x)
-                if x_cross < x_left_yk or x_cross > x_right_yk:
-                    continue
-                seen_nets.add(s.net_id)
-                base_claim = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
-                used_mm += base_claim / max(ty, 0.65)
-
-            for v in hs_vias_in_corr:
-                if x_left_yk < v.pos.x < x_right_yk and abs(v.pos.y - yk) <= 0.5 * v.pad_mm + min_clr and v.net_id not in seen_nets:
-                    seen_nets.add(v.net_id)
-                    used_mm += v.pad_mm + 2.0 * min_clr + 0.5 * w_se
-
-            lyr_slack[lyr] = min(cluster_gap, max(0.0, avail_yk - used_mm))
-
-        sf = lyr_slack["F.Cu"]
-        sb = lyr_slack["B.Cu"]
-        sd = 0.5 * (sf + sb)
-        slacks_f.append(sf)
-        slacks_b.append(sb)
-        slacks_dual.append(sd)
-
-    f_p15 = round(float(np.percentile(slacks_f, 15)), 4)
-    f_med = round(float(np.percentile(slacks_f, 50)), 4)
-    b_p15 = round(float(np.percentile(slacks_b, 15)), 4)
-    b_med = round(float(np.percentile(slacks_b, 50)), 4)
-    d_p15 = round(float(np.percentile(slacks_dual, 15)), 4)
-    d_med = round(float(np.percentile(slacks_dual, 50)), 4)
-
-    rec_push = round(
-        max(0.0, min(max_phys_squeeze, d_p15 - elastic_buffer_mm)),
-        2,
-    )
-    verdict = _classify_verdict(
-        recommended_push_mm=rec_push,
-        mean_vacancy_pct=m_vac,
-        p15_dual_slack_mm=d_p15,
-    )
-
-    return CorridorVacancyAnalysis(
-        corridor_id=f"{left_ref}<->{right_ref}",
-        left_or_top_ref=left_ref,
-        right_or_bottom_ref=right_ref,
-        squeeze_axis="X",
-        bbox_mm=corr_bbox,
-        c2c_pitch_mm=c2c_mm,
-        ic_only_gap_mm=ic_only_gap,
-        courtyard_gap_mm=crt_gap,
-        cluster_gap_mm=cluster_gap,
-        max_physical_squeeze_mm=max_phys_squeeze,
-        fcu_vacancy_pct=f_vac,
-        bcu_vacancy_pct=b_vac,
-        mean_vacancy_pct=m_vac,
-        fcu_cutline_slack_p15_mm=f_p15,
-        fcu_cutline_slack_median_mm=f_med,
-        bcu_cutline_slack_p15_mm=b_p15,
-        bcu_cutline_slack_median_mm=b_med,
-        p15_dual_cutline_slack_mm=d_p15,
-        median_dual_cutline_slack_mm=d_med,
-        max_free_3w_tracks=max_ft,
-        elastic_buffer_mm=round(float(elastic_buffer_mm), 4),
-        recommended_push_closer_mm=rec_push,
-        verdict=verdict,
-    )
-
-
-def _analyze_y_corridor(
-    board: BoardModel,
-    ctrl_ref: str,
-    dram_refs: Sequence[str],
-    *,
-    ic_crt_bboxes: Dict[str, Tuple[float, float, float, float]],
-    cluster_fp_refs: Dict[str, Set[str]],
-    cluster_sup_vias: Dict[str, List[Tuple[float, float, float]]],
-    segs_by_layer: Dict[str, List[TraceSegment]],
-    meander_boxes: Dict[Tuple[int, str], List[Tuple[float, float, float, float]]],
+    meander_boxes: Dict[Tuple[int, str], List[Tuple[float, float, float, float, float, float, Set[int]]]],
     hs_net_ids: Set[int],
     diff_net_ids: Set[int],
     w_se: float,
@@ -1024,168 +1187,315 @@ def _analyze_y_corridor(
     free_tracks_comb: np.ndarray,
     routable_any: np.ndarray,
 ) -> Optional[CorridorVacancyAnalysis]:
-    if not dram_refs:
+    """Unified axis-parameterized directional cutline & vacancy solver (``squeeze_axis = "X" | "Y"``)."""
+    if not group_a_refs or not group_b_refs:
         return None
-    ctrl_fp = board.footprints[ctrl_ref]
-    cx0, cy0, cx1, cy1 = ic_crt_bboxes[ctrl_ref]
-    dram_boxes = [ic_crt_bboxes[r] for r in dram_refs]
-    mean_dram_y = float(np.mean([board.footprints[r].pos.y for r in dram_refs]))
-    ctrl_is_south = ctrl_fp.pos.y >= mean_dram_y
 
-    if ctrl_is_south:
-        top_ic_y1 = max(b[3] for b in dram_boxes)
-        bot_ic_y0 = cy0
-        top_label, bot_label = "DRAM_ROW", ctrl_ref
+    squeeze_axis = _select_corridor_squeeze_axis(board, group_a_refs, group_b_refs, ic_crt_bboxes)
+    is_x = squeeze_axis == "X"
+
+    def _to_uv_box(b: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
+        return (b[0], b[1], b[2], b[3]) if is_x else (b[1], b[0], b[3], b[2])
+
+    def _from_uv_box(u0: float, v0: float, u1: float, v1: float) -> Tuple[float, float, float, float]:
+        return (u0, v0, u1, v1) if is_x else (v0, u0, v1, u1)
+
+    def _pt_uv(x: float, y: float) -> Tuple[float, float]:
+        return (x, y) if is_x else (y, x)
+
+    mean_u_a = float(
+        np.mean([board.footprints[r].pos.x if is_x else board.footprints[r].pos.y for r in group_a_refs])
+    )
+    mean_u_b = float(
+        np.mean([board.footprints[r].pos.x if is_x else board.footprints[r].pos.y for r in group_b_refs])
+    )
+    if mean_u_a <= mean_u_b:
+        lo_refs, hi_refs = list(group_a_refs), list(group_b_refs)
+        lo_label, hi_label = group_a_label, group_b_label
+        lo_center_u, hi_center_u = mean_u_a, mean_u_b
     else:
-        top_ic_y1 = cy1
-        bot_ic_y0 = min(b[1] for b in dram_boxes)
-        top_label, bot_label = ctrl_ref, "DRAM_ROW"
+        lo_refs, hi_refs = list(group_b_refs), list(group_a_refs)
+        lo_label, hi_label = group_b_label, group_a_label
+        lo_center_u, hi_center_u = mean_u_b, mean_u_a
 
-    c2c_mm = round(abs(float(ctrl_fp.pos.y - mean_dram_y)), 4)
-    ic_only_gap = round(max(0.0, float(bot_ic_y0 - top_ic_y1)), 4)
-    x_band_lo = min(min(b[0] for b in dram_boxes), cx0)
-    x_band_hi = max(max(b[2] for b in dram_boxes), cx1)
+    lo_ic_uv = [_to_uv_box(ic_crt_bboxes[r]) for r in lo_refs]
+    hi_ic_uv = [_to_uv_box(ic_crt_bboxes[r]) for r in hi_refs]
 
-    top_refs = dram_refs if ctrl_is_south else [ctrl_ref]
-    bot_refs = [ctrl_ref] if ctrl_is_south else dram_refs
+    lo_ic_u1 = max(b[2] for b in lo_ic_uv)
+    hi_ic_u0 = min(b[0] for b in hi_ic_uv)
+    v_band_lo = min(min(b[1] for b in lo_ic_uv), min(b[1] for b in hi_ic_uv))
+    v_band_hi = max(max(b[3] for b in lo_ic_uv), max(b[3] for b in hi_ic_uv))
 
-    top_items: List[Tuple[float, float, float, float]] = [ic_crt_bboxes[r] for r in top_refs]
-    bot_items: List[Tuple[float, float, float, float]] = [ic_crt_bboxes[r] for r in bot_refs]
-    top_crt_items = list(top_items)
-    bot_crt_items = list(bot_items)
+    c2c_mm = round(abs(float(hi_center_u - lo_center_u)), 4)
+    ic_only_gap = round(max(0.0, float(hi_ic_u0 - lo_ic_u1)), 4)
 
-    top_center_y = float(np.mean([board.footprints[r].pos.y for r in top_refs]))
-    bot_center_y = float(np.mean([board.footprints[r].pos.y for r in bot_refs]))
+    lo_items: List[Tuple[float, float, float, float]] = list(lo_ic_uv)
+    hi_items: List[Tuple[float, float, float, float]] = list(hi_ic_uv)
+    lo_crt_items: List[Tuple[float, float, float, float]] = list(lo_ic_uv)
+    hi_crt_items: List[Tuple[float, float, float, float]] = list(hi_ic_uv)
 
-    for r_parent in top_refs:
+    lo_obs_by_lyr: Dict[str, List[Tuple[float, float, float, float]]] = {
+        "F.Cu": list(lo_ic_uv),
+        "B.Cu": list(lo_ic_uv),
+    }
+    hi_obs_by_lyr: Dict[str, List[Tuple[float, float, float, float]]] = {
+        "F.Cu": list(hi_ic_uv),
+        "B.Cu": list(hi_ic_uv),
+    }
+
+    for r_parent in lo_refs:
         for ref in cluster_fp_refs.get(r_parent, set()):
-            cpoly = _footprint_courtyard_polygon(board.footprints[ref])
+            if ref in lo_refs:
+                continue
+            fp_c = board.footprints[ref]
+            cpoly = _footprint_courtyard_polygon(fp_c)
             if cpoly is not None:
-                bx0, by0, bx1, by1 = cpoly.bounds
-                if by1 >= top_center_y - 0.5:
-                    top_items.append((bx0, by0, bx1, by1))
-                    top_crt_items.append((bx0, by0, bx1, by1))
+                bu0, bv0, bu1, bv1 = _to_uv_box(cpoly.bounds)
+                in_band = True if is_ctrl_corridor else (bv1 >= v_band_lo - 0.5 and bv0 <= v_band_hi + 0.5)
+                if bu1 >= lo_center_u - 0.5 and in_band:
+                    uv_b = (bu0, bv0, bu1, bv1)
+                    lo_items.append(uv_b)
+                    lo_crt_items.append(uv_b)
+                    if fp_c.layer in ("F.Cu", "B.Cu"):
+                        lo_obs_by_lyr[fp_c.layer].append(uv_b)
         for vx, vy, vr in cluster_sup_vias.get(r_parent, ()):
-            if vy + vr >= top_center_y - 0.5:
-                top_items.append((vx - vr, vy - vr, vx + vr, vy + vr))
+            vu, vv = _pt_uv(vx, vy)
+            in_band = True if is_ctrl_corridor else (vv + vr >= v_band_lo - 0.5 and vv - vr <= v_band_hi + 0.5)
+            if vu + vr >= lo_center_u - 0.5 and in_band:
+                vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
+                lo_items.append(vbox)
+                lo_obs_by_lyr["F.Cu"].append(vbox)
+                lo_obs_by_lyr["B.Cu"].append(vbox)
 
-    for r_parent in bot_refs:
+    for r_parent in hi_refs:
         for ref in cluster_fp_refs.get(r_parent, set()):
-            cpoly = _footprint_courtyard_polygon(board.footprints[ref])
+            if ref in hi_refs:
+                continue
+            fp_c = board.footprints[ref]
+            cpoly = _footprint_courtyard_polygon(fp_c)
             if cpoly is not None:
-                bx0, by0, bx1, by1 = cpoly.bounds
-                if by0 <= bot_center_y + 0.5:
-                    bot_items.append((bx0, by0, bx1, by1))
-                    bot_crt_items.append((bx0, by0, bx1, by1))
+                bu0, bv0, bu1, bv1 = _to_uv_box(cpoly.bounds)
+                in_band = True if is_ctrl_corridor else (bv1 >= v_band_lo - 0.5 and bv0 <= v_band_hi + 0.5)
+                if bu0 <= hi_center_u + 0.5 and in_band:
+                    uv_b = (bu0, bv0, bu1, bv1)
+                    hi_items.append(uv_b)
+                    hi_crt_items.append(uv_b)
+                    if fp_c.layer in ("F.Cu", "B.Cu"):
+                        hi_obs_by_lyr[fp_c.layer].append(uv_b)
         for vx, vy, vr in cluster_sup_vias.get(r_parent, ()):
-            if vy - vr <= bot_center_y + 0.5:
-                bot_items.append((vx - vr, vy - vr, vx + vr, vy + vr))
+            vu, vv = _pt_uv(vx, vy)
+            in_band = True if is_ctrl_corridor else (vv + vr >= v_band_lo - 0.5 and vv - vr <= v_band_hi + 0.5)
+            if vu - vr <= hi_center_u + 0.5 and in_band:
+                vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
+                hi_items.append(vbox)
+                hi_obs_by_lyr["F.Cu"].append(vbox)
+                hi_obs_by_lyr["B.Cu"].append(vbox)
 
-    # Pairwise X-overlapping vertical distance (exact rigid-body Y-translation collision distance!)
+    # Exact pairwise cross-axis overlapping squeeze-axis gap (rigid-body collision distance)
     cluster_gap = ic_only_gap
-    for ax0, ay0, ax1, ay1 in top_items:
-        for bx0, by0, bx1, by1 in bot_items:
-            if ax1 >= bx0 - 0.25 and bx1 >= ax0 - 0.25:
-                cluster_gap = min(cluster_gap, max(0.0, by0 - ay1))
+    for au0, av0, au1, av1 in lo_items:
+        for bu0, bv0, bu1, bv1 in hi_items:
+            if av1 >= bv0 - 0.25 and bv1 >= av0 - 0.25:
+                cluster_gap = min(cluster_gap, max(0.0, bu0 - au1))
     cluster_gap = round(float(cluster_gap), 4)
 
     crt_gap = ic_only_gap
-    for ax0, ay0, ax1, ay1 in top_crt_items:
-        for bx0, by0, bx1, by1 in bot_crt_items:
-            if ax1 >= bx0 - 0.25 and bx1 >= ax0 - 0.25:
-                crt_gap = min(crt_gap, max(0.0, by0 - ay1))
+    for au0, av0, au1, av1 in lo_crt_items:
+        for bu0, bv0, bu1, bv1 in hi_crt_items:
+            if av1 >= bv0 - 0.25 and bv1 >= av0 - 0.25:
+                crt_gap = min(crt_gap, max(0.0, bu0 - au1))
     crt_gap = round(float(crt_gap), 4)
 
     max_phys_squeeze = round(max(0.0, cluster_gap - 0.50), 4)
 
-    corr_y0 = top_ic_y1
-    corr_y1 = max(corr_y0 + 0.40, bot_ic_y0)
-    corr_bbox = (round(x_band_lo, 4), round(corr_y0, 4), round(x_band_hi, 4), round(corr_y1, 4))
-
-    f_vac = _window_mean_vacancy_pct(vac_fcu, xs_mm, ys_mm, corr_bbox)
-    b_vac = _window_mean_vacancy_pct(vac_bcu, xs_mm, ys_mm, corr_bbox)
-    m_vac = _window_mean_vacancy_pct(vac_comb, xs_mm, ys_mm, corr_bbox)
-    max_ft = _window_max_free_tracks(free_tracks_comb, routable_any, xs_mm, ys_mm, corr_bbox)
-
-    # Sample vertical cutlines x_k across [cx0 + 0.40, cx1 - 0.40] (active controller BGA span)
-    x_lo_cut = cx0 + 0.40
-    x_hi_cut = cx1 - 0.40
-    if x_hi_cut <= x_lo_cut + 0.20:
-        cut_xs = np.array([0.5 * (x_band_lo + x_band_hi)], dtype=np.float64)
+    if is_ctrl_corridor:
+        corr_u0 = lo_ic_u1
+        corr_u1 = max(corr_u0 + 0.40, hi_ic_u0)
+        corr_bbox = _from_uv_box(round(corr_u0, 4), round(v_band_lo, 4), round(corr_u1, 4), round(v_band_hi, 4))
+        vac_bbox = corr_bbox
     else:
-        n_cuts = max(9, int(round((x_hi_cut - x_lo_cut) / 0.35)) + 1)
-        cut_xs = np.linspace(x_lo_cut, x_hi_cut, n_cuts)
+        lo_inner_u = min(
+            hi_ic_u0 - 0.40,
+            max((it[2] for it in lo_items if it[2] <= hi_center_u), default=lo_ic_u1),
+        )
+        hi_inner_u = max(
+            lo_inner_u + 0.40,
+            min((it[0] for it in hi_items if it[0] >= lo_center_u), default=hi_ic_u0),
+        )
+        corr_u0, corr_u1 = lo_ic_u1, hi_ic_u0
+        corr_bbox = _from_uv_box(
+            round(lo_inner_u, 4), round(v_band_lo, 4), round(hi_inner_u, 4), round(v_band_hi, 4)
+        )
+        ic_window_bbox = _from_uv_box(
+            round(lo_ic_u1, 4), round(v_band_lo, 4), round(hi_ic_u0, 4), round(v_band_hi, 4)
+        )
+        vac_bbox = ic_window_bbox if ic_only_gap > cluster_gap else corr_bbox
 
-    hs_vias_in_corr = [
-        v
-        for v in board.vias
-        if v.net_id in hs_net_ids
-        and x_band_lo <= v.pos.x <= x_band_hi
-        and corr_y0 < v.pos.y < corr_y1
-    ]
+    f_vac = _window_mean_vacancy_pct(vac_fcu, xs_mm, ys_mm, vac_bbox)
+    b_vac = _window_mean_vacancy_pct(vac_bcu, xs_mm, ys_mm, vac_bbox)
+    m_vac = _window_mean_vacancy_pct(vac_comb, xs_mm, ys_mm, vac_bbox)
+    max_ft = _window_max_free_tracks(free_tracks_comb, routable_any, xs_mm, ys_mm, vac_bbox)
+
+    # Sample perpendicular cutlines v_k across active cross-axis span
+    if is_ctrl_corridor and ctrl_focus_ref is not None and ctrl_focus_ref in ic_crt_bboxes:
+        ctrl_uv = _to_uv_box(ic_crt_bboxes[ctrl_focus_ref])
+        v_lo_cut = ctrl_uv[1] + 0.40
+        v_hi_cut = ctrl_uv[3] - 0.40
+        cut_step = 0.35
+    else:
+        v_lo_cut = v_band_lo + 0.40
+        v_hi_cut = v_band_hi - 0.40
+        cut_step = 0.25
+
+    if v_hi_cut <= v_lo_cut + 0.20:
+        cut_vs = np.array([0.5 * (v_band_lo + v_band_hi)], dtype=np.float64)
+    else:
+        n_cuts = max(9, int(round((v_hi_cut - v_lo_cut) / cut_step)) + 1)
+        cut_vs = np.linspace(v_lo_cut, v_hi_cut, n_cuts)
+
+    hs_vias_uv: List[Tuple[int, float, float, float]] = []
+    u_via_hi = corr_u1 if is_ctrl_corridor else hi_ic_u0
+    for v in board.vias:
+        if v.net_id not in hs_net_ids:
+            continue
+        vu, vv = _pt_uv(v.pos.x, v.pos.y)
+        if lo_ic_u1 < vu < u_via_hi and v_band_lo <= vv <= v_band_hi:
+            hs_vias_uv.append((v.net_id, vu, vv, v.pad_mm))
+
+    # Separate compressible parallel-chord accordions (chord along u >= 0.85 * chord along v)
+    # from lateral perpendicular-trunk meanders (chord along v > chord along u)
+    parallel_meander_sids: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
+    perp_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
+    for (nid, m_lyr), mlist in meander_boxes.items():
+        if m_lyr not in ("F.Cu", "B.Cu") or nid not in hs_net_ids:
+            continue
+        for mx0, my0, mx1, my1, cdx, cdy, sids in mlist:
+            mu0, mv0, mu1, mv1 = (mx0, my0, mx1, my1) if is_x else (my0, mx0, my1, mx1)
+            cdu, cdv = (cdx, cdy) if is_x else (cdy, cdx)
+            if cdu >= 0.85 * cdv:
+                parallel_meander_sids[m_lyr].update(sids)
+            else:
+                perp_meander_boxes[m_lyr].append((nid, mu0, mv0, mu1, mv1))
+                parallel_meander_sids[m_lyr].update(sids)
 
     slacks_f: List[float] = []
     slacks_b: List[float] = []
     slacks_dual: List[float] = []
 
-    vert_meander_sids_y: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
-    horiz_meander_boxes_y: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
-    for (nid, m_lyr), mlist in meander_boxes.items():
-        if m_lyr not in ("F.Cu", "B.Cu") or nid not in hs_net_ids:
-            continue
-        for mx0, my0, mx1, my1, cdx, cdy, sids in mlist:
-            if cdy >= 0.85 * cdx:
-                vert_meander_sids_y[m_lyr].update(sids)
-            else:
-                horiz_meander_boxes_y[m_lyr].append((nid, mx0, my0, mx1, my1))
-                vert_meander_sids_y[m_lyr].update(sids)
+    for vk in cut_vs:
+        vk_f = float(vk)
+        if is_ctrl_corridor:
+            consumed: Dict[str, float] = {"F.Cu": 0.0, "B.Cu": 0.0}
+            for lyr in ("F.Cu", "B.Cu"):
+                used_mm = 0.0
+                seen_nets_c: Set[int] = set()
 
-    for xk in cut_xs:
-        consumed: Dict[str, float] = {"F.Cu": 0.0, "B.Cu": 0.0}
-        for lyr in ("F.Cu", "B.Cu"):
-            used_mm = 0.0
-            seen_nets_y: Set[int] = set()
+                for nid, mu0, mv0, mu1, mv1 in perp_meander_boxes[lyr]:
+                    if mv0 - 0.15 <= vk_f <= mv1 + 0.15 and mu1 > corr_u0 and mu0 < corr_u1:
+                        u_span = min(mu1, corr_u1) - max(mu0, corr_u0)
+                        if u_span > 0.25 and nid not in seen_nets_c:
+                            used_mm += min(cluster_gap, u_span + pitch_3w)
+                            seen_nets_c.add(nid)
 
-            for nid, mx0, my0, mx1, my1 in horiz_meander_boxes_y[lyr]:
-                if mx0 - 0.15 <= xk <= mx1 + 0.15 and my1 > corr_y0 and my0 < corr_y1:
-                    y_span = min(my1, corr_y1) - max(my0, corr_y0)
-                    if y_span > 0.25 and nid not in seen_nets_y:
-                        used_mm += min(cluster_gap, y_span + pitch_3w)
-                        seen_nets_y.add(nid)
+                for s in segs_by_layer[lyr]:
+                    if s.net_id not in hs_net_ids or s.net_id in seen_nets_c or id(s) in parallel_meander_sids[lyr]:
+                        continue
+                    su0, sv0 = _pt_uv(s.start.x, s.start.y)
+                    su1, sv1 = _pt_uv(s.end.x, s.end.y)
+                    if vk_f < min(sv0, sv1) - 1e-6 or vk_f > max(sv0, sv1) + 1e-6:
+                        continue
+                    L_s = s.length_mm
+                    if L_s <= 1e-5:
+                        continue
+                    tv = abs(sv1 - sv0) / L_s
+                    if tv < 0.25:
+                        continue
+                    dv_signed = sv1 - sv0
+                    t_param = 0.5 if abs(dv_signed) <= 1e-6 else max(0.0, min(1.0, (vk_f - sv0) / dv_signed))
+                    u_cross = su0 + t_param * (su1 - su0)
+                    if u_cross < corr_u0 or u_cross > corr_u1:
+                        continue
+                    seen_nets_c.add(s.net_id)
+                    base_claim = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
+                    used_mm += base_claim / max(tv, 0.65)
 
-            for s in segs_by_layer[lyr]:
-                if s.net_id not in hs_net_ids or s.net_id in seen_nets_y or id(s) in vert_meander_sids_y[lyr]:
+                for v_nid, _vu, vv, vpad in hs_vias_uv:
+                    if abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets_c:
+                        seen_nets_c.add(v_nid)
+                        used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
+
+                consumed[lyr] = used_mm
+
+            sf = max(0.0, cluster_gap - consumed["F.Cu"])
+            sb = max(0.0, cluster_gap - consumed["B.Cu"])
+            sd = max(0.0, cluster_gap - 0.5 * (consumed["F.Cu"] + consumed["B.Cu"]))
+        else:
+            lyr_slack: Dict[str, float] = {"F.Cu": 0.0, "B.Cu": 0.0}
+            for lyr in ("F.Cu", "B.Cu"):
+                u_lo_vk = max(
+                    (
+                        bu1
+                        for (_bu0, bv0, bu1, bv1) in lo_obs_by_lyr[lyr]
+                        if bv0 - 0.20 <= vk_f <= bv1 + 0.20 and bu1 <= hi_center_u
+                    ),
+                    default=lo_ic_u1,
+                )
+                u_hi_vk = min(
+                    (
+                        bu0
+                        for (bu0, bv0, _bu1, bv1) in hi_obs_by_lyr[lyr]
+                        if bv0 - 0.20 <= vk_f <= bv1 + 0.20 and bu0 >= lo_center_u
+                    ),
+                    default=hi_ic_u0,
+                )
+                avail_vk = max(0.0, u_hi_vk - u_lo_vk)
+                if avail_vk <= 1e-4:
+                    lyr_slack[lyr] = 0.0
                     continue
-                sx0 = min(s.start.x, s.end.x)
-                sx1 = max(s.start.x, s.end.x)
-                if xk < sx0 - 1e-6 or xk > sx1 + 1e-6:
-                    continue
-                L_s = s.length_mm
-                if L_s <= 1e-5:
-                    continue
-                tx = abs(s.end.x - s.start.x) / L_s
-                if tx < 0.25:
-                    continue
-                dx_signed = s.end.x - s.start.x
-                t_param = 0.5 if abs(dx_signed) <= 1e-6 else (xk - s.start.x) / dx_signed
-                t_param = max(0.0, min(1.0, t_param))
-                y_cross = s.start.y + t_param * (s.end.y - s.start.y)
-                if y_cross < corr_y0 or y_cross > corr_y1:
-                    continue
-                seen_nets_y.add(s.net_id)
-                base_claim = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
-                used_mm += base_claim / max(tx, 0.65)
 
-            for v in hs_vias_in_corr:
-                if abs(v.pos.x - xk) <= 0.5 * v.pad_mm + min_clr and v.net_id not in seen_nets_y:
-                    seen_nets_y.add(v.net_id)
-                    used_mm += v.pad_mm + 2.0 * min_clr + 0.5 * w_se
+                used_mm = 0.0
+                seen_nets: Set[int] = set()
 
-            consumed[lyr] = used_mm
+                for nid, mu0, mv0, mu1, mv1 in perp_meander_boxes[lyr]:
+                    if mv0 - 0.15 <= vk_f <= mv1 + 0.15 and mu1 > u_lo_vk and mu0 < u_hi_vk:
+                        u_span = min(mu1, u_hi_vk) - max(mu0, u_lo_vk)
+                        if u_span > 0.25 and nid not in seen_nets:
+                            used_mm += min(avail_vk, u_span + pitch_3w)
+                            seen_nets.add(nid)
 
-        sf = max(0.0, cluster_gap - consumed["F.Cu"])
-        sb = max(0.0, cluster_gap - consumed["B.Cu"])
-        sd = max(0.0, cluster_gap - 0.5 * (consumed["F.Cu"] + consumed["B.Cu"]))
+                for s in segs_by_layer[lyr]:
+                    if s.net_id not in hs_net_ids or s.net_id in seen_nets or id(s) in parallel_meander_sids[lyr]:
+                        continue
+                    su0, sv0 = _pt_uv(s.start.x, s.start.y)
+                    su1, sv1 = _pt_uv(s.end.x, s.end.y)
+                    if vk_f < min(sv0, sv1) - 1e-6 or vk_f > max(sv0, sv1) + 1e-6:
+                        continue
+                    L_s = s.length_mm
+                    if L_s <= 1e-5:
+                        continue
+                    tv = abs(sv1 - sv0) / L_s
+                    if tv < 0.25:
+                        continue
+                    dv_signed = sv1 - sv0
+                    t_param = 0.5 if abs(dv_signed) <= 1e-6 else max(0.0, min(1.0, (vk_f - sv0) / dv_signed))
+                    u_cross = su0 + t_param * (su1 - su0)
+                    if u_cross < u_lo_vk or u_cross > u_hi_vk:
+                        continue
+                    seen_nets.add(s.net_id)
+                    base_claim = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
+                    used_mm += base_claim / max(tv, 0.65)
+
+                for v_nid, vu, vv, vpad in hs_vias_uv:
+                    if u_lo_vk < vu < u_hi_vk and abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets:
+                        seen_nets.add(v_nid)
+                        used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
+
+                lyr_slack[lyr] = min(cluster_gap, max(0.0, avail_vk - used_mm))
+
+            sf = lyr_slack["F.Cu"]
+            sb = lyr_slack["B.Cu"]
+            sd = 0.5 * (sf + sb)
+
         slacks_f.append(sf)
         slacks_b.append(sb)
         slacks_dual.append(sd)
@@ -1208,10 +1518,10 @@ def _analyze_y_corridor(
     )
 
     return CorridorVacancyAnalysis(
-        corridor_id=f"{ctrl_ref}<->DRAM_ROW",
-        left_or_top_ref=top_label,
-        right_or_bottom_ref=bot_label,
-        squeeze_axis="Y",
+        corridor_id=corridor_id,
+        left_or_top_ref=lo_label,
+        right_or_bottom_ref=hi_label,
+        squeeze_axis=squeeze_axis,
         bbox_mm=corr_bbox,
         c2c_pitch_mm=c2c_mm,
         ic_only_gap_mm=ic_only_gap,
@@ -1243,19 +1553,48 @@ def analyze_board_channel_heatmap(
     pcb_or_board: Union[str, Path, BoardModel],
     *,
     stackup: str = "JLC04161H-3313",
-    grid_mm: float = 0.20,
-    elastic_buffer_mm: float = 1.60,
-    sigma_mm: float = 0.90,
+    grid_mm: Optional[float] = None,
+    elastic_buffer_mm: Optional[float] = None,
+    sigma_mm: Optional[float] = None,
     min_pocket_area_mm2: float = 10.0,
+    w_se_mm: Optional[float] = None,
 ) -> ChannelHeatmapResult:
-    """Analyze 3W/5W outer-layer routing channel utilization, vacancy, EDT free tracks, and compaction slack."""
-    canon_stackup, w_se, pitch_3w, min_clr = _resolve_stackup_params(stackup)
-    grid_mm = max(0.05, float(grid_mm))
+    """Analyze 3W/5W outer-layer routing channel utilization, vacancy, EDT free tracks, and compaction slack.
+
+    When ``grid_mm``, ``elastic_buffer_mm``, or ``sigma_mm`` are ``None`` (default), they auto-scale
+    from ``pitch_3w = 3 * w_se``:
+      - ``grid_mm = clamp(0.476 * pitch_3w, 0.15, 0.35)``
+      - ``elastic_buffer_mm = 3.81 * pitch_3w``
+      - ``sigma_mm = 2.14 * pitch_3w``
+      - Delaunay sample step ``= clamp(0.95 * pitch_3w, 0.35, 0.85)`` and NMS radius ``= 3.2 * pitch_3w``
+    """
+    canon_stackup, w_se, pitch_3w, min_clr = _resolve_stackup_params(stackup, w_se_override_mm=w_se_mm)
+    eff_grid_mm = (
+        round(min(0.35, max(0.15, 0.476 * pitch_3w)), 3)
+        if grid_mm is None
+        else max(0.05, float(grid_mm))
+    )
+    eff_elastic_buffer_mm = (
+        round(3.81 * pitch_3w, 3)
+        if elastic_buffer_mm is None
+        else float(elastic_buffer_mm)
+    )
+    eff_sigma_mm = (
+        round(2.14 * pitch_3w, 3)
+        if sigma_mm is None
+        else float(sigma_mm)
+    )
+    grid_mm = eff_grid_mm
+    elastic_buffer_mm = eff_elastic_buffer_mm
+    sigma_mm = eff_sigma_mm
+    delaunay_step_mm = min(0.85, max(0.35, 0.95 * pitch_3w))
+    nms_radius_mm = 3.2 * pitch_3w
 
     if isinstance(pcb_or_board, BoardModel):
         board = pcb_or_board
     else:
-        cfg = build_preset_config(canon_stackup, "50_100", "fly_by")  # type: ignore[arg-type]
+        preset_key = "JLC04161H-7628" if "7628" in canon_stackup else "JLC04161H-3313"
+        cfg = build_preset_config(preset_key, "50_100", "fly_by")  # type: ignore[arg-type]
         board = read_kicad_pcb(Path(pcb_or_board), cfg)
 
     outline_poly = _board_outline_polygon(board)
@@ -1275,9 +1614,12 @@ def analyze_board_channel_heatmap(
     )
 
     hs_net_ids, diff_net_ids = _classify_signal_and_diff_nets(board)
-    ctrl_ref, dram_refs, ic_crt_bboxes, cluster_fp_refs, cluster_sup_vias = _identify_ic_clusters(
-        board, hs_net_ids
-    )
+    disc = discover_ic_roles_and_clusters(board, hs_net_ids, pitch_3w_mm=pitch_3w)
+    ctrl_ref = disc.ctrl_ref
+    dram_refs = list(disc.dram_refs)
+    ic_crt_bboxes = disc.ic_crt_bboxes
+    cluster_fp_refs = disc.cluster_fp_refs
+    cluster_sup_vias = disc.cluster_sup_vias
     bga_or_ic_refs = set(ic_crt_bboxes.keys())
 
     # Build per-layer obstacle masks (~M_routable,L)
@@ -1472,18 +1814,94 @@ def analyze_board_channel_heatmap(
         raw_labels, n_comp = nd_label(pocket_cand, structure=np.ones((3, 3), dtype=int))
     cell_area = grid_mm * grid_mm
 
+    # Directional Cutline Corridor Analyses (computed prior to pocket tagging so location tags
+    # adapt automatically to arbitrary X/Y orientations, 90/180/270 rotations, and 2x2 grids)
+    all_sig_segs = [
+        s for lyr in ("F.Cu", "B.Cu") for s in segs_by_layer[lyr] if s.net_id in hs_net_ids
+    ]
+    meander_boxes = _detect_meander_boxes(all_sig_segs)
+
+    inter_dram_list: List[CorridorVacancyAnalysis] = []
+    for d_a, d_b in zip(dram_refs[:-1], dram_refs[1:]):
+        corr_ab = _analyze_corridor_pair(
+            board,
+            corridor_id=f"{d_a}<->{d_b}",
+            group_a_refs=(d_a,),
+            group_a_label=d_a,
+            group_b_refs=(d_b,),
+            group_b_label=d_b,
+            is_ctrl_corridor=False,
+            ic_crt_bboxes=ic_crt_bboxes,
+            cluster_fp_refs=cluster_fp_refs,
+            cluster_sup_vias=cluster_sup_vias,
+            segs_by_layer=segs_by_layer,
+            meander_boxes=meander_boxes,
+            hs_net_ids=hs_net_ids,
+            diff_net_ids=diff_net_ids,
+            w_se=w_se,
+            pitch_3w=pitch_3w,
+            min_clr=min_clr,
+            elastic_buffer_mm=elastic_buffer_mm,
+            xs_mm=xs_mm,
+            ys_mm=ys_mm,
+            vac_fcu=vacancy["F.Cu"],
+            vac_bcu=vacancy["B.Cu"],
+            vac_comb=vacancy_combined,
+            free_tracks_comb=free_tracks_combined,
+            routable_any=m_any,
+        )
+        if corr_ab is not None:
+            inter_dram_list.append(corr_ab)
+
+    ctrl_corridor: Optional[CorridorVacancyAnalysis] = None
+    if ctrl_ref is not None and dram_refs:
+        ctrl_corridor = _analyze_corridor_pair(
+            board,
+            corridor_id=f"{ctrl_ref}<->DRAM_ROW",
+            group_a_refs=(ctrl_ref,),
+            group_a_label=ctrl_ref,
+            group_b_refs=tuple(dram_refs),
+            group_b_label="DRAM_ROW",
+            is_ctrl_corridor=True,
+            ctrl_focus_ref=ctrl_ref,
+            ic_crt_bboxes=ic_crt_bboxes,
+            cluster_fp_refs=cluster_fp_refs,
+            cluster_sup_vias=cluster_sup_vias,
+            segs_by_layer=segs_by_layer,
+            meander_boxes=meander_boxes,
+            hs_net_ids=hs_net_ids,
+            diff_net_ids=diff_net_ids,
+            w_se=w_se,
+            pitch_3w=pitch_3w,
+            min_clr=min_clr,
+            elastic_buffer_mm=elastic_buffer_mm,
+            xs_mm=xs_mm,
+            ys_mm=ys_mm,
+            vac_fcu=vacancy["F.Cu"],
+            vac_bcu=vacancy["B.Cu"],
+            vac_comb=vacancy_combined,
+            free_tracks_comb=free_tracks_combined,
+            routable_any=m_any,
+        )
+
     dram_x_lo = min((ic_crt_bboxes[r][0] for r in dram_refs), default=min_x + 0.25 * bw)
     dram_x_hi = max((ic_crt_bboxes[r][2] for r in dram_refs), default=min_x + 0.75 * bw)
     dram_y_lo = min((ic_crt_bboxes[r][1] for r in dram_refs), default=min_y + 0.15 * bh)
     dram_y_hi = max((ic_crt_bboxes[r][3] for r in dram_refs), default=min_y + 0.45 * bh)
-    ctrl_y_lo = ic_crt_bboxes[ctrl_ref][1] if ctrl_ref and ctrl_ref in ic_crt_bboxes else min_y + 0.65 * bh
 
     def _tag_pocket_location(cx_p: float, cy_p: float) -> str:
-        for d_l, d_r in zip(dram_refs[:-1], dram_refs[1:]):
-            if ic_crt_bboxes[d_l][2] - 1.0 <= cx_p <= ic_crt_bboxes[d_r][0] + 1.0 and dram_y_lo - 2.0 <= cy_p <= dram_y_hi + 3.0:
-                return f"INTER_DRAM_{d_l}_{d_r}"
-        if dram_y_hi <= cy_p <= ctrl_y_lo and dram_x_lo - 2.0 <= cx_p <= dram_x_hi + 2.0:
-            return "CTRL_TO_DRAM_CHANNEL"
+        for (d_a, d_b), corr in zip(zip(dram_refs[:-1], dram_refs[1:]), inter_dram_list):
+            cb0, cb1, cb2, cb3 = corr.bbox_mm
+            if corr.squeeze_axis == "X":
+                if cb0 - 1.0 <= cx_p <= cb2 + 1.0 and cb1 - 2.0 <= cy_p <= cb3 + 3.0:
+                    return f"INTER_DRAM_{d_a}_{d_b}"
+            else:
+                if cb0 - 2.5 <= cx_p <= cb2 + 2.5 and cb1 - 1.0 <= cy_p <= cb3 + 1.0:
+                    return f"INTER_DRAM_{d_a}_{d_b}"
+        if ctrl_corridor is not None:
+            cb0, cb1, cb2, cb3 = ctrl_corridor.bbox_mm
+            if cb0 - 2.0 <= cx_p <= cb2 + 2.0 and cb1 - 0.5 <= cy_p <= cb3 + 0.5:
+                return "CTRL_TO_DRAM_CHANNEL"
         if cx_p < dram_x_lo:
             return "WEST_PERIMETER"
         if cx_p > dram_x_hi:
@@ -1545,66 +1963,6 @@ def analyze_board_channel_heatmap(
             )
         )
 
-    # Directional Cutline Corridor Analyses
-    all_sig_segs = [
-        s for lyr in ("F.Cu", "B.Cu") for s in segs_by_layer[lyr] if s.net_id in hs_net_ids
-    ]
-    meander_boxes = _detect_meander_boxes(all_sig_segs)
-
-    inter_dram_list: List[CorridorVacancyAnalysis] = []
-    for d_left, d_right in zip(dram_refs[:-1], dram_refs[1:]):
-        inter_dram_list.append(
-            _analyze_x_corridor(
-                board,
-                d_left,
-                d_right,
-                ic_crt_bboxes=ic_crt_bboxes,
-                cluster_fp_refs=cluster_fp_refs,
-                cluster_sup_vias=cluster_sup_vias,
-                segs_by_layer=segs_by_layer,
-                meander_boxes=meander_boxes,
-                hs_net_ids=hs_net_ids,
-                diff_net_ids=diff_net_ids,
-                w_se=w_se,
-                pitch_3w=pitch_3w,
-                min_clr=min_clr,
-                elastic_buffer_mm=elastic_buffer_mm,
-                xs_mm=xs_mm,
-                ys_mm=ys_mm,
-                vac_fcu=vacancy["F.Cu"],
-                vac_bcu=vacancy["B.Cu"],
-                vac_comb=vacancy_combined,
-                free_tracks_comb=free_tracks_combined,
-                routable_any=m_any,
-            )
-        )
-
-    ctrl_corridor: Optional[CorridorVacancyAnalysis] = None
-    if ctrl_ref is not None and dram_refs:
-        ctrl_corridor = _analyze_y_corridor(
-            board,
-            ctrl_ref,
-            dram_refs,
-            ic_crt_bboxes=ic_crt_bboxes,
-            cluster_fp_refs=cluster_fp_refs,
-            cluster_sup_vias=cluster_sup_vias,
-            segs_by_layer=segs_by_layer,
-            meander_boxes=meander_boxes,
-            hs_net_ids=hs_net_ids,
-            diff_net_ids=diff_net_ids,
-            w_se=w_se,
-            pitch_3w=pitch_3w,
-            min_clr=min_clr,
-            elastic_buffer_mm=elastic_buffer_mm,
-            xs_mm=xs_mm,
-            ys_mm=ys_mm,
-            vac_fcu=vacancy["F.Cu"],
-            vac_bcu=vacancy["B.Cu"],
-            vac_comb=vacancy_combined,
-            free_tracks_comb=free_tracks_combined,
-            routable_any=m_any,
-        )
-
     # Middle-channel vacancy: union of inter-DRAM corridors when present, else ctrl corridor, else core window
     if inter_dram_list:
         mid_f = round(float(np.mean([c.fcu_vacancy_pct for c in inter_dram_list])), 2)
@@ -1657,13 +2015,23 @@ def analyze_board_channel_heatmap(
     ah_xy = tuple((round(float(x), 4), round(float(y), 4)) for x, y in active_hull.exterior.coords)
 
     middle_windows: List[Tuple[float, float, float, float]] = []
-    for d_left, d_right in zip(dram_refs[:-1], dram_refs[1:]):
-        lx1 = ic_crt_bboxes[d_left][2]
-        rx0 = ic_crt_bboxes[d_right][0]
-        ylo = min(ic_crt_bboxes[d_left][1], ic_crt_bboxes[d_right][1]) - 1.0
-        yhi = max(ic_crt_bboxes[d_left][3], ic_crt_bboxes[d_right][3]) + 1.5
-        if rx0 > lx1:
-            middle_windows.append((lx1 - 0.5, ylo, rx0 + 0.5, yhi))
+    for (d_a, d_b), corr in zip(zip(dram_refs[:-1], dram_refs[1:]), inter_dram_list):
+        ba = ic_crt_bboxes[d_a]
+        bb = ic_crt_bboxes[d_b]
+        if corr.squeeze_axis == "X":
+            lo_x1 = min(ba[2], bb[2])
+            hi_x0 = max(ba[0], bb[0])
+            ylo = min(ba[1], bb[1]) - 1.25
+            yhi = max(ba[3], bb[3]) + 1.25
+            if hi_x0 > lo_x1:
+                middle_windows.append((lo_x1 - 0.5, ylo, hi_x0 + 0.5, yhi))
+        else:
+            lo_y1 = min(ba[3], bb[3])
+            hi_y0 = max(ba[1], bb[1])
+            xlo = min(ba[0], bb[0]) - 1.25
+            xhi = max(ba[2], bb[2]) + 1.25
+            if hi_y0 > lo_y1:
+                middle_windows.append((xlo, lo_y1 - 0.5, xhi, hi_y0 + 0.5))
     if not middle_windows and ctrl_corridor is not None:
         middle_windows.append(ctrl_corridor.bbox_mm)
     if not middle_windows:
@@ -1683,6 +2051,8 @@ def analyze_board_channel_heatmap(
         middle_windows=middle_windows,
         w_se=w_se,
         pitch_3w=pitch_3w,
+        sample_step_mm=delaunay_step_mm,
+        nms_radius_mm=nms_radius_mm,
     )
     rungs_bcu, disp_bcu, spines_bcu = _compute_layer_gap_rungs_and_spines(
         board,
@@ -1696,6 +2066,8 @@ def analyze_board_channel_heatmap(
         middle_windows=middle_windows,
         w_se=w_se,
         pitch_3w=pitch_3w,
+        sample_step_mm=delaunay_step_mm,
+        nms_radius_mm=nms_radius_mm,
     )
 
     max_mid_fcu = max((r.fit_3w_wires for r in rungs_fcu if r.in_middle_corridor), default=0)
@@ -1856,14 +2228,26 @@ def _compute_layer_gap_rungs_and_spines(
     middle_windows: Sequence[Tuple[float, float, float, float]],
     w_se: float,
     pitch_3w: float,
-    sample_step_mm: float = 0.34,
-    nms_radius_mm: float = 1.35,
+    sample_step_mm: Optional[float] = None,
+    nms_radius_mm: Optional[float] = None,
 ) -> Tuple[
     Tuple[GapRung, ...],
     Tuple[GapRung, ...],
     Tuple[Tuple[Tuple[float, float], Tuple[float, float]], ...],
 ]:
     """Extract Delaunay antiparallel-normal perpendicular 3W gap rungs and medial-axis spines."""
+    eff_sample_step = (
+        min(0.85, max(0.35, 0.95 * pitch_3w))
+        if sample_step_mm is None
+        else float(sample_step_mm)
+    )
+    eff_nms_radius = (
+        3.2 * pitch_3w
+        if nms_radius_mm is None
+        else float(nms_radius_mm)
+    )
+    sample_step_mm = eff_sample_step
+    nms_radius_mm = eff_nms_radius
     comp_geoms: List[BaseGeometry] = []
     se_geoms: List[BaseGeometry] = []
     diff_geoms: List[BaseGeometry] = []
@@ -2003,7 +2387,8 @@ def _compute_layer_gap_rungs_and_spines(
     dy = py[j_idx] - py[i_idx]
     chord = np.hypot(dx, dy)
 
-    len_ok = (chord >= 2.0 * w_se - 1e-4) & (chord <= 22.0)
+    max_chord_mm = max(22.0, 25.0 * pitch_3w)
+    len_ok = (chord >= 2.0 * w_se - 1e-4) & (chord <= max_chord_mm)
     if not np.any(len_ok):
         return (), (), ()
 
@@ -2186,6 +2571,253 @@ def _compute_layer_gap_rungs_and_spines(
     return tuple(sorted_rungs), tuple(display_rungs), tuple(spines)
 
 
+def _compute_single_corridor_gauges(
+    board: BoardModel,
+    *,
+    corridor_id: str,
+    group_a_refs: Sequence[str],
+    group_b_refs: Sequence[str],
+    is_ctrl_corridor: bool,
+    ctrl_focus_ref: Optional[str],
+    ic_crt_bboxes: Dict[str, Tuple[float, float, float, float]],
+    cluster_fp_refs: Dict[str, Set[str]],
+    cluster_sup_vias: Dict[str, Sequence[Tuple[float, float, float]]],
+    segs_by_layer: Dict[str, List[TraceSegment]],
+    meander_boxes: Dict[Tuple[int, str], List[Tuple[float, float, float, float, float, float, Set[int]]]],
+    hs_net_ids: Set[int],
+    diff_net_ids: Set[int],
+    w_se: float,
+    pitch_3w: float,
+    min_clr: float,
+) -> Tuple[List[CorridorGaugeRung], List[int]]:
+    """Unified axis-parameterized macro inter-IC perpendicular capacity gauge ladder solver."""
+    if not group_a_refs or not group_b_refs:
+        return [], []
+
+    squeeze_axis = _select_corridor_squeeze_axis(board, group_a_refs, group_b_refs, ic_crt_bboxes)
+    is_x = squeeze_axis == "X"
+    orientation = "H" if is_x else "V"
+
+    def _to_uv_box(b: Tuple[float, float, float, float]) -> Tuple[float, float, float, float]:
+        return (b[0], b[1], b[2], b[3]) if is_x else (b[1], b[0], b[3], b[2])
+
+    def _pt_uv(x: float, y: float) -> Tuple[float, float]:
+        return (x, y) if is_x else (y, x)
+
+    mean_u_a = float(
+        np.mean([board.footprints[r].pos.x if is_x else board.footprints[r].pos.y for r in group_a_refs])
+    )
+    mean_u_b = float(
+        np.mean([board.footprints[r].pos.x if is_x else board.footprints[r].pos.y for r in group_b_refs])
+    )
+    if mean_u_a <= mean_u_b:
+        lo_refs, hi_refs = list(group_a_refs), list(group_b_refs)
+        lo_center_u, hi_center_u = mean_u_a, mean_u_b
+    else:
+        lo_refs, hi_refs = list(group_b_refs), list(group_a_refs)
+        lo_center_u, hi_center_u = mean_u_b, mean_u_a
+
+    lo_ic_uv = [_to_uv_box(ic_crt_bboxes[r]) for r in lo_refs]
+    hi_ic_uv = [_to_uv_box(ic_crt_bboxes[r]) for r in hi_refs]
+    lo_ic_u1 = max(b[2] for b in lo_ic_uv)
+    hi_ic_u0 = min(b[0] for b in hi_ic_uv)
+    min_gap_req = 0.40 if is_ctrl_corridor else 0.30
+    if hi_ic_u0 <= lo_ic_u1 + min_gap_req:
+        return [], []
+
+    v_band_lo = min(min(b[1] for b in lo_ic_uv), min(b[1] for b in hi_ic_uv))
+    v_band_hi = max(max(b[3] for b in lo_ic_uv), max(b[3] for b in hi_ic_uv))
+
+    if is_ctrl_corridor and ctrl_focus_ref is not None and ctrl_focus_ref in ic_crt_bboxes:
+        ctrl_uv = _to_uv_box(ic_crt_bboxes[ctrl_focus_ref])
+        st_lo, st_hi = ctrl_uv[1], ctrl_uv[3]
+        n_stations = 7
+        pad_narrow = 0.30
+    else:
+        st_lo, st_hi = v_band_lo, v_band_hi
+        n_stations = 6
+        pad_narrow = 0.25
+
+    if st_hi - st_lo > 2.40:
+        stations_v = np.linspace(st_lo + 1.0, st_hi - 1.0, n_stations)
+    else:
+        stations_v = np.linspace(st_lo + pad_narrow, st_hi - pad_narrow, n_stations)
+
+    lo_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
+        "F.Cu": list(lo_ic_uv),
+        "B.Cu": list(lo_ic_uv),
+    }
+    hi_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
+        "F.Cu": list(hi_ic_uv),
+        "B.Cu": list(hi_ic_uv),
+    }
+
+    for r_p in lo_refs:
+        for ref in cluster_fp_refs.get(r_p, set()):
+            if ref in lo_refs:
+                continue
+            fp_c = board.footprints[ref]
+            cpoly = _footprint_courtyard_polygon(fp_c)
+            if cpoly is not None and fp_c.layer in ("F.Cu", "B.Cu"):
+                bu0, bv0, bu1, bv1 = _to_uv_box(cpoly.bounds)
+                in_band = True if is_ctrl_corridor else (bv1 >= v_band_lo - 0.5 and bv0 <= v_band_hi + 0.5)
+                if bu1 >= lo_center_u - 0.5 and in_band:
+                    lo_obs[fp_c.layer].append((bu0, bv0, bu1, bv1))
+        for vx, vy, vr in cluster_sup_vias.get(r_p, ()):
+            vu, vv = _pt_uv(vx, vy)
+            in_band = True if is_ctrl_corridor else (vv + vr >= v_band_lo - 0.5 and vv - vr <= v_band_hi + 0.5)
+            if vu + vr >= lo_center_u - 0.5 and in_band:
+                vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
+                lo_obs["F.Cu"].append(vbox)
+                lo_obs["B.Cu"].append(vbox)
+
+    for r_p in hi_refs:
+        for ref in cluster_fp_refs.get(r_p, set()):
+            if ref in hi_refs:
+                continue
+            fp_c = board.footprints[ref]
+            cpoly = _footprint_courtyard_polygon(fp_c)
+            if cpoly is not None and fp_c.layer in ("F.Cu", "B.Cu"):
+                bu0, bv0, bu1, bv1 = _to_uv_box(cpoly.bounds)
+                in_band = True if is_ctrl_corridor else (bv1 >= v_band_lo - 0.5 and bv0 <= v_band_hi + 0.5)
+                if bu0 <= hi_center_u + 0.5 and in_band:
+                    hi_obs[fp_c.layer].append((bu0, bv0, bu1, bv1))
+        for vx, vy, vr in cluster_sup_vias.get(r_p, ()):
+            vu, vv = _pt_uv(vx, vy)
+            in_band = True if is_ctrl_corridor else (vv + vr >= v_band_lo - 0.5 and vv - vr <= v_band_hi + 0.5)
+            if vu - vr <= hi_center_u + 0.5 and in_band:
+                vbox = (vu - vr, vv - vr, vu + vr, vv + vr)
+                hi_obs["F.Cu"].append(vbox)
+                hi_obs["B.Cu"].append(vbox)
+
+    v_via_lo = (st_lo - 1.0) if is_ctrl_corridor else v_band_lo
+    v_via_hi = (st_hi + 1.0) if is_ctrl_corridor else v_band_hi
+    hs_vias_uv: List[Tuple[int, float, float, float]] = []
+    for v in board.vias:
+        if v.net_id not in hs_net_ids:
+            continue
+        vu, vv = _pt_uv(v.pos.x, v.pos.y)
+        if lo_ic_u1 < vu < hi_ic_u0 and v_via_lo <= vv <= v_via_hi:
+            hs_vias_uv.append((v.net_id, vu, vv, v.pad_mm))
+
+    parallel_meander_sids: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
+    perp_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
+    for (nid, m_lyr), mlist in meander_boxes.items():
+        if m_lyr not in ("F.Cu", "B.Cu") or nid not in hs_net_ids:
+            continue
+        for mx0, my0, mx1, my1, cdx, cdy, sids in mlist:
+            mu0, mv0, mu1, mv1 = (mx0, my0, mx1, my1) if is_x else (my0, mx0, my1, mx1)
+            cdu, cdv = (cdx, cdy) if is_x else (cdy, cdx)
+            if cdu >= 0.85 * cdv:
+                parallel_meander_sids[m_lyr].update(sids)
+            else:
+                perp_meander_boxes[m_lyr].append((nid, mu0, mv0, mu1, mv1))
+                parallel_meander_sids[m_lyr].update(sids)
+
+    corridor_gauges: List[CorridorGaugeRung] = []
+    station_spares: List[int] = []
+
+    for vk in stations_v:
+        vk_f = float(vk)
+        ul: Dict[str, float] = {}
+        uh: Dict[str, float] = {}
+        sp: Dict[str, float] = {}
+        cap_d: Dict[str, int] = {}
+        used_d: Dict[str, int] = {}
+        free_d: Dict[str, int] = {}
+
+        for lyr in ("F.Cu", "B.Cu"):
+            u_lo_vk = max(
+                (
+                    bu1
+                    for (_bu0, bv0, bu1, bv1) in lo_obs[lyr]
+                    if bv0 - 0.20 <= vk_f <= bv1 + 0.20 and bu1 <= hi_center_u
+                ),
+                default=lo_ic_u1,
+            )
+            u_hi_vk = min(
+                (
+                    bu0
+                    for (bu0, bv0, _bu1, bv1) in hi_obs[lyr]
+                    if bv0 - 0.20 <= vk_f <= bv1 + 0.20 and bu0 >= lo_center_u
+                ),
+                default=hi_ic_u0,
+            )
+            if is_ctrl_corridor:
+                u_lo_vk = max(u_lo_vk, lo_ic_u1)
+                u_hi_vk = min(u_hi_vk, hi_ic_u0)
+
+            avail = max(0.0, u_hi_vk - u_lo_vk)
+            cap_w = int(math.floor((avail + 1e-6) / pitch_3w))
+            used_mm = 0.0
+            seen_nets: Set[int] = set()
+
+            for nid, mu0, mv0, mu1, mv1 in perp_meander_boxes[lyr]:
+                if mv0 - 0.15 <= vk_f <= mv1 + 0.15 and mu1 > u_lo_vk and mu0 < u_hi_vk:
+                    u_span = min(mu1, u_hi_vk) - max(mu0, u_lo_vk)
+                    if u_span > 0.25 and nid not in seen_nets:
+                        used_mm += min(avail, u_span + pitch_3w)
+                        seen_nets.add(nid)
+
+            for s in segs_by_layer[lyr]:
+                if s.net_id not in hs_net_ids or s.net_id in seen_nets or id(s) in parallel_meander_sids[lyr]:
+                    continue
+                su0, sv0 = _pt_uv(s.start.x, s.start.y)
+                su1, sv1 = _pt_uv(s.end.x, s.end.y)
+                if vk_f < min(sv0, sv1) - 1e-6 or vk_f > max(sv0, sv1) + 1e-6 or s.length_mm <= 1e-5:
+                    continue
+                tv = abs(sv1 - sv0) / s.length_mm
+                if tv < 0.25:
+                    continue
+                dv_s = sv1 - sv0
+                t_p = 0.5 if abs(dv_s) <= 1e-6 else max(0.0, min(1.0, (vk_f - sv0) / dv_s))
+                u_cr = su0 + t_p * (su1 - su0)
+                if u_lo_vk <= u_cr <= u_hi_vk:
+                    seen_nets.add(s.net_id)
+                    base_c = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
+                    used_mm += base_c / max(tv, 0.65)
+
+            for v_nid, vu, vv, vpad in hs_vias_uv:
+                if u_lo_vk < vu < u_hi_vk and abs(vv - vk_f) <= 0.5 * vpad + min_clr and v_nid not in seen_nets:
+                    seen_nets.add(v_nid)
+                    used_mm += vpad + 2.0 * min_clr + 0.5 * w_se
+
+            used_w = min(cap_w, max(0, int(math.ceil(used_mm / pitch_3w - 1e-6))))
+            free_w = max(0, cap_w - used_w)
+            ul[lyr] = round(u_lo_vk, 4)
+            uh[lyr] = round(u_hi_vk, 4)
+            sp[lyr] = round(avail, 4)
+            cap_d[lyr] = cap_w
+            used_d[lyr] = used_w
+            free_d[lyr] = free_w
+
+        s_start = min(uh["F.Cu"], max(ul["F.Cu"], ul["B.Cu"]))
+        s_end = max(s_start, min(uh["F.Cu"], uh["B.Cu"]))
+        g_rung = CorridorGaugeRung(
+            corridor_id=corridor_id,
+            orientation=orientation,
+            station_mm=round(vk_f, 4),
+            fcu_span_start_mm=ul["F.Cu"],
+            fcu_span_end_mm=uh["F.Cu"],
+            bcu_span_start_mm=ul["B.Cu"],
+            bcu_span_end_mm=uh["B.Cu"],
+            span_start_mm=round(s_start, 4),
+            span_end_mm=round(s_end, 4),
+            span_fcu_mm=sp["F.Cu"],
+            span_bcu_mm=sp["B.Cu"],
+            cap_fcu_3w=cap_d["F.Cu"],
+            used_fcu_3w=used_d["F.Cu"],
+            free_fcu_3w=free_d["F.Cu"],
+            cap_bcu_3w=cap_d["B.Cu"],
+            used_bcu_3w=used_d["B.Cu"],
+            free_bcu_3w=free_d["B.Cu"],
+        )
+        corridor_gauges.append(g_rung)
+        station_spares.append(g_rung.free_total_3w)
+
+    return corridor_gauges, station_spares
+
+
 def _compute_corridor_gauge_rungs(
     board: BoardModel,
     *,
@@ -2193,7 +2825,7 @@ def _compute_corridor_gauge_rungs(
     dram_refs: Sequence[str],
     ic_crt_bboxes: Dict[str, Tuple[float, float, float, float]],
     cluster_fp_refs: Dict[str, Set[str]],
-    cluster_sup_vias: Dict[str, List[Tuple[float, float, float]]],
+    cluster_sup_vias: Dict[str, Sequence[Tuple[float, float, float]]],
     segs_by_layer: Dict[str, List[TraceSegment]],
     meander_boxes: Dict[Tuple[int, str], List[Tuple[float, float, float, float, float, float, Set[int]]]],
     hs_net_ids: Set[int],
@@ -2202,343 +2834,54 @@ def _compute_corridor_gauge_rungs(
     pitch_3w: float,
     min_clr: float,
 ) -> Tuple[Tuple[CorridorGaugeRung, ...], int]:
-    """Build 0-deg horizontal inter-DRAM and 90-deg vertical ctrl-to-DRAM capacity ladders."""
+    """Build auto-oriented perpendicular (H/V) inter-DRAM and ctrl-to-DRAM capacity ladders."""
     gauges: List[CorridorGaugeRung] = []
     dram_station_spares: List[int] = []
 
-    horiz_meander_sids: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
-    vert_meander_boxes: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
-    vert_meander_sids_y: Dict[str, Set[int]] = {"F.Cu": set(), "B.Cu": set()}
-    horiz_meander_boxes_y: Dict[str, List[Tuple[int, float, float, float, float]]] = {"F.Cu": [], "B.Cu": []}
+    for d_a, d_b in zip(dram_refs[:-1], dram_refs[1:]):
+        g_ab, sp_ab = _compute_single_corridor_gauges(
+            board,
+            corridor_id=f"{d_a}<->{d_b}",
+            group_a_refs=(d_a,),
+            group_b_refs=(d_b,),
+            is_ctrl_corridor=False,
+            ctrl_focus_ref=None,
+            ic_crt_bboxes=ic_crt_bboxes,
+            cluster_fp_refs=cluster_fp_refs,
+            cluster_sup_vias=cluster_sup_vias,
+            segs_by_layer=segs_by_layer,
+            meander_boxes=meander_boxes,
+            hs_net_ids=hs_net_ids,
+            diff_net_ids=diff_net_ids,
+            w_se=w_se,
+            pitch_3w=pitch_3w,
+            min_clr=min_clr,
+        )
+        gauges.extend(g_ab)
+        dram_station_spares.extend(sp_ab)
 
-    for (nid, m_lyr), mlist in meander_boxes.items():
-        if m_lyr not in ("F.Cu", "B.Cu") or nid not in hs_net_ids:
-            continue
-        for mx0, my0, mx1, my1, cdx, cdy, sids in mlist:
-            if cdx >= 0.85 * cdy:
-                horiz_meander_sids[m_lyr].update(sids)
-            else:
-                vert_meander_boxes[m_lyr].append((nid, mx0, my0, mx1, my1))
-                horiz_meander_sids[m_lyr].update(sids)
-            if cdy >= 0.85 * cdx:
-                vert_meander_sids_y[m_lyr].update(sids)
-            else:
-                horiz_meander_boxes_y[m_lyr].append((nid, mx0, my0, mx1, my1))
-                vert_meander_sids_y[m_lyr].update(sids)
-
-    # 1. Horizontal 0-deg gauges across each inter-DRAM corridor (6 evenly spaced y_k stations)
-    for left_ref, right_ref in zip(dram_refs[:-1], dram_refs[1:]):
-        l_fp = board.footprints[left_ref]
-        r_fp = board.footprints[right_ref]
-        lx0, ly0, lx1, ly1 = ic_crt_bboxes[left_ref]
-        rx0, ry0, rx1, ry1 = ic_crt_bboxes[right_ref]
-        if rx0 <= lx1 + 0.30:
-            continue
-
-        y_top = min(ly0, ry0)
-        y_bot = max(ly1, ry1)
-        if y_bot - y_top > 2.40:
-            stations_y = np.linspace(y_top + 1.0, y_bot - 1.0, 6)
-        else:
-            stations_y = np.linspace(y_top + 0.25, y_bot - 0.25, 6)
-
-        l_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
-            "F.Cu": [(lx0, ly0, lx1, ly1)],
-            "B.Cu": [(lx0, ly0, lx1, ly1)],
-        }
-        r_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
-            "F.Cu": [(rx0, ry0, rx1, ry1)],
-            "B.Cu": [(rx0, ry0, rx1, ry1)],
-        }
-        for ref in cluster_fp_refs.get(left_ref, set()):
-            fp_c = board.footprints[ref]
-            cpoly = _footprint_courtyard_polygon(fp_c)
-            if cpoly is not None:
-                bx0, by0, bx1, by1 = cpoly.bounds
-                if bx1 >= l_fp.pos.x - 0.5 and by1 >= y_top - 0.5 and by0 <= y_bot + 0.5:
-                    if fp_c.layer in ("F.Cu", "B.Cu"):
-                        l_obs[fp_c.layer].append((bx0, by0, bx1, by1))
-        for vx, vy, vr in cluster_sup_vias.get(left_ref, ()):
-            if vx + vr >= l_fp.pos.x - 0.5 and vy + vr >= y_top - 0.5 and vy - vr <= y_bot + 0.5:
-                vbox = (vx - vr, vy - vr, vx + vr, vy + vr)
-                l_obs["F.Cu"].append(vbox)
-                l_obs["B.Cu"].append(vbox)
-
-        for ref in cluster_fp_refs.get(right_ref, set()):
-            fp_c = board.footprints[ref]
-            cpoly = _footprint_courtyard_polygon(fp_c)
-            if cpoly is not None:
-                bx0, by0, bx1, by1 = cpoly.bounds
-                if bx0 <= r_fp.pos.x + 0.5 and by1 >= y_top - 0.5 and by0 <= y_bot + 0.5:
-                    if fp_c.layer in ("F.Cu", "B.Cu"):
-                        r_obs[fp_c.layer].append((bx0, by0, bx1, by1))
-        for vx, vy, vr in cluster_sup_vias.get(right_ref, ()):
-            if vx - vr <= r_fp.pos.x + 0.5 and vy + vr >= y_top - 0.5 and vy - vr <= y_bot + 0.5:
-                vbox = (vx - vr, vy - vr, vx + vr, vy + vr)
-                r_obs["F.Cu"].append(vbox)
-                r_obs["B.Cu"].append(vbox)
-
-        hs_vias_corr = [
-            v
-            for v in board.vias
-            if v.net_id in hs_net_ids and lx1 < v.pos.x < rx0 and y_top <= v.pos.y <= y_bot
-        ]
-
-        for yk in stations_y:
-            yk_f = float(yk)
-            xl: Dict[str, float] = {}
-            xr: Dict[str, float] = {}
-            sp: Dict[str, float] = {}
-            cap_d: Dict[str, int] = {}
-            used_d: Dict[str, int] = {}
-            free_d: Dict[str, int] = {}
-
-            for lyr in ("F.Cu", "B.Cu"):
-                x_left_yk = max(
-                    (
-                        bx1
-                        for (_bx0, by0, bx1, by1) in l_obs[lyr]
-                        if by0 - 0.20 <= yk_f <= by1 + 0.20 and bx1 <= r_fp.pos.x
-                    ),
-                    default=lx1,
-                )
-                x_right_yk = min(
-                    (
-                        bx0
-                        for (bx0, by0, _bx1, by1) in r_obs[lyr]
-                        if by0 - 0.20 <= yk_f <= by1 + 0.20 and bx0 >= l_fp.pos.x
-                    ),
-                    default=rx0,
-                )
-                avail = max(0.0, x_right_yk - x_left_yk)
-                cap_w = int(math.floor((avail + 1e-6) / pitch_3w))
-                used_mm = 0.0
-                seen_nets: Set[int] = set()
-
-                for nid, mx0, my0, mx1, my1 in vert_meander_boxes[lyr]:
-                    if my0 - 0.15 <= yk_f <= my1 + 0.15 and mx1 > x_left_yk and mx0 < x_right_yk:
-                        x_span = min(mx1, x_right_yk) - max(mx0, x_left_yk)
-                        if x_span > 0.25 and nid not in seen_nets:
-                            used_mm += min(avail, x_span + pitch_3w)
-                            seen_nets.add(nid)
-
-                for s in segs_by_layer[lyr]:
-                    if s.net_id not in hs_net_ids or s.net_id in seen_nets or id(s) in horiz_meander_sids[lyr]:
-                        continue
-                    sy0, sy1 = min(s.start.y, s.end.y), max(s.start.y, s.end.y)
-                    if yk_f < sy0 - 1e-6 or yk_f > sy1 + 1e-6 or s.length_mm <= 1e-5:
-                        continue
-                    ty = abs(s.end.y - s.start.y) / s.length_mm
-                    if ty < 0.25:
-                        continue
-                    dy_s = s.end.y - s.start.y
-                    t_p = 0.5 if abs(dy_s) <= 1e-6 else max(0.0, min(1.0, (yk_f - s.start.y) / dy_s))
-                    x_cr = s.start.x + t_p * (s.end.x - s.start.x)
-                    if x_left_yk <= x_cr <= x_right_yk:
-                        seen_nets.add(s.net_id)
-                        base_c = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
-                        used_mm += base_c / max(ty, 0.65)
-
-                for v in hs_vias_corr:
-                    if (
-                        x_left_yk < v.pos.x < x_right_yk
-                        and abs(v.pos.y - yk_f) <= 0.5 * v.pad_mm + min_clr
-                        and v.net_id not in seen_nets
-                    ):
-                        seen_nets.add(v.net_id)
-                        used_mm += v.pad_mm + 2.0 * min_clr + 0.5 * w_se
-
-                used_w = min(cap_w, max(0, int(math.ceil(used_mm / pitch_3w - 1e-6))))
-                free_w = max(0, cap_w - used_w)
-                xl[lyr] = round(x_left_yk, 4)
-                xr[lyr] = round(x_right_yk, 4)
-                sp[lyr] = round(avail, 4)
-                cap_d[lyr] = cap_w
-                used_d[lyr] = used_w
-                free_d[lyr] = free_w
-
-            s_start = min(xr["F.Cu"], max(xl["F.Cu"], xl["B.Cu"]))
-            s_end = max(s_start, min(xr["F.Cu"], xr["B.Cu"]))
-            g_rung = CorridorGaugeRung(
-                corridor_id=f"{left_ref}<->{right_ref}",
-                orientation="H",
-                station_mm=round(yk_f, 4),
-                fcu_span_start_mm=xl["F.Cu"],
-                fcu_span_end_mm=xr["F.Cu"],
-                bcu_span_start_mm=xl["B.Cu"],
-                bcu_span_end_mm=xr["B.Cu"],
-                span_start_mm=round(s_start, 4),
-                span_end_mm=round(s_end, 4),
-                span_fcu_mm=sp["F.Cu"],
-                span_bcu_mm=sp["B.Cu"],
-                cap_fcu_3w=cap_d["F.Cu"],
-                used_fcu_3w=used_d["F.Cu"],
-                free_fcu_3w=free_d["F.Cu"],
-                cap_bcu_3w=cap_d["B.Cu"],
-                used_bcu_3w=used_d["B.Cu"],
-                free_bcu_3w=free_d["B.Cu"],
-            )
-            gauges.append(g_rung)
-            dram_station_spares.append(g_rung.free_total_3w)
-
-    # 2. Vertical 90-deg gauges across U1<->DRAM_ROW (7 evenly spaced x_k stations across U1 X-span)
     ctrl_station_spares: List[int] = []
     if ctrl_ref is not None and dram_refs:
-        ctrl_fp = board.footprints[ctrl_ref]
-        cx0, cy0, cx1, cy1 = ic_crt_bboxes[ctrl_ref]
-        dram_boxes = [ic_crt_bboxes[r] for r in dram_refs]
-        mean_dram_y = float(np.mean([board.footprints[r].pos.y for r in dram_refs]))
-        ctrl_is_south = ctrl_fp.pos.y >= mean_dram_y
-        top_ic_y1 = max(b[3] for b in dram_boxes) if ctrl_is_south else cy1
-        bot_ic_y0 = cy0 if ctrl_is_south else min(b[1] for b in dram_boxes)
-
-        if bot_ic_y0 > top_ic_y1 + 0.40:
-            if cx1 - cx0 > 2.40:
-                stations_x = np.linspace(cx0 + 1.0, cx1 - 1.0, 7)
-            else:
-                stations_x = np.linspace(cx0 + 0.30, cx1 - 0.30, 7)
-
-            top_refs = dram_refs if ctrl_is_south else [ctrl_ref]
-            bot_refs = [ctrl_ref] if ctrl_is_south else dram_refs
-            top_cy = float(np.mean([board.footprints[r].pos.y for r in top_refs]))
-            bot_cy = float(np.mean([board.footprints[r].pos.y for r in bot_refs]))
-
-            t_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
-                "F.Cu": [ic_crt_bboxes[r] for r in top_refs],
-                "B.Cu": [ic_crt_bboxes[r] for r in top_refs],
-            }
-            b_obs: Dict[str, List[Tuple[float, float, float, float]]] = {
-                "F.Cu": [ic_crt_bboxes[r] for r in bot_refs],
-                "B.Cu": [ic_crt_bboxes[r] for r in bot_refs],
-            }
-            for r_p in top_refs:
-                for ref in cluster_fp_refs.get(r_p, set()):
-                    fp_c = board.footprints[ref]
-                    cpoly = _footprint_courtyard_polygon(fp_c)
-                    if cpoly is not None and cpoly.bounds[3] >= top_cy - 0.5 and fp_c.layer in ("F.Cu", "B.Cu"):
-                        t_obs[fp_c.layer].append(cpoly.bounds)
-                for vx, vy, vr in cluster_sup_vias.get(r_p, ()):
-                    if vy + vr >= top_cy - 0.5:
-                        vbox = (vx - vr, vy - vr, vx + vr, vy + vr)
-                        t_obs["F.Cu"].append(vbox)
-                        t_obs["B.Cu"].append(vbox)
-
-            for r_p in bot_refs:
-                for ref in cluster_fp_refs.get(r_p, set()):
-                    fp_c = board.footprints[ref]
-                    cpoly = _footprint_courtyard_polygon(fp_c)
-                    if cpoly is not None and cpoly.bounds[1] <= bot_cy + 0.5 and fp_c.layer in ("F.Cu", "B.Cu"):
-                        b_obs[fp_c.layer].append(cpoly.bounds)
-                for vx, vy, vr in cluster_sup_vias.get(r_p, ()):
-                    if vy - vr <= bot_cy + 0.5:
-                        vbox = (vx - vr, vy - vr, vx + vr, vy + vr)
-                        b_obs["F.Cu"].append(vbox)
-                        b_obs["B.Cu"].append(vbox)
-
-            hs_vias_y = [
-                v
-                for v in board.vias
-                if v.net_id in hs_net_ids and cx0 - 1.0 <= v.pos.x <= cx1 + 1.0 and top_ic_y1 < v.pos.y < bot_ic_y0
-            ]
-
-            for xk in stations_x:
-                xk_f = float(xk)
-                yt: Dict[str, float] = {}
-                yb: Dict[str, float] = {}
-                sp_y: Dict[str, float] = {}
-                cap_y: Dict[str, int] = {}
-                used_y: Dict[str, int] = {}
-                free_y: Dict[str, int] = {}
-
-                for lyr in ("F.Cu", "B.Cu"):
-                    y_top_xk = max(
-                        (
-                            by1
-                            for (bx0, _by0, bx1, by1) in t_obs[lyr]
-                            if bx0 - 0.20 <= xk_f <= bx1 + 0.20 and by1 <= bot_cy
-                        ),
-                        default=top_ic_y1,
-                    )
-                    y_top_xk = max(y_top_xk, top_ic_y1)
-                    y_bot_xk = min(
-                        (
-                            by0
-                            for (bx0, by0, bx1, _by1) in b_obs[lyr]
-                            if bx0 - 0.20 <= xk_f <= bx1 + 0.20 and by0 >= top_cy
-                        ),
-                        default=bot_ic_y0,
-                    )
-                    y_bot_xk = min(y_bot_xk, bot_ic_y0)
-                    avail = max(0.0, y_bot_xk - y_top_xk)
-                    cap_w = int(math.floor((avail + 1e-6) / pitch_3w))
-                    used_mm = 0.0
-                    seen_nets_y: Set[int] = set()
-
-                    for nid, mx0, my0, mx1, my1 in horiz_meander_boxes_y[lyr]:
-                        if mx0 - 0.15 <= xk_f <= mx1 + 0.15 and my1 > y_top_xk and my0 < y_bot_xk:
-                            y_span = min(my1, y_bot_xk) - max(my0, y_top_xk)
-                            if y_span > 0.25 and nid not in seen_nets_y:
-                                used_mm += min(avail, y_span + pitch_3w)
-                                seen_nets_y.add(nid)
-
-                    for s in segs_by_layer[lyr]:
-                        if s.net_id not in hs_net_ids or s.net_id in seen_nets_y or id(s) in vert_meander_sids_y[lyr]:
-                            continue
-                        sx0, sx1 = min(s.start.x, s.end.x), max(s.start.x, s.end.x)
-                        if xk_f < sx0 - 1e-6 or xk_f > sx1 + 1e-6 or s.length_mm <= 1e-5:
-                            continue
-                        tx = abs(s.end.x - s.start.x) / s.length_mm
-                        if tx < 0.25:
-                            continue
-                        dx_s = s.end.x - s.start.x
-                        t_p = 0.5 if abs(dx_s) <= 1e-6 else max(0.0, min(1.0, (xk_f - s.start.x) / dx_s))
-                        y_cr = s.start.y + t_p * (s.end.y - s.start.y)
-                        if y_top_xk <= y_cr <= y_bot_xk:
-                            seen_nets_y.add(s.net_id)
-                            base_c = (2.5 * w_se) if s.net_id in diff_net_ids else pitch_3w
-                            used_mm += base_c / max(tx, 0.65)
-
-                    for v in hs_vias_y:
-                        if (
-                            y_top_xk < v.pos.y < y_bot_xk
-                            and abs(v.pos.x - xk_f) <= 0.5 * v.pad_mm + min_clr
-                            and v.net_id not in seen_nets_y
-                        ):
-                            seen_nets_y.add(v.net_id)
-                            used_mm += v.pad_mm + 2.0 * min_clr + 0.5 * w_se
-
-                    used_w = min(cap_w, max(0, int(math.ceil(used_mm / pitch_3w - 1e-6))))
-                    free_w = max(0, cap_w - used_w)
-                    yt[lyr] = round(y_top_xk, 4)
-                    yb[lyr] = round(y_bot_xk, 4)
-                    sp_y[lyr] = round(avail, 4)
-                    cap_y[lyr] = cap_w
-                    used_y[lyr] = used_w
-                    free_y[lyr] = free_w
-
-                s_start = min(yb["F.Cu"], max(yt["F.Cu"], yt["B.Cu"]))
-                s_end = max(s_start, min(yb["F.Cu"], yb["B.Cu"]))
-                g_rung = CorridorGaugeRung(
-                    corridor_id=f"{ctrl_ref}<->DRAM_ROW",
-                    orientation="V",
-                    station_mm=round(xk_f, 4),
-                    fcu_span_start_mm=yt["F.Cu"],
-                    fcu_span_end_mm=yb["F.Cu"],
-                    bcu_span_start_mm=yt["B.Cu"],
-                    bcu_span_end_mm=yb["B.Cu"],
-                    span_start_mm=round(s_start, 4),
-                    span_end_mm=round(s_end, 4),
-                    span_fcu_mm=sp_y["F.Cu"],
-                    span_bcu_mm=sp_y["B.Cu"],
-                    cap_fcu_3w=cap_y["F.Cu"],
-                    used_fcu_3w=used_y["F.Cu"],
-                    free_fcu_3w=free_y["F.Cu"],
-                    cap_bcu_3w=cap_y["B.Cu"],
-                    used_bcu_3w=used_y["B.Cu"],
-                    free_bcu_3w=free_y["B.Cu"],
-                )
-                gauges.append(g_rung)
-                ctrl_station_spares.append(g_rung.free_total_3w)
+        g_ctrl, sp_ctrl = _compute_single_corridor_gauges(
+            board,
+            corridor_id=f"{ctrl_ref}<->DRAM_ROW",
+            group_a_refs=(ctrl_ref,),
+            group_b_refs=tuple(dram_refs),
+            is_ctrl_corridor=True,
+            ctrl_focus_ref=ctrl_ref,
+            ic_crt_bboxes=ic_crt_bboxes,
+            cluster_fp_refs=cluster_fp_refs,
+            cluster_sup_vias=cluster_sup_vias,
+            segs_by_layer=segs_by_layer,
+            meander_boxes=meander_boxes,
+            hs_net_ids=hs_net_ids,
+            diff_net_ids=diff_net_ids,
+            w_se=w_se,
+            pitch_3w=pitch_3w,
+            min_clr=min_clr,
+        )
+        gauges.extend(g_ctrl)
+        ctrl_station_spares.extend(sp_ctrl)
 
     ref_spares = dram_station_spares if dram_station_spares else ctrl_station_spares
     p15_spare = int(math.floor(float(np.percentile(ref_spares, 15)))) if ref_spares else 0
@@ -2550,6 +2893,8 @@ __all__ = [
     "VERDICT_MODERATE_SLACK",
     "VERDICT_BALANCED",
     "VERDICT_CONGESTED",
+    "ICClusterDiscovery",
+    "discover_ic_roles_and_clusters",
     "GapRung",
     "CorridorGaugeRung",
     "VacantRegion",

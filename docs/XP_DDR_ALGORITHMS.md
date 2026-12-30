@@ -211,3 +211,35 @@ To push high-speed DDR3L layout quality simultaneously across **2D-EM impedance,
 | **2D-EM Multi-Aggressor `NEXT` (`3313`)** | `9.75–17.61%` | **Down to `5.005%`** (`t_topology`), `6.00–6.79%` on compact boards |
 | **GND Return-Path Coverage** | `31.73–66.97%` | **Up to `96.63%`** (`multidrop`), `79.15–96.63%` across `3313` |
 | **Zynq-7020 Area / Placement Density** | `4608 mm²` (`16.17%`, `PD 35.788`) | **`1849 mm²` (`40.29%`, `PD 54.161` at `43×43 mm`, `-59.9%` area)** |
+
+---
+
+## 6. Universal Arbitrary-Layout Generalization & Deterministic Self-Calibration
+
+Every stage of `--engine xp` and the 4D evaluation suite operates **100% invariant to designator naming, hierarchical net paths, board rotation (`0°/90°/180°/270°`), non-zero `Edge.Cuts` coordinate origins, and DRAM count (`1..N` DRAMs)** with **zero per-layout hyperparameter tuning**:
+
+### 6.1 Connectivity-Driven IC, Cluster & JEDEC Net Discovery
+
+1. **Hierarchical JEDEC Signal Classification (`io/kicad_reader.py:classify_ddr_nets`)**:
+   - Strips arbitrary schematic sheet prefixes (`/MEM/DQ0`, `/DDR3_BANK/DQS2_P`) and bus prefixes (`DDR_`, `DDR3_`, `MEM_`, `M_`), classifying `DQ`, `DQS` (`_P/_N`, `+`/`-`, `_T/_C`), `CK/CLK`, `DM/DQM`, `A/ADDR/BA/BG/RAS/CAS/WE/CS/CKE/ODT`, and `DRST/RESET/RST` while auto-pairing differential nets and binding each `ByteLaneSpec.dram_ref` from actual pad connectivity.
+2. **Dynamic Controller, 2D DRAM Chain & VTT Passive Resolution (`topology/base.py`, `eval/channel_heatmap.py`)**:
+   - `resolve_source_ref(board, config=None)` and `discover_ic_roles_and_clusters(board, hs_net_ids=None) -> ICClusterDiscovery` identify the controller IC (`ctrl_ref`, e.g., `SOC_CTRL`) vs. DRAM ICs (`dram_refs`, e.g., `MEM_NORTH`, `MEM_SOUTH`) strictly from HS DDR net degree, BGA ball grid geometry, and pad count — zero `"U1"` or `startswith("U")` assumptions.
+   - `resolve_dram_order(board, config=None)` orders `1..N` DRAMs along a 2D nearest-neighbor chain from the DRAM nearest `ctrl_ref` with VTT termination end-of-chain tie-breaking.
+   - `is_vtt_termination_passive(...)` detects discrete (`0402`) or array (`<= 10` pads) termination passives tied to `VTT`/`POWER`/`GND` regardless of reference prefix (`RN_TERM*`, `R_VTT*`, etc.), while keeping `GND`-only reset pull-downs as auxiliary passives.
+
+### 6.2 Orientation-Invariant Perpendicular `3W` Calipers & `K`-Cluster Placement Compaction
+
+1. **Axis-Parameterized `(u, v)` Channel Calipers (`eval/channel_heatmap.py:analyze_board_channel_heatmap`)**:
+   - Unifies horizontal and vertical corridor cutlines and `CorridorGaugeRung` ladders into a single 2D vector solver that automatically selects `squeeze_axis = "X" | "Y"` (`orientation = "H" | "V"`) per IC pair (`4`-decimal invariance under `90°`/`180°` rotations + arbitrary `(dx, dy)` shifts, plus mixed `{"X", "Y"}` axes on `2×2` DRAM grids).
+   - When `grid_mm`, `elastic_buffer_mm`, and `sigma_mm` are omitted (`None`), all spatial scales auto-derive from `pitch_3w = 3 * w_se` (`grid_mm = clamp(0.476 * pitch_3w, 0.15, 0.35)`, `elastic_buffer_mm = 3.81 * pitch_3w`, `sigma_mm = 2.14 * pitch_3w`).
+2. **Universal `K`-Cluster Compactor (`xp/placement_compactor.py:compact_placement_universal`)**:
+   - `compact_placement_universal(source_pcb, output_pcb, *, routed_reference_pcb=None, target_dims_mm=None, safety_tracks_3w=3.8, edge_clearance_mm=0.65, zone_edge_clearance_mm=0.50, run_drc=False) -> UniversalCompactionResult` partitions `K` rigid IC clusters (`1` controller + `1..N` DRAMs) with netlist-affinity passive/via/local-zone binding, decomposes and re-routes all cross-cluster non-HS copper trunks via an 8-dir `45°` Prim-A* Steiner router, solves non-overlapping 2D translations (`0.0000 mm²` courtyard overlap, `0` KiCad 10 DRC errors), and normalizes `Edge.Cuts` and copper zones to `(0, 0)..(W, H)`.
+
+### 6.3 Universal Coupled Diff-Pair Backbones, 2D-Vector Native C++17 Core & `auto_calibrate`
+
+1. **Universal `DQS` & `CK` Coupled Backbone Synthesizer (`xp/diff_pair_backbone.py`)**:
+   - Preserves the fast South-of-2-DRAM Zynq-7020 coupled scaffold when geometrically applicable and verified collision-free, and automatically dispatches `_build_universal_dqs_pair_scaffold` / `_build_universal_ck_pair_scaffold` for `1-DRAM`, `4-DRAM`, and `90°/180°/270°` North/East/West controller placements (8-dir target-oriented paired dogbones, dual-leg centerline octilinear A* at `step = max(0.25, 0.5 * c2c)`, `>= 135°` chamfering, bilateral trombone bay probing, and localized `45°` phase trim closing `|L_P - L_N| <= 0.020..0.030 mm`).
+2. **2D-Vector & Non-Zero-Origin Native Octilinear Core (`native_octilinear.cpp`, `native_router.py`, `post_optimize.py`)**:
+   - Translates arbitrary `board.outline.bounds` `(minx, miny)` origins losslessly into local `0..W, 0..H` grid coordinates and back; scales BGA neckdown collars from `~1.4 * bga_pitch_mm`; projects fly-by monotonicity onto the 2D unit chain vector $\hat{d}$ across `pins[1..K]`; and places 2D-vector $(\hat{t}, \hat{n})$ Steiner hubs.
+3. **Deterministic Pre-Route Self-Calibration (`pipeline_v2.py:XPPipelineOptions(auto_calibrate=True)`)**:
+   - Derives `open_r2` directly from `(w_se + 2 * min_clr) / 0.10` (`6` on `3313`, `16` on `7628`), measures the pre-route `3W` channel capacity ratio $\kappa$ via `analyze_board_channel_heatmap`, and selects `(spread, via_cost)` + multi-regime deterministic retry schedules automatically across `1-DRAM` (`49` nets), `2-DRAM` (`71` nets, `0°/90°/180°` + renamed), and `4-DRAM` (`115` nets) layouts (`tests/test_universal_arbitrary_layouts.py`; `335` total automated repository tests).

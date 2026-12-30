@@ -2,19 +2,33 @@
 
 from __future__ import annotations
 
+import copy
+import math
+import shutil
 from pathlib import Path
+from typing import Callable, Optional, Tuple
 
 import pytest
+from sexpdata import Symbol
 
 from ddr_router.eval.placement_density import evaluate_placement_density
-from ddr_router.io.kicad_reader import read_kicad_pcb
-from ddr_router.io.sexp_codec import find_all_children, find_child, loads_sexp
+from ddr_router.io.kicad_reader import _as_float, _as_str, read_kicad_pcb
+from ddr_router.io.sexp_codec import (
+    SexpList,
+    dumps_sexp,
+    find_all_children,
+    find_child,
+    loads_sexp,
+    symbol_name,
+)
 from ddr_router.verify.kicad_drc import find_kicad_cli, run_kicad_drc
 from ddr_router.xp.placement_compactor import (
     DEFAULT_COMPACT_PRESETS,
     U1_CLUSTER_REFS,
     U2_CLUSTER_REFS,
     U3_CLUSTER_REFS,
+    UniversalCompactionResult,
+    compact_placement_universal,
     compact_zynq7020_placement,
     compute_elastic_channel_demand,
     solve_elastic_compact_offsets,
@@ -22,6 +36,9 @@ from ddr_router.xp.placement_compactor import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_PCB = REPO_ROOT / "examples" / "zynq7020_ddr3_unrouted.kicad_pcb"
+ROUTED_ZYNQ_FLYBY_PCB = REPO_ROOT / "examples" / "zynq7020_ddr3_routed_flyby.kicad_pcb"
+KINTEX7_UNROUTED_PCB = REPO_ROOT / "examples" / "kintex7_7k325t_4x_ddr3_unrouted.kicad_pcb"
+KINTEX7_ROUTED_FLYBY_PCB = REPO_ROOT / "examples" / "kintex7_7k325t_4x_ddr3_routed_flyby.kicad_pcb"
 COMPACT_DIR = REPO_ROOT / "examples" / "compact_zynq7020"
 
 
@@ -275,4 +292,373 @@ def test_compact_zynq7020_from_heatmap_integration(tmp_path: Path) -> None:
     if _has_kicad_cli():
         assert res.drc_errors == 0
         assert res.drc_unconnected == 125
+
+
+# ---------------------------------------------------------------------------
+# Universal K-Cluster Arbitrary-Axis Placement Compactor Tests
+# ---------------------------------------------------------------------------
+
+
+def _rotate_and_rename_pcb(
+    src_pcb: Path,
+    dst_pcb: Path,
+    *,
+    rot_deg: float = 90.0,
+    shift_xy: Tuple[float, float] = (17.3, 23.7),
+    ref_fn: Optional[Callable[[str], str]] = None,
+    net_fn: Optional[Callable[[str], str]] = None,
+) -> Path:
+    """Losslessly rotate, shift, and rename a KiCad 10 PCB for arbitrary-layout compaction tests."""
+    ast = copy.deepcopy(loads_sexp(src_pcb.read_text(encoding="utf-8")))
+    rad = math.radians(rot_deg)
+    cos_t, sin_t = math.cos(rad), math.sin(rad)
+
+    def _rot(x: float, y: float) -> Tuple[float, float]:
+        return (x * cos_t + y * sin_t, -x * sin_t + y * cos_t)
+
+    edge_pts = []
+    for rnode in find_all_children(ast, "gr_rect"):
+        lyr = find_child(rnode, "layer")
+        if lyr and _as_str(lyr[1]) == "Edge.Cuts":
+            s, e = find_child(rnode, "start"), find_child(rnode, "end")
+            if s and e:
+                x0, y0, x1, y1 = _as_float(s[1]), _as_float(s[2]), _as_float(e[1]), _as_float(e[2])
+                edge_pts.extend([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+
+    rot_edge = [_rot(px, py) for px, py in edge_pts]
+    ox = shift_xy[0] - (min(p[0] for p in rot_edge) if rot_edge else 0.0)
+    oy = shift_xy[1] - (min(p[1] for p in rot_edge) if rot_edge else 0.0)
+
+    def _mxy(x: float, y: float) -> Tuple[float, float]:
+        rx, ry = _rot(x, y)
+        return (round(rx + ox, 6), round(ry + oy, 6))
+
+    def _rot_at(at_node: Optional[SexpList]) -> None:
+        if not at_node or len(at_node) < 3:
+            return
+        has_ang = len(at_node) >= 4 and isinstance(at_node[3], (int, float))
+        nd = round(((float(at_node[3]) if has_ang else 0.0) + rot_deg) % 360.0, 6)
+        if abs(nd - 360.0) < 1e-6:
+            nd = 0.0
+        if has_ang:
+            at_node[3] = nd
+        elif abs(nd) > 1e-6:
+            at_node.insert(3, nd)
+
+    for node in ast[1:]:
+        if not isinstance(node, list) or not node:
+            continue
+        tag = symbol_name(node[0])
+        if tag == "net" and len(node) >= 3 and net_fn is not None:
+            old_n = _as_str(node[2])
+            node[2] = net_fn(old_n) if old_n else ""
+        elif tag == "gr_rect":
+            s, e = find_child(node, "start"), find_child(node, "end")
+            if s and e:
+                cs = [
+                    _mxy(_as_float(s[1]), _as_float(s[2])),
+                    _mxy(_as_float(e[1]), _as_float(s[2])),
+                    _mxy(_as_float(e[1]), _as_float(e[2])),
+                    _mxy(_as_float(s[1]), _as_float(e[2])),
+                ]
+                s[1], s[2] = min(p[0] for p in cs), min(p[1] for p in cs)
+                e[1], e[2] = max(p[0] for p in cs), max(p[1] for p in cs)
+        elif tag in ("segment", "gr_line"):
+            for key in ("start", "end"):
+                c = find_child(node, key)
+                if c and len(c) >= 3:
+                    c[1], c[2] = _mxy(_as_float(c[1]), _as_float(c[2]))
+        elif tag in ("arc", "gr_arc"):
+            for key in ("start", "mid", "end"):
+                c = find_child(node, key)
+                if c and len(c) >= 3:
+                    c[1], c[2] = _mxy(_as_float(c[1]), _as_float(c[2]))
+        elif tag == "via":
+            at = find_child(node, "at")
+            if at and len(at) >= 3:
+                at[1], at[2] = _mxy(_as_float(at[1]), _as_float(at[2]))
+        elif tag == "zone":
+            nn = find_child(node, "net_name")
+            if nn and len(nn) >= 2 and net_fn is not None:
+                old_nn = _as_str(nn[1])
+                nn[1] = net_fn(old_nn) if old_nn else ""
+            for sub in node[1:]:
+                if isinstance(sub, list) and sub and symbol_name(sub[0]) in ("polygon", "filled_polygon"):
+                    pts = find_child(sub, "pts")
+                    if pts:
+                        for xy in pts[1:]:
+                            if isinstance(xy, list) and xy and symbol_name(xy[0]) == "xy" and len(xy) >= 3:
+                                xy[1], xy[2] = _mxy(_as_float(xy[1]), _as_float(xy[2]))
+        elif tag == "footprint":
+            at = find_child(node, "at")
+            if at and len(at) >= 3:
+                at[1], at[2] = _mxy(_as_float(at[1]), _as_float(at[2]))
+                _rot_at(at)
+            for sub in node[1:]:
+                if not isinstance(sub, list) or not sub:
+                    continue
+                stag = symbol_name(sub[0])
+                if stag == "property" and len(sub) >= 3 and _as_str(sub[1]) == "Reference" and ref_fn is not None:
+                    sub[2] = ref_fn(_as_str(sub[2]))
+                elif stag == "fp_text" and len(sub) >= 3 and _as_str(sub[1]) == "reference" and ref_fn is not None:
+                    sub[2] = ref_fn(_as_str(sub[2]))
+                if stag in ("pad", "property", "fp_text"):
+                    _rot_at(find_child(sub, "at"))
+                if stag == "pad" and net_fn is not None:
+                    pnet = find_child(sub, "net")
+                    if pnet and len(pnet) >= 3:
+                        old_pn = _as_str(pnet[2])
+                        pnet[2] = net_fn(old_pn) if old_pn else ""
+
+    dst_pcb.parent.mkdir(parents=True, exist_ok=True)
+    dst_pcb.write_text(dumps_sexp(ast) + "\n", encoding="utf-8")
+    pro = src_pcb.with_suffix(".kicad_pro")
+    if pro.exists():
+        shutil.copy2(pro, dst_pcb.with_suffix(".kicad_pro"))
+    return dst_pcb
+
+
+def test_universal_compactor_zynq7020_netlist_heatmap_and_target_dims(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="in place"):
+        compact_placement_universal(SOURCE_PCB, SOURCE_PCB)
+
+    # 1. Unrouted netlist-demand mode
+    out_netlist = tmp_path / "zynq_univ_netlist.kicad_pcb"
+    res_nl = compact_placement_universal(SOURCE_PCB, out_netlist, run_drc=False)
+    assert isinstance(res_nl, UniversalCompactionResult)
+    assert res_nl.compaction_mode == "netlist_demand"
+    assert res_nl.ctrl_ref == "U1"
+    assert res_nl.dram_refs == ("U2", "U3")
+    assert set(res_nl.cluster_refs["U1"]) == set(U1_CLUSTER_REFS)
+    assert set(res_nl.cluster_refs["U2"]) == set(U2_CLUSTER_REFS)
+    assert set(res_nl.cluster_refs["U3"]) == set(U3_CLUSTER_REFS)
+    assert res_nl.footprint_count == 55
+    assert res_nl.via_count == 155
+    assert res_nl.rerouted_trunks_count == 1
+    assert res_nl.rerouted_segments_count >= 2
+    assert res_nl.area_reduction_pct >= 50.0
+    assert res_nl.courtyard_overlap_mm2 == pytest.approx(0.0, abs=1e-4)
+    assert res_nl.min_edge_clearance_mm >= 0.65 - 1e-3
+
+    # 2. Heatmap-guided mode with DRC verification
+    out_hm = tmp_path / "zynq_univ_heatmap.kicad_pcb"
+    check_drc = _has_kicad_cli()
+    res_hm = compact_placement_universal(
+        SOURCE_PCB,
+        out_hm,
+        routed_reference_pcb=ROUTED_ZYNQ_FLYBY_PCB,
+        run_drc=check_drc,
+    )
+    assert res_hm.compaction_mode == "heatmap_guided"
+    assert res_hm.area_reduction_pct >= 50.0
+    assert res_hm.courtyard_overlap_mm2 == pytest.approx(0.0, abs=1e-4)
+    if check_drc:
+        assert res_hm.drc_errors == 0
+        assert res_hm.drc_unconnected == 125
+
+    # 3. Explicit target_dims_mm mode
+    out_td = tmp_path / "zynq_univ_46x45.kicad_pcb"
+    res_td = compact_placement_universal(
+        SOURCE_PCB,
+        out_td,
+        target_dims_mm=(46.0, 45.0),
+        run_drc=False,
+    )
+    assert res_td.compaction_mode == "target_dims"
+    assert (res_td.board_w_mm, res_td.board_h_mm) == (46.0, 45.0)
+    assert res_td.courtyard_overlap_mm2 == pytest.approx(0.0, abs=1e-4)
+
+
+def test_universal_compactor_rot90_renamed_soc1_ram0_ram1(tmp_path: Path) -> None:
+    def _rename_ref(r: str) -> str:
+        if r == "U1":
+            return "SOC1"
+        if r == "U2":
+            return "RAM0"
+        if r == "U3":
+            return "RAM1"
+        if r.startswith("R_VTT"):
+            return f"RN_TERM{r[5:]}"
+        return r
+
+    def _rename_net(n: str) -> str:
+        if n == "VREF_DDR":
+            return "BIAS_MID_REF"
+        if n.startswith("DDR_") and n not in ("DDR_VRN", "DDR_VRP"):
+            return f"/DDR_CH0/{n[4:]}"
+        return n
+
+    rot90_unrouted = _rotate_and_rename_pcb(
+        SOURCE_PCB,
+        tmp_path / "soc1_ram0_ram1_rot90_unrouted.kicad_pcb",
+        rot_deg=90.0,
+        shift_xy=(17.3, 23.7),
+        ref_fn=_rename_ref,
+        net_fn=_rename_net,
+    )
+    rot90_routed = _rotate_and_rename_pcb(
+        ROUTED_ZYNQ_FLYBY_PCB,
+        tmp_path / "soc1_ram0_ram1_rot90_routed.kicad_pcb",
+        rot_deg=90.0,
+        shift_xy=(17.3, 23.7),
+        ref_fn=_rename_ref,
+        net_fn=_rename_net,
+    )
+
+    # Reference 0-deg compaction for rotational equivariance assertion
+    res_0 = compact_placement_universal(
+        SOURCE_PCB,
+        tmp_path / "zynq_0deg_ref.kicad_pcb",
+        routed_reference_pcb=ROUTED_ZYNQ_FLYBY_PCB,
+        run_drc=False,
+    )
+
+    check_drc = _has_kicad_cli()
+    out_rot90 = tmp_path / "soc1_ram0_ram1_rot90_compacted.kicad_pcb"
+    res_90 = compact_placement_universal(
+        rot90_unrouted,
+        out_rot90,
+        routed_reference_pcb=rot90_routed,
+        run_drc=check_drc,
+    )
+
+    assert res_90.ctrl_ref == "SOC1"
+    assert set(res_90.dram_refs) == {"RAM0", "RAM1"}
+    assert res_90.footprint_count == 55
+    assert res_90.via_count == 155
+    assert res_90.rerouted_trunks_count == 1
+    assert res_90.courtyard_overlap_mm2 == pytest.approx(0.0, abs=1e-4)
+
+    # Exact 90-degree W <-> H swap and normalized (0, 0)..(W, H) outline
+    comp_model = read_kicad_pcb(out_rot90)
+    assert comp_model.outline is not None
+    assert comp_model.outline.bounds == pytest.approx((0.0, 0.0, res_90.board_w_mm, res_90.board_h_mm), abs=1e-3)
+    assert res_90.board_w_mm == pytest.approx(res_0.board_h_mm, abs=0.5)
+    assert res_90.board_h_mm == pytest.approx(res_0.board_w_mm, abs=0.5)
+    assert res_90.placement_metrics.board_placement_density_pct == pytest.approx(
+        res_0.placement_metrics.board_placement_density_pct,
+        abs=0.5,
+    )
+
+    if check_drc:
+        assert res_90.drc_errors == 0
+        assert res_90.drc_unconnected == 125
+
+
+def test_universal_compactor_kintex7_4dram_layout(tmp_path: Path) -> None:
+    check_drc = _has_kicad_cli()
+    out_k7 = tmp_path / "kintex7_4dram_compacted.kicad_pcb"
+    res = compact_placement_universal(
+        KINTEX7_UNROUTED_PCB,
+        out_k7,
+        routed_reference_pcb=KINTEX7_ROUTED_FLYBY_PCB if KINTEX7_ROUTED_FLYBY_PCB.exists() else None,
+        run_drc=check_drc,
+    )
+
+    assert res.ctrl_ref == "U1"
+    assert res.dram_refs == ("U2", "U3", "U4", "U5")
+    assert len(res.cluster_refs) == 5
+    assert sum(len(v) for v in res.cluster_refs.values()) == 75
+    assert res.footprint_count == 75
+    assert res.via_count == 307
+    assert res.rerouted_trunks_count == 1
+    assert res.area_reduction_pct >= 35.0
+    assert res.courtyard_overlap_mm2 == pytest.approx(0.0, abs=1e-4)
+
+    # Verify both full-board plane zones AND the local In2.Cu VTT zone were reshaped inside (0.5..W-0.5, 0.5..H-0.5)
+    comp_k7 = read_kicad_pcb(out_k7)
+    assert len(comp_k7.zones) == 3
+    vtt_zones = [z for z in comp_k7.zones if z.net_name == "VTT"]
+    plane_zones = [z for z in comp_k7.zones if z.net_name in ("GND", "VDD_DDR")]
+    assert len(vtt_zones) == 1
+    assert len(plane_zones) == 2
+    for pz in plane_zones:
+        assert pz.outline.bounds == pytest.approx(
+            (0.5, 0.5, res.board_w_mm - 0.5, res.board_h_mm - 0.5),
+            abs=1e-3,
+        )
+    vx0, vy0, vx1, vy1 = vtt_zones[0].outline.bounds
+    assert vx0 >= 0.5 - 1e-3 and vy0 >= 0.5 - 1e-3
+    assert vx1 <= res.board_w_mm - 0.5 + 1e-3 and vy1 <= res.board_h_mm - 0.5 + 1e-3
+    assert vtt_zones[0].outline.area < 0.20 * res.board_w_mm * res.board_h_mm
+
+    if check_drc:
+        assert res.drc_errors == 0
+        assert res.drc_unconnected == 223
+
+
+def test_universal_compactor_reshapes_gr_poly_and_gr_line_edge_cuts(tmp_path: Path) -> None:
+    # 1. Replace gr_rect Edge.Cuts with gr_poly Edge.Cuts
+    ast_poly = copy.deepcopy(loads_sexp(SOURCE_PCB.read_text(encoding="utf-8")))
+    for idx, child in enumerate(ast_poly):
+        if isinstance(child, list) and child and symbol_name(child[0]) == "gr_rect":
+            lyr = find_child(child, "layer")
+            if lyr and _as_str(lyr[1]) == "Edge.Cuts":
+                ast_poly[idx] = [
+                    Symbol("gr_poly"),
+                    [
+                        Symbol("pts"),
+                        [Symbol("xy"), 0.0, 0.0],
+                        [Symbol("xy"), 72.0, 0.0],
+                        [Symbol("xy"), 72.0, 64.0],
+                        [Symbol("xy"), 0.0, 64.0],
+                    ],
+                    [Symbol("stroke"), [Symbol("width"), 0.1], [Symbol("type"), Symbol("default")]],
+                    [Symbol("fill"), Symbol("none")],
+                    [Symbol("layer"), "Edge.Cuts"],
+                ]
+                break
+    src_poly = tmp_path / "src_poly_edge.kicad_pcb"
+    src_poly.write_text(dumps_sexp(ast_poly) + "\n", encoding="utf-8")
+    out_poly = tmp_path / "out_poly_edge.kicad_pcb"
+    res_poly = compact_placement_universal(src_poly, out_poly, run_drc=False)
+    out_poly_ast = loads_sexp(out_poly.read_text(encoding="utf-8"))
+    polys = [
+        p
+        for p in find_all_children(out_poly_ast, "gr_poly")
+        if _as_str(find_child(p, "layer")[1]) == "Edge.Cuts"
+    ]
+    assert len(polys) == 1
+    assert read_kicad_pcb(out_poly).outline.bounds == pytest.approx(
+        (0.0, 0.0, res_poly.board_w_mm, res_poly.board_h_mm),
+        abs=1e-3,
+    )
+
+    # 2. Replace gr_rect Edge.Cuts with 4 closed gr_line segments
+    ast_lines = copy.deepcopy(loads_sexp(SOURCE_PCB.read_text(encoding="utf-8")))
+    for idx, child in enumerate(ast_lines):
+        if isinstance(child, list) and child and symbol_name(child[0]) == "gr_rect":
+            lyr = find_child(child, "layer")
+            if lyr and _as_str(lyr[1]) == "Edge.Cuts":
+                del ast_lines[idx]
+                for k, ((x0, y0), (x1, y1)) in enumerate(
+                    [((0.0, 0.0), (72.0, 0.0)), ((72.0, 0.0), (72.0, 64.0)), ((72.0, 64.0), (0.0, 64.0)), ((0.0, 64.0), (0.0, 0.0))]
+                ):
+                    ast_lines.insert(
+                        idx + k,
+                        [
+                            Symbol("gr_line"),
+                            [Symbol("start"), x0, y0],
+                            [Symbol("end"), x1, y1],
+                            [Symbol("stroke"), [Symbol("width"), 0.1], [Symbol("type"), Symbol("default")]],
+                            [Symbol("layer"), "Edge.Cuts"],
+                        ],
+                    )
+                break
+    src_lines = tmp_path / "src_lines_edge.kicad_pcb"
+    src_lines.write_text(dumps_sexp(ast_lines) + "\n", encoding="utf-8")
+    out_lines = tmp_path / "out_lines_edge.kicad_pcb"
+    res_lines = compact_placement_universal(src_lines, out_lines, run_drc=False)
+    out_lines_ast = loads_sexp(out_lines.read_text(encoding="utf-8"))
+    lines = [
+        ln
+        for ln in find_all_children(out_lines_ast, "gr_line")
+        if _as_str(find_child(ln, "layer")[1]) == "Edge.Cuts"
+    ]
+    assert len(lines) == 4
+    assert read_kicad_pcb(out_lines).outline.bounds == pytest.approx(
+        (0.0, 0.0, res_lines.board_w_mm, res_lines.board_h_mm),
+        abs=1e-3,
+    )
+
 

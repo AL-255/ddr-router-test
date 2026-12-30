@@ -45,9 +45,10 @@ from ..io.kicad_reader import (
     transform_local_to_world,
 )
 from ..io.sexp_codec import SexpList, find_all_children, find_child, loads_sexp
-from ..model.board import BoardModel, Footprint, Pad
+from ..model.board import BoardModel, Footprint, NetInfo, Pad
 from ..model.geometry import Point2D
 from ..model.netlist import SignalClass
+from .channel_heatmap import discover_ic_roles_and_clusters
 from .types import BoardSpec, PlacementDensityMetrics
 
 _OVERLAP_AREA_EPS_MM2 = 1e-4
@@ -448,48 +449,62 @@ def compute_same_side_courtyard_overlaps(
 
 def classify_controller_and_drams(
     footprints: Dict[str, Footprint],
+    *,
+    board: Optional[BoardModel] = None,
 ) -> Tuple[Optional[Footprint], List[Footprint]]:
-    """Identify the primary FPGA/SoC controller and DRAM IC footprints."""
+    """Identify the primary FPGA/SoC controller and DRAM IC footprints via connectivity & geometry."""
+    if not footprints:
+        return None, []
+
+    if board is not None and board.footprints is footprints:
+        probe_board = board
+    elif board is not None and set(board.footprints.keys()) == set(footprints.keys()):
+        probe_board = board
+    else:
+        synth_nets: Dict[int, NetInfo] = {}
+        for fp in footprints.values():
+            for pad in fp.pads:
+                if pad.net_id > 0 and pad.net_id not in synth_nets:
+                    synth_nets[pad.net_id] = NetInfo(
+                        net_id=pad.net_id,
+                        name=pad.net_name or f"NET_{pad.net_id}",
+                    )
+        probe_board = BoardModel(footprints=dict(footprints), nets=synth_nets)
+
+    disc = discover_ic_roles_and_clusters(probe_board)
+    controller = footprints.get(disc.ctrl_ref) if disc.ctrl_ref is not None else None
+    dram_fps = [footprints[r] for r in disc.dram_refs if r in footprints]
+    if controller is not None or dram_fps:
+        return controller, dram_fps
+
+    # Graceful geometry-only fallback for disconnected single-IC or bare footprint dicts
     ic_candidates: List[Footprint] = []
     for fp in footprints.values():
         smd_count = sum(1 for p in fp.pads if p.pad_type == "smd")
         lib_u = fp.library_id.upper()
-        ref_u = fp.reference.upper()
+        val_u = fp.value.upper()
         if (
             smd_count >= 32
-            or (ref_u.startswith("U") and len(fp.pads) >= 16)
-            or any(tok in lib_u for tok in ("BGA", "FBGA", "FPGA", "ZYNQ", "KINTEX", "DRAM", "DDR"))
+            or len(fp.pads) >= 24
+            or any(
+                tok in lib_u or tok in val_u
+                for tok in ("BGA", "FBGA", "FPGA", "ZYNQ", "KINTEX", "DRAM", "DDR", "SOC")
+            )
         ):
             ic_candidates.append(fp)
 
     if not ic_candidates:
         return None, []
 
-    controller: Optional[Footprint] = footprints.get("U1")
-    if controller is None or controller not in ic_candidates:
-        # Prefer largest pad count as the FPGA/SoC controller.
-        controller = max(
-            ic_candidates,
-            key=lambda fp: (len(fp.pads), fp.courtyard.area if fp.courtyard else 0.0),
-        )
-
-    dram_fps: List[Footprint] = []
-    for fp in sorted(ic_candidates, key=lambda f: f.reference):
-        if fp.reference == controller.reference:
-            continue
-        lib_u = fp.library_id.upper()
-        smd_count = sum(1 for p in fp.pads if p.pad_type == "smd")
-        if smd_count >= 48 or any(tok in lib_u for tok in ("FBGA", "DRAM", "DDR", "MICRON")):
-            dram_fps.append(fp)
-
-    # Fallback: if no >=48-pad DRAM found, accept any other IC candidate with >=16 pads.
-    if not dram_fps:
-        dram_fps = [
-            fp
-            for fp in sorted(ic_candidates, key=lambda f: f.reference)
-            if fp.reference != controller.reference and len(fp.pads) >= 16
-        ]
-
+    controller = max(
+        ic_candidates,
+        key=lambda fp: (len(fp.pads), fp.courtyard.area if fp.courtyard else 0.0),
+    )
+    dram_fps = [
+        fp
+        for fp in sorted(ic_candidates, key=lambda f: f.reference)
+        if fp.reference != controller.reference and len(fp.pads) >= 16
+    ]
     return controller, dram_fps
 
 
@@ -528,7 +543,7 @@ def _count_active_ddr_pins(board: BoardModel) -> int:
         )
 
     # Fallback for generic synthetic test boards without standard DDR_* net names.
-    controller, drams = classify_controller_and_drams(board.footprints)
+    controller, drams = classify_controller_and_drams(board.footprints, board=board)
     target_fps = ([controller] if controller is not None else []) + drams
     if not target_fps:
         target_fps = list(board.footprints.values())
@@ -776,7 +791,7 @@ def evaluate_placement_density(
     pin_density_cm2 = (active_pins / (board_area / 100.0)) if board_area > 0 else 0.0
     pin_hull_density_cm2 = (active_pins / (hull_area / 100.0)) if hull_area > 0 else 0.0
 
-    controller, dram_fps = classify_controller_and_drams(model.footprints)
+    controller, dram_fps = classify_controller_and_drams(model.footprints, board=model)
     ctrl_to_dram_gap_mm = 0.0
     if controller is not None and dram_fps:
         ctrl_poly = courtyards.get(controller.reference)

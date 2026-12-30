@@ -21,17 +21,28 @@ from __future__ import annotations
 import copy
 import heapq
 import math
+import re
 import shutil
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 from shapely.affinity import translate
+from shapely.geometry import LineString, Point, Polygon, box
+from shapely.geometry.base import BaseGeometry
+from shapely.ops import unary_union
 
-from ..eval.placement_density import _load_enhanced_geometry, evaluate_placement_density
+from ..eval.placement_density import (
+    _largest_valid_polygon,
+    _load_enhanced_geometry,
+    _pad_bbox_courtyard,
+    evaluate_placement_density,
+)
+from ..eval.routing_density import extract_hs_net_ids
 from ..eval.types import PlacementDensityMetrics
-from ..io.kicad_reader import _as_float, _as_str, _parse_at, read_kicad_pcb
+from ..io.kicad_reader import _as_float, _as_str, _parse_at, _parse_xy_pts, read_kicad_pcb
 from ..io.kicad_writer import deterministic_uuid
 from ..io.sexp_codec import (
     SexpList,
@@ -42,6 +53,7 @@ from ..io.sexp_codec import (
     loads_sexp,
     symbol_name,
 )
+from ..model.board import BoardModel
 from ..verify.kicad_drc import run_kicad_drc
 
 U1_CLUSTER_REFS: frozenset[str] = frozenset(
@@ -987,6 +999,2210 @@ def generate_compact_zynq7020_seeds(
     return results
 
 
+# ---------------------------------------------------------------------------
+# Universal K-Cluster, Arbitrary-Axis Placement Compactor
+# ---------------------------------------------------------------------------
+
+_RE_NON_HS_NET = re.compile(
+    r"(?:^|_|/)(?:GND|VSS|VSSQ|VDD|VDDQ|VCC|VTT|VREF|VRN|VRP|ZQ|PWR|DGND|AGND|1V35|1V5|3V3)(?:$|_|\d)",
+    re.IGNORECASE,
+)
+_RE_UNIVERSAL_JEDEC_HS = re.compile(
+    r"^(?:DDR[234]?_?|M_|MEM_?)?"
+    r"(?:"
+    r"DQ\d{1,2}|DM\d|DQM\d|"
+    r"DQS\d*(?:_[PNTC]|[PNTC]|[+-])?|"
+    r"CK\d*(?:_[PNTC]|[PNTC]|[+-])?|CLK\d*(?:_[PNTC]|[PNTC]|[+-])?|"
+    r"A\d{1,2}|ADDR\d{1,2}|BA\d|BG\d|"
+    r"RAS(?:_?[BN]|#)?|CAS(?:_?[BN]|#)?|WE(?:_?[BN]|#)?|"
+    r"CS\d*(?:_?[BN]|#)?|CKE\d*|ODT\d*|"
+    r"RESET(?:_?[BN]|#)?|DRST(?:_?[BN]|#)?|RST(?:_?[BN]|#)?|"
+    r"ACT(?:_?[BN]|#)?|PAR(?:ITY)?"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class UniversalCompactionResult:
+    """Summary metrics returned by :func:`compact_placement_universal`."""
+
+    output_pcb: Path
+    output_pro: Path
+    source_w_mm: float
+    source_h_mm: float
+    board_w_mm: float
+    board_h_mm: float
+    area_reduction_pct: float
+    ctrl_ref: Optional[str]
+    dram_refs: Tuple[str, ...]
+    cluster_refs: Dict[str, Tuple[str, ...]]
+    cluster_offsets: Dict[str, Tuple[float, float]]
+    compaction_mode: str
+    footprint_count: int
+    segment_count: int
+    via_count: int
+    rerouted_trunks_count: int
+    rerouted_segments_count: int
+    min_inter_cluster_gap_mm: float
+    ctrl_to_dram_gap_mm: float
+    dram_c2c_pitch_mm: float
+    min_edge_clearance_mm: float
+    placement_metrics: PlacementDensityMetrics
+    drc_errors: Optional[int] = None
+    drc_unconnected: Optional[int] = None
+
+    @property
+    def courtyard_overlap_mm2(self) -> float:
+        return self.placement_metrics.courtyard_overlap_mm2
+
+
+@dataclass
+class _CrossClusterTrunk:
+    """Detected cross-cluster non-HS copper trunk to re-route on its original layer."""
+
+    net_id: int
+    net_name: str
+    layer: str
+    width_mm: float
+    ports_by_cluster: Dict[str, List[Tuple[float, float]]]
+
+
+def _extract_universal_hs_net_ids(board: BoardModel) -> Set[int]:
+    """Identify all high-speed DDR signal net IDs regardless of naming prefix or hierarchy."""
+    hs_ids: Set[int] = set(extract_hs_net_ids(board))
+    for nid, info in board.nets.items():
+        if nid <= 0 or nid in hs_ids:
+            continue
+        raw_name = (info.name or "").strip()
+        if not raw_name or _RE_NON_HS_NET.search(raw_name):
+            continue
+        leaf = raw_name.split("/")[-1].strip()
+        if leaf and not _RE_NON_HS_NET.search(leaf) and _RE_UNIVERSAL_JEDEC_HS.match(leaf):
+            hs_ids.add(nid)
+
+    if not hs_ids:
+        # Fallback for synthetic non-JEDEC boards: non-power nets shared by >= 2 multi-pin ICs
+        large_refs = {r for r, fp in board.footprints.items() if len(fp.pads) >= 12}
+        if len(large_refs) < 2:
+            large_refs = {r for r, fp in board.footprints.items() if len(fp.pads) >= 4}
+        net_large: Dict[int, Set[str]] = defaultdict(set)
+        for ref in large_refs:
+            for pad in board.footprints[ref].pads:
+                if pad.net_id > 0:
+                    nname = board.nets[pad.net_id].name if pad.net_id in board.nets else ""
+                    if not _RE_NON_HS_NET.search(nname):
+                        net_large[pad.net_id].add(ref)
+        hs_ids = {nid for nid, refs in net_large.items() if len(refs) >= 2}
+
+    return hs_ids
+
+
+def _detect_stackup_from_board(
+    board: BoardModel,
+    hs_net_ids: Set[int],
+    ref_board: Optional[BoardModel] = None,
+) -> Tuple[str, float, float]:
+    """Return ``(stackup_name, w_se_mm, pitch_3w_mm)`` auto-detected from routed HS traces if present."""
+    for candidate in (ref_board, board):
+        if candidate is None:
+            continue
+        hs_widths = [
+            s.width_mm
+            for s in candidate.segments
+            if s.net_id in hs_net_ids and s.layer in ("F.Cu", "B.Cu") and s.length_mm > 0.2
+        ]
+        if len(hs_widths) >= 6:
+            med_w = float(np.median(hs_widths))
+            if med_w >= 0.24:
+                return ("JLC04161H-7628", 0.340, 1.020)
+            return ("JLC04161H-3313", 0.140, 0.420)
+    return ("JLC04161H-3313", 0.140, 0.420)
+
+
+def _order_dram_chain_2d(
+    board: BoardModel,
+    ctrl_ref: Optional[str],
+    dram_candidates: Sequence[str],
+) -> List[str]:
+    """Order DRAMs via 2D nearest-neighbor traversal starting from the DRAM closest to ``ctrl_ref``."""
+    remaining = list(dram_candidates)
+    if len(remaining) <= 1:
+        return remaining
+
+    if ctrl_ref is not None and ctrl_ref in board.footprints:
+        cpos = board.footprints[ctrl_ref].pos
+        start = min(
+            remaining,
+            key=lambda r: (
+                math.hypot(board.footprints[r].pos.x - cpos.x, board.footprints[r].pos.y - cpos.y),
+                board.footprints[r].pos.x,
+                board.footprints[r].pos.y,
+                r,
+            ),
+        )
+    else:
+        # Pick an endpoint of the diameter pair (furthest pair of DRAMs) with smallest (x, y)
+        best_pair = max(
+            ((a, b) for i, a in enumerate(remaining) for b in remaining[i + 1 :]),
+            key=lambda ab: math.hypot(
+                board.footprints[ab[0]].pos.x - board.footprints[ab[1]].pos.x,
+                board.footprints[ab[0]].pos.y - board.footprints[ab[1]].pos.y,
+            ),
+        )
+        start = min(
+            best_pair,
+            key=lambda r: (board.footprints[r].pos.x, board.footprints[r].pos.y, r),
+        )
+
+    ordered = [start]
+    remaining.remove(start)
+    while remaining:
+        cur_pos = board.footprints[ordered[-1]].pos
+        nxt = min(
+            remaining,
+            key=lambda r: (
+                math.hypot(board.footprints[r].pos.x - cur_pos.x, board.footprints[r].pos.y - cur_pos.y),
+                r,
+            ),
+        )
+        ordered.append(nxt)
+        remaining.remove(nxt)
+    return ordered
+
+
+def _is_termination_or_passive_pack(fp_pads: Sequence[object], hs_net_ids: Set[int]) -> bool:
+    """Return True for small resistor arrays/passives (<= 10 pads tied to VTT/GND/POWER)."""
+    if len(fp_pads) > 10:
+        return False
+    sup_pads = 0
+    hs_pads = 0
+    for p in fp_pads:
+        nid = getattr(p, "net_id", 0)
+        nname = getattr(p, "net_name", "") or ""
+        if nid in hs_net_ids:
+            hs_pads += 1
+        elif _RE_NON_HS_NET.search(nname):
+            sup_pads += 1
+    return sup_pads >= 1 and (hs_pads + sup_pads == len(fp_pads) or len(fp_pads) <= 4)
+
+
+def _discover_universal_clusters(
+    board: BoardModel,
+    courtyards: Dict[str, Polygon],
+    hs_net_ids: Set[int],
+    src_board_area: float,
+) -> Tuple[Optional[str], Tuple[str, ...], Dict[str, Set[str]], Dict[str, str]]:
+    """Auto-partition ``K`` rigid IC clusters from netlist affinity, local copper, and courtyard proximity."""
+    ctrl_ref: Optional[str] = None
+    dram_refs_list: List[str] = []
+
+    # Try reusing u-channel's discover_ic_roles_and_clusters for primary IC role discovery if available
+    try:
+        from ..eval import channel_heatmap as _ch_mod
+
+        disc_fn = getattr(_ch_mod, "discover_ic_roles_and_clusters", None)
+        if callable(disc_fn):
+            disc = disc_fn(board, hs_net_ids=hs_net_ids)
+            c_cand = getattr(disc, "controller_ref", None) or getattr(disc, "ctrl_ref", None)
+            d_cand = getattr(disc, "dram_refs", None) or getattr(disc, "dram_order", None)
+            if d_cand is not None:
+                valid_d = [r for r in d_cand if r in board.footprints and r != c_cand]
+                valid_c = c_cand if (c_cand in board.footprints) else None
+                if valid_c is not None or len(valid_d) >= 2:
+                    ctrl_ref = valid_c
+                    dram_refs_list = list(valid_d)
+    except Exception:
+        pass
+
+    if ctrl_ref is None and len(dram_refs_list) < 2:
+        ic_refs: Set[str] = set(board.bgas.keys())
+        for ref, fp in board.footprints.items():
+            if _is_termination_or_passive_pack(fp.pads, hs_net_ids):
+                continue
+            hs_deg = len({p.net_id for p in fp.pads if p.net_id in hs_net_ids})
+            smd_cnt = sum(1 for p in fp.pads if p.pad_type == "smd")
+            if len(fp.pads) >= 16 and (hs_deg >= 4 or smd_cnt >= 16):
+                ic_refs.add(ref)
+        if len(ic_refs) < 2:
+            for ref, fp in board.footprints.items():
+                if _is_termination_or_passive_pack(fp.pads, hs_net_ids):
+                    continue
+                hs_deg = len({p.net_id for p in fp.pads if p.net_id in hs_net_ids})
+                if len(fp.pads) >= 8 and hs_deg >= 3:
+                    ic_refs.add(ref)
+        if not ic_refs and board.footprints:
+            best_r = max(board.footprints, key=lambda r: (len(board.footprints[r].pads), r))
+            ic_refs.add(best_r)
+
+        if len(ic_refs) == 1:
+            ctrl_ref = next(iter(ic_refs))
+            dram_refs_list = []
+        elif len(ic_refs) >= 2:
+            hs_deg_map = {
+                r: len({p.net_id for p in board.footprints[r].pads if p.net_id in hs_net_ids})
+                for r in ic_refs
+            }
+            ranked = sorted(
+                ic_refs,
+                key=lambda r: (
+                    hs_deg_map[r],
+                    len(board.footprints[r].pads),
+                    courtyards[r].area if r in courtyards else 0.0,
+                ),
+                reverse=True,
+            )
+            r0, r1 = ranked[0], ranked[1]
+            if (
+                len(ic_refs) == 2
+                and hs_deg_map[r0] == hs_deg_map[r1]
+                and len(board.footprints[r0].pads) == len(board.footprints[r1].pads)
+            ):
+                ctrl_ref = None
+                dram_refs_list = _order_dram_chain_2d(board, None, list(ic_refs))
+            else:
+                ctrl_ref = r0
+                dram_refs_list = _order_dram_chain_2d(
+                    board,
+                    ctrl_ref,
+                    [r for r in ic_refs if r != ctrl_ref],
+                )
+
+    anchor_ics: List[str] = ([ctrl_ref] if ctrl_ref is not None else []) + list(dram_refs_list)
+    if not anchor_ics and board.footprints:
+        only_anchor = sorted(board.footprints.keys())[0]
+        anchor_ics = [only_anchor]
+        ctrl_ref = only_anchor
+
+    anchor_set = set(anchor_ics)
+    clusters: Dict[str, Set[str]] = {ic: {ic} for ic in anchor_ics}
+    fp_to_cluster: Dict[str, str] = {ic: ic for ic in anchor_ics}
+
+    non_anchor_refs = [r for r in sorted(board.footprints.keys()) if r not in anchor_set]
+    if not non_anchor_refs or len(anchor_ics) == 1:
+        if anchor_ics:
+            only = anchor_ics[0]
+            for r in non_anchor_refs:
+                clusters[only].add(r)
+                fp_to_cluster[r] = only
+        return ctrl_ref, tuple(dram_refs_list), clusters, fp_to_cluster
+
+    # 1. Electrical netlist affinity: exclusive non-global nets shared with a single primary IC
+    net_to_ics: Dict[int, Set[str]] = defaultdict(set)
+    net_to_fps: Dict[int, Set[str]] = defaultdict(set)
+    for ref, fp in board.footprints.items():
+        for pad in fp.pads:
+            if pad.net_id > 0:
+                net_to_fps[pad.net_id].add(ref)
+                if ref in anchor_set:
+                    net_to_ics[pad.net_id].add(ref)
+
+    direct_aff: Dict[str, Dict[str, float]] = {r: defaultdict(float) for r in non_anchor_refs}
+    for ref in non_anchor_refs:
+        for pad in board.footprints[ref].pads:
+            nid = pad.net_id
+            if nid <= 0 or len(net_to_ics[nid]) != 1:
+                continue
+            only_ic = next(iter(net_to_ics[nid]))
+            total_fps = len(net_to_fps[nid])
+            if nid not in hs_net_ids and total_fps <= 6:
+                direct_aff[ref][only_ic] += 10.0
+            elif nid in hs_net_ids and total_fps <= 8:
+                direct_aff[ref][only_ic] += 1.0
+
+    # 2. Local non-HS copper islands (segments + vias + local island zones < 45% board area)
+    # Any passive group wired together locally (touching <= 1 primary IC) moves as one rigid unit!
+    uf_parent: Dict[str, str] = {r: r for r in non_anchor_refs}
+    island_forced_ic: Dict[str, Set[str]] = defaultdict(set)
+
+    def _uf_find(x: str) -> str:
+        while uf_parent[x] != x:
+            uf_parent[x] = uf_parent[uf_parent[x]]
+            x = uf_parent[x]
+        return x
+
+    def _uf_union(a: str, b: str) -> None:
+        ra, rb = _uf_find(a), _uf_find(b)
+        if ra != rb:
+            uf_parent[rb] = ra
+
+    non_hs_nets = {nid for nid in board.nets if nid > 0 and nid not in hs_net_ids}
+    for nid in sorted(non_hs_nets):
+        # Build copper connectivity graph on this non-HS net across pads, vias, segments, and local zones
+        node_adj: Dict[int, List[int]] = defaultdict(list)
+        pt_to_node: Dict[Tuple[int, int, str], int] = {}
+        next_id = 0
+
+        def _get_pt_node(x: float, y: float, lyr: str) -> int:
+            nonlocal next_id
+            k = (int(round(x * 50)), int(round(y * 50)), lyr)
+            if k not in pt_to_node:
+                pt_to_node[k] = next_id
+                next_id += 1
+            return pt_to_node[k]
+
+        node_to_refs: Dict[int, Set[str]] = defaultdict(set)
+        all_cu_layers = tuple(sorted(board.layers.keys())) or ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+        net_pads: List[Tuple[str, float, float, Tuple[str, ...], int]] = []
+        for ref, fp in board.footprints.items():
+            for pad in fp.pads:
+                if pad.net_id != nid:
+                    continue
+                lyrs = all_cu_layers if "*.Cu" in pad.layers else tuple(
+                    l for l in pad.layers if l.endswith(".Cu")
+                )
+                if not lyrs:
+                    lyrs = (fp.layer,)
+                first_n = _get_pt_node(pad.pos.x, pad.pos.y, lyrs[0])
+                node_to_refs[first_n].add(ref)
+                for lyr in lyrs[1:]:
+                    ln = _get_pt_node(pad.pos.x, pad.pos.y, lyr)
+                    node_adj[first_n].append(ln)
+                    node_adj[ln].append(first_n)
+                net_pads.append((ref, pad.pos.x, pad.pos.y, lyrs, first_n))
+
+        for v in board.vias:
+            if v.net_id != nid:
+                continue
+            v_nodes = [_get_pt_node(v.pos.x, v.pos.y, lyr) for lyr in all_cu_layers]
+            for a_n, b_n in zip(v_nodes[:-1], v_nodes[1:]):
+                node_adj[a_n].append(b_n)
+                node_adj[b_n].append(a_n)
+
+        for s in board.segments:
+            if s.net_id != nid:
+                continue
+            n0 = _get_pt_node(s.start.x, s.start.y, s.layer)
+            n1 = _get_pt_node(s.end.x, s.end.y, s.layer)
+            node_adj[n0].append(n1)
+            node_adj[n1].append(n0)
+
+        # Include ONLY local copper zones (< 45% board area, e.g. local VTT island), never full planes!
+        for z in board.zones:
+            if z.net_id != nid or z.outline is None or z.outline.area >= 0.45 * max(src_board_area, 1.0):
+                continue
+            z_buf = z.outline.buffer(0.25)
+            in_zone_nodes: List[int] = []
+            for _ref, px, py, lyrs, p_node in net_pads:
+                if (not z.layer or z.layer in lyrs or "*.Cu" in lyrs) and z_buf.contains(Point(px, py)):
+                    in_zone_nodes.append(p_node)
+            for v in board.vias:
+                if v.net_id == nid and z_buf.contains(Point(v.pos.x, v.pos.y)):
+                    in_zone_nodes.append(_get_pt_node(v.pos.x, v.pos.y, z.layer or "In2.Cu"))
+            for a_n, b_n in zip(in_zone_nodes[:-1], in_zone_nodes[1:]):
+                node_adj[a_n].append(b_n)
+                node_adj[b_n].append(a_n)
+
+        seen_nodes: Set[int] = set()
+        for start_n in range(next_id):
+            if start_n in seen_nodes:
+                continue
+            comp_refs: Set[str] = set()
+            q = deque([start_n])
+            seen_nodes.add(start_n)
+            while q:
+                u = q.popleft()
+                comp_refs.update(node_to_refs.get(u, ()))
+                for w in node_adj.get(u, ()):
+                    if w not in seen_nodes:
+                        seen_nodes.add(w)
+                        q.append(w)
+            comp_ics = comp_refs & anchor_set
+            comp_passives = sorted(comp_refs - anchor_set)
+            if len(comp_passives) >= 1 and len(comp_ics) <= 1:
+                for p_other in comp_passives[1:]:
+                    _uf_union(comp_passives[0], p_other)
+                if len(comp_ics) == 1:
+                    island_forced_ic[comp_passives[0]].update(comp_ics)
+
+    islands: Dict[str, List[str]] = defaultdict(list)
+    forced_by_root: Dict[str, Set[str]] = defaultdict(set)
+    for ref in non_anchor_refs:
+        root = _uf_find(ref)
+        islands[root].append(ref)
+        if ref in island_forced_ic:
+            forced_by_root[root].update(island_forced_ic[ref])
+
+    for root, members in islands.items():
+        forced = forced_by_root.get(root, set())
+        if len(forced) == 1:
+            best_ic = next(iter(forced))
+        else:
+            def _island_cost(ic: str) -> Tuple[float, str]:
+                ic_poly = courtyards[ic]
+                costs = [
+                    float(courtyards[m].distance(ic_poly)) - 2.5 * direct_aff[m].get(ic, 0.0)
+                    for m in members
+                ]
+                return (float(np.mean(costs)), ic)
+
+            best_ic = min(anchor_ics, key=_island_cost)
+
+        for m in members:
+            clusters[best_ic].add(m)
+            fp_to_cluster[m] = best_ic
+
+    return ctrl_ref, tuple(dram_refs_list), clusters, fp_to_cluster
+
+
+def _point_on_segment_interior(
+    pt: Tuple[float, float],
+    a: Tuple[float, float],
+    b: Tuple[float, float],
+    tol: float = 0.02,
+) -> Optional[float]:
+    """If ``pt`` lies strictly inside segment ``a -> b`` within ``tol``, return parameter ``t in (0, 1)``."""
+    dx = b[0] - a[0]
+    dy = b[1] - a[1]
+    l2 = dx * dx + dy * dy
+    if l2 <= tol * tol:
+        return None
+    if math.hypot(pt[0] - a[0], pt[1] - a[1]) <= tol or math.hypot(pt[0] - b[0], pt[1] - b[1]) <= tol:
+        return None
+    t = ((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / l2
+    if t <= 0.0 or t >= 1.0:
+        return None
+    proj_x = a[0] + t * dx
+    proj_y = a[1] + t * dy
+    if math.hypot(pt[0] - proj_x, pt[1] - proj_y) <= tol:
+        return float(t)
+    return None
+
+
+def _decompose_segments_and_trunks(
+    *,
+    ast: SexpList,
+    board: BoardModel,
+    hs_net_ids: Set[int],
+    strip_routed_hs: bool,
+    fp_to_cluster: Dict[str, str],
+    via_clusters: Sequence[Optional[str]],
+    cluster_crt_unions: Dict[str, BaseGeometry],
+) -> Tuple[
+    List[Tuple[Optional[int], str, int, str, Tuple[float, float], Tuple[float, float], float]],
+    Set[int],
+    List[_CrossClusterTrunk],
+]:
+    """Classify intra-cluster segments vs cross-cluster non-HS copper trunks via leaf pruning.
+
+    Returns ``(kept_segments, drop_ast_indices, trunks_to_reroute)``, where each entry of
+    ``kept_segments`` is ``(ast_idx_if_unsplit, cluster_name, net_id, layer, p0, p1, width_mm)``.
+    """
+    raw_by_nl: Dict[
+        Tuple[int, str],
+        List[Tuple[int, Tuple[float, float], Tuple[float, float], float]],
+    ] = defaultdict(list)
+    drop_ast_indices: Set[int] = set()
+
+    for ast_idx, child in enumerate(ast):
+        if not (isinstance(child, list) and child):
+            continue
+        tag = symbol_name(child[0])
+        if tag == "arc":
+            net_node = find_child(child, "net")
+            nid = int(_as_float(net_node[1])) if net_node and len(net_node) >= 2 else 0
+            if strip_routed_hs and nid in hs_net_ids:
+                drop_ast_indices.add(ast_idx)
+            continue
+        if tag != "segment":
+            continue
+        layer, sn_id, p0, p1, sw = _seg_node_info(child)
+        if strip_routed_hs and sn_id in hs_net_ids:
+            drop_ast_indices.add(ast_idx)
+            continue
+        raw_by_nl[(sn_id, layer)].append((ast_idx, p0, p1, sw))
+
+    kept_segments: List[
+        Tuple[Optional[int], str, int, str, Tuple[float, float], Tuple[float, float], float]
+    ] = []
+    trunks_to_reroute: List[_CrossClusterTrunk] = []
+
+    def _nearest_cluster(pt: Tuple[float, float]) -> str:
+        p = Point(pt[0], pt[1])
+        return min(
+            cluster_crt_unions,
+            key=lambda cname: (float(cluster_crt_unions[cname].distance(p)), cname),
+        )
+
+    for (nid, layer), seg_items in sorted(raw_by_nl.items()):
+        net_name = board.nets[nid].name if nid in board.nets else f"NET_{nid}"
+        pinned: Dict[Tuple[int, int], str] = {}
+        pinned_xy: Dict[Tuple[int, int], Tuple[float, float]] = {}
+
+        for ref, fp in board.footprints.items():
+            c_ref = fp_to_cluster[ref]
+            for pad in fp.pads:
+                if pad.net_id == nid and (layer in pad.layers or "*.Cu" in pad.layers):
+                    pk = _pt_key((pad.pos.x, pad.pos.y))
+                    pinned[pk] = c_ref
+                    pinned_xy[pk] = (pad.pos.x, pad.pos.y)
+
+        for v, vc in zip(board.vias, via_clusters):
+            if vc is not None and v.net_id == nid:
+                vk = _pt_key((v.pos.x, v.pos.y))
+                pinned[vk] = vc
+                pinned_xy[vk] = (v.pos.x, v.pos.y)
+
+        # Quick check: collect all candidate T-junction points (segment endpoints + pinned terminals)
+        cand_pts: Dict[Tuple[int, int], Tuple[float, float]] = dict(pinned_xy)
+        for _aidx, p0, p1, _sw in seg_items:
+            cand_pts[_pt_key(p0)] = p0
+            cand_pts[_pt_key(p1)] = p1
+
+        # Split segments at interior T-junction points ONLY when needed for exact graph connectivity
+        sub_segs: List[Tuple[Optional[int], Tuple[float, float], Tuple[float, float], float, int]] = []
+        for aidx, p0, p1, sw in seg_items:
+            splits: List[Tuple[float, Tuple[float, float]]] = []
+            x_lo, x_hi = min(p0[0], p1[0]) - 0.03, max(p0[0], p1[0]) + 0.03
+            y_lo, y_hi = min(p0[1], p1[1]) - 0.03, max(p0[1], p1[1]) + 0.03
+            for qpt in cand_pts.values():
+                if not (x_lo <= qpt[0] <= x_hi and y_lo <= qpt[1] <= y_hi):
+                    continue
+                t = _point_on_segment_interior(qpt, p0, p1)
+                if t is not None:
+                    splits.append((t, qpt))
+            if not splits:
+                sub_segs.append((aidx, p0, p1, sw, aidx))
+            else:
+                splits.sort(key=lambda it: it[0])
+                chain = [p0] + [pt for _, pt in splits] + [p1]
+                dedup = [chain[0]]
+                for pt in chain[1:]:
+                    if _pt_key(pt) != _pt_key(dedup[-1]):
+                        dedup.append(pt)
+                if len(dedup) == 2:
+                    sub_segs.append((aidx, p0, p1, sw, aidx))
+                else:
+                    for a_pt, b_pt in zip(dedup[:-1], dedup[1:]):
+                        sub_segs.append((None, a_pt, b_pt, sw, aidx))
+
+        adj: Dict[Tuple[int, int], List[Tuple[Tuple[int, int], int]]] = defaultdict(list)
+        key_xy: Dict[Tuple[int, int], Tuple[float, float]] = dict(pinned_xy)
+        for s_i, (_opt_aidx, p0, p1, _sw, _orig_aidx) in enumerate(sub_segs):
+            k0, k1 = _pt_key(p0), _pt_key(p1)
+            key_xy.setdefault(k0, p0)
+            key_xy.setdefault(k1, p1)
+            adj[k0].append((k1, s_i))
+            adj[k1].append((k0, s_i))
+
+        seen_v: Set[Tuple[int, int]] = set()
+        kept_sub_clusters: Dict[int, str] = {}
+        dropped_sub_indices: Set[int] = set()
+
+        for sv in list(adj.keys()):
+            if sv in seen_v:
+                continue
+            comp_v: Set[Tuple[int, int]] = set()
+            comp_e: Set[int] = set()
+            q = deque([sv])
+            seen_v.add(sv)
+            while q:
+                u = q.popleft()
+                comp_v.add(u)
+                for w, e_i in adj[u]:
+                    comp_e.add(e_i)
+                    if w not in seen_v:
+                        seen_v.add(w)
+                        q.append(w)
+
+            touched_clusters = {pinned[v] for v in comp_v if v in pinned}
+            if len(touched_clusters) == 0:
+                touched_clusters = {_nearest_cluster(key_xy[v]) for v in comp_v}
+
+            if len(touched_clusters) == 1:
+                only_c = next(iter(touched_clusters))
+                for e_i in comp_e:
+                    kept_sub_clusters[e_i] = only_c
+                continue
+
+            # Cross-cluster copper component! Decompose into intra-cluster trees + inter-cluster trunk
+            if nid in hs_net_ids:
+                dropped_sub_indices.update(comp_e)
+                continue
+
+            v_owner: Dict[Tuple[int, int], str] = {}
+            for v in comp_v:
+                v_owner[v] = pinned[v] if v in pinned else _nearest_cluster(key_xy[v])
+
+            comp_kept_e: Set[int] = set()
+            ports_by_c: Dict[str, List[Tuple[float, float]]] = {}
+
+            for cname in sorted(touched_clusters):
+                t_c = {v for v in comp_v if pinned.get(v) == cname}
+                local_adj: Dict[Tuple[int, int], Set[Tuple[int, int]]] = defaultdict(set)
+                pair_edges: Dict[Tuple[Tuple[int, int], Tuple[int, int]], List[int]] = defaultdict(list)
+
+                for e_i in comp_e:
+                    _oa, p0, p1, _sw, _ra = sub_segs[e_i]
+                    k0, k1 = _pt_key(p0), _pt_key(p1)
+                    if v_owner[k0] == cname and v_owner[k1] == cname:
+                        if k0 == k1:
+                            continue
+                        local_adj[k0].add(k1)
+                        local_adj[k1].add(k0)
+                        ek = (k0, k1) if k0 < k1 else (k1, k0)
+                        pair_edges[ek].append(e_i)
+
+                # Iteratively prune degree <= 1 non-terminal vertices (dangling trunk stubs)
+                leaf_q = deque(
+                    v for v in list(local_adj.keys()) if len(local_adj[v]) <= 1 and v not in t_c
+                )
+                removed_v: Set[Tuple[int, int]] = set()
+                while leaf_q:
+                    lv = leaf_q.popleft()
+                    if lv in removed_v or lv in t_c or len(local_adj.get(lv, ())) > 1:
+                        continue
+                    removed_v.add(lv)
+                    for nb in list(local_adj.get(lv, ())):
+                        local_adj[nb].discard(lv)
+                        if len(local_adj[nb]) <= 1 and nb not in t_c and nb not in removed_v:
+                            leaf_q.append(nb)
+                    local_adj.pop(lv, None)
+
+                kept_v = (set(local_adj.keys()) - removed_v) | t_c
+                c_kept_e: Set[int] = set()
+                for (ka, kb), e_list in pair_edges.items():
+                    if ka in kept_v and kb in kept_v and kb in local_adj.get(ka, set()):
+                        c_kept_e.update(e_list)
+                for e_i in c_kept_e:
+                    kept_sub_clusters[e_i] = cname
+                comp_kept_e.update(c_kept_e)
+
+                # Attachment ports: vertices of kept_v that had incident dropped trunk edges
+                c_ports: List[Tuple[float, float]] = []
+                for kv in sorted(kept_v):
+                    if any(e_i not in c_kept_e for _nb, e_i in adj.get(kv, ())):
+                        c_ports.append(key_xy[kv])
+                if not c_ports:
+                    c_ports = [key_xy[tv] for tv in sorted(t_c)]
+                if c_ports:
+                    ports_by_c[cname] = c_ports
+
+            comp_dropped = comp_e - comp_kept_e
+            dropped_sub_indices.update(comp_dropped)
+            trunk_widths = [sub_segs[e_i][3] for e_i in (comp_dropped or comp_e)]
+            med_w = float(np.median(trunk_widths)) if trunk_widths else 0.20
+            if len(ports_by_c) >= 2:
+                trunks_to_reroute.append(
+                    _CrossClusterTrunk(
+                        net_id=nid,
+                        net_name=net_name,
+                        layer=layer,
+                        width_mm=round(med_w, 4),
+                        ports_by_cluster=ports_by_c,
+                    )
+                )
+
+        # Reconcile split vs unsplit original AST segments
+        subs_by_orig: Dict[int, List[int]] = defaultdict(list)
+        for s_i, (_oa, _p0, _p1, _sw, orig_aidx) in enumerate(sub_segs):
+            subs_by_orig[orig_aidx].append(s_i)
+
+        for orig_aidx, s_indices in subs_by_orig.items():
+            if len(s_indices) == 1:
+                s_i = s_indices[0]
+                if s_i in dropped_sub_indices or s_i not in kept_sub_clusters:
+                    drop_ast_indices.add(orig_aidx)
+                else:
+                    _oa, p0, p1, sw, _ra = sub_segs[s_i]
+                    kept_segments.append((orig_aidx, kept_sub_clusters[s_i], nid, layer, p0, p1, sw))
+            else:
+                # If all sub-segments of a split segment stayed in the SAME cluster, preserve original AST node!
+                c_set = {
+                    kept_sub_clusters[s_i]
+                    for s_i in s_indices
+                    if s_i not in dropped_sub_indices and s_i in kept_sub_clusters
+                }
+                if len(c_set) == 1 and all(s_i in kept_sub_clusters and s_i not in dropped_sub_indices for s_i in s_indices):
+                    only_c = next(iter(c_set))
+                    p0 = sub_segs[s_indices[0]][1]
+                    p1 = sub_segs[s_indices[-1]][2]
+                    sw = sub_segs[s_indices[0]][3]
+                    kept_segments.append((orig_aidx, only_c, nid, layer, p0, p1, sw))
+                else:
+                    drop_ast_indices.add(orig_aidx)
+                    for s_i in s_indices:
+                        if s_i in kept_sub_clusters and s_i not in dropped_sub_indices:
+                            _oa, p0, p1, sw, _ra = sub_segs[s_i]
+                            kept_segments.append((None, kept_sub_clusters[s_i], nid, layer, p0, p1, sw))
+
+    return kept_segments, drop_ast_indices, trunks_to_reroute
+
+
+def _split_segments_at_point(
+    segs: List[Tuple[Tuple[float, float], Tuple[float, float]]],
+    pt: Tuple[float, float],
+    tol: float = 0.015,
+) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """Ensure ``pt`` is an explicit endpoint vertex if it lands in the interior of an existing Steiner segment."""
+    out: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+    for a, b in segs:
+        t = _point_on_segment_interior(pt, a, b, tol=tol)
+        if t is not None:
+            out.append((a, pt))
+            out.append((pt, b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _route_universal_steiner_trunk(
+    *,
+    board_w_mm: float,
+    board_h_mm: float,
+    net_id: int,
+    layer: str,
+    width_mm: float,
+    ports_by_cluster: Dict[str, List[Tuple[float, float]]],
+    all_vias: Sequence[Tuple[int, float, float, float]],
+    layer_pads: Sequence[Tuple[int, float, float, float, float]],
+    existing_layer_segs: Sequence[Tuple[int, Tuple[float, float], Tuple[float, float], float]],
+    hs_pad_positions: Sequence[Tuple[float, float]],
+    other_local_zones: Sequence[Polygon],
+    edge_margin_mm: float = 0.80,
+    grid_mm: float = 0.20,
+) -> List[Tuple[Tuple[float, float], Tuple[float, float]]]:
+    """Route an 8-dir 45-degree A* Steiner tree connecting ``K >= 2`` cluster port sets on ``layer``."""
+    nx = max(4, int(round(board_w_mm / grid_mm)) + 1)
+    ny = max(4, int(round(board_h_mm / grid_mm)) + 1)
+    occ = np.zeros((ny, nx), dtype=bool)
+    edge_cells = max(2, int(math.ceil(edge_margin_mm / grid_mm)))
+    if 2 * edge_cells < ny and 2 * edge_cells < nx:
+        occ[:edge_cells, :] = True
+        occ[-edge_cells:, :] = True
+        occ[:, :edge_cells] = True
+        occ[:, -edge_cells:] = True
+
+    soft_penalty = np.zeros((ny, nx), dtype=np.float32)
+
+    # Universal soft penalty over active HS signal pad escape fields (any IC, any rotation!)
+    r_hs_pen = 1.15
+    for hpx, hpy in hs_pad_positions:
+        ix0 = max(0, int(math.floor((hpx - r_hs_pen) / grid_mm)))
+        ix1 = min(nx - 1, int(math.ceil((hpx + r_hs_pen) / grid_mm)))
+        iy0 = max(0, int(math.floor((hpy - r_hs_pen) / grid_mm)))
+        iy1 = min(ny - 1, int(math.ceil((hpy + r_hs_pen) / grid_mm)))
+        if ix0 <= ix1 and iy0 <= iy1:
+            xs = np.arange(ix0, ix1 + 1) * grid_mm
+            ys = np.arange(iy0, iy1 + 1) * grid_mm
+            gx, gy = np.meshgrid(xs, ys)
+            mask = ((gx - hpx) ** 2 + (gy - hpy) ** 2) <= (r_hs_pen * r_hs_pen)
+            soft_penalty[iy0 : iy1 + 1, ix0 : ix1 + 1] = np.maximum(
+                soft_penalty[iy0 : iy1 + 1, ix0 : ix1 + 1],
+                np.where(mask, np.float32(25.0), np.float32(0.0)),
+            )
+
+    # Soft-penalize other-net local copper zones on this layer (e.g. local In2.Cu VTT island)
+    for zpoly in other_local_zones:
+        zbuf = zpoly.buffer(0.5 * width_mm + 0.35)
+        zx0, zy0, zx1, zy1 = zbuf.bounds
+        ix0 = max(0, int(math.floor(zx0 / grid_mm)))
+        ix1 = min(nx - 1, int(math.ceil(zx1 / grid_mm)))
+        iy0 = max(0, int(math.floor(zy0 / grid_mm)))
+        iy1 = min(ny - 1, int(math.ceil(zy1 / grid_mm)))
+        for iy in range(iy0, iy1 + 1):
+            wy = iy * grid_mm
+            for ix in range(ix0, ix1 + 1):
+                if zbuf.contains(Point(ix * grid_mm, wy)):
+                    soft_penalty[iy, ix] = max(soft_penalty[iy, ix], 80.0)
+
+    # Hard-block other-net vias
+    for vn_id, vx, vy, vpad in all_vias:
+        if vn_id == net_id:
+            continue
+        r_blk = 0.5 * vpad + 0.5 * width_mm + 0.26
+        ix0 = max(0, int(math.floor((vx - r_blk) / grid_mm)))
+        ix1 = min(nx - 1, int(math.ceil((vx + r_blk) / grid_mm)))
+        iy0 = max(0, int(math.floor((vy - r_blk) / grid_mm)))
+        iy1 = min(ny - 1, int(math.ceil((vy + r_blk) / grid_mm)))
+        if ix0 <= ix1 and iy0 <= iy1:
+            xs = np.arange(ix0, ix1 + 1) * grid_mm
+            ys = np.arange(iy0, iy1 + 1) * grid_mm
+            gx, gy = np.meshgrid(xs, ys)
+            occ[iy0 : iy1 + 1, ix0 : ix1 + 1] |= ((gx - vx) ** 2 + (gy - vy) ** 2) <= r_blk * r_blk
+
+    # Hard-block other-net pads on this layer
+    for pn_id, px, py, prx, pry in layer_pads:
+        if pn_id == net_id:
+            continue
+        hx = prx + 0.5 * width_mm + 0.25
+        hy = pry + 0.5 * width_mm + 0.25
+        ix0 = max(0, int(math.floor((px - hx) / grid_mm)))
+        ix1 = min(nx - 1, int(math.ceil((px + hx) / grid_mm)))
+        iy0 = max(0, int(math.floor((py - hy) / grid_mm)))
+        iy1 = min(ny - 1, int(math.ceil((py + hy) / grid_mm)))
+        if ix0 <= ix1 and iy0 <= iy1:
+            occ[iy0 : iy1 + 1, ix0 : ix1 + 1] = True
+
+    # Hard-block other-net segments on this layer
+    for sn_id, (ax, ay), (bx, by), sw in existing_layer_segs:
+        if sn_id == net_id:
+            continue
+        r_blk = 0.5 * sw + 0.5 * width_mm + 0.27
+        ix0 = max(0, int(math.floor((min(ax, bx) - r_blk) / grid_mm)))
+        ix1 = min(nx - 1, int(math.ceil((max(ax, bx) + r_blk) / grid_mm)))
+        iy0 = max(0, int(math.floor((min(ay, by) - r_blk) / grid_mm)))
+        iy1 = min(ny - 1, int(math.ceil((max(ay, by) + r_blk) / grid_mm)))
+        if ix0 <= ix1 and iy0 <= iy1:
+            xs = np.arange(ix0, ix1 + 1) * grid_mm
+            ys = np.arange(iy0, iy1 + 1) * grid_mm
+            gx, gy = np.meshgrid(xs, ys)
+            dx, dy = bx - ax, by - ay
+            l2 = dx * dx + dy * dy
+            t = np.clip(((gx - ax) * dx + (gy - ay) * dy) / max(l2, 1e-12), 0.0, 1.0)
+            d2 = (gx - (ax + t * dx)) ** 2 + (gy - (ay + t * dy)) ** 2
+            occ[iy0 : iy1 + 1, ix0 : ix1 + 1] |= d2 <= r_blk * r_blk
+
+    def _to_grid(pt: Tuple[float, float]) -> Tuple[int, int]:
+        return (
+            max(0, min(nx - 1, int(round(pt[0] / grid_mm)))),
+            max(0, min(ny - 1, int(round(pt[1] / grid_mm)))),
+        )
+
+    def _point_has_true_drc_clearance(wx: float, wy: float, min_clr: float = 0.17) -> bool:
+        if wx < 0.35 or wy < 0.35 or wx > board_w_mm - 0.35 or wy > board_h_mm - 0.35:
+            return False
+        for vn_id, vx, vy, vpad in all_vias:
+            if vn_id != net_id and math.hypot(wx - vx, wy - vy) < 0.5 * vpad + 0.5 * width_mm + min_clr:
+                return False
+        for pn_id, px, py, prx, pry in layer_pads:
+            if pn_id != net_id:
+                dx = max(0.0, abs(wx - px) - prx)
+                dy = max(0.0, abs(wy - py) - pry)
+                if math.hypot(dx, dy) < 0.5 * width_mm + min_clr:
+                    return False
+        for sn_id, (ax, ay), (bx, by), sw in existing_layer_segs:
+            if sn_id != net_id:
+                dx, dy = bx - ax, by - ay
+                l2 = dx * dx + dy * dy
+                t = max(0.0, min(1.0, ((wx - ax) * dx + (wy - ay) * dy) / max(l2, 1e-12)))
+                if math.hypot(wx - (ax + t * dx), wy - (ay + t * dy)) < 0.5 * sw + 0.5 * width_mm + min_clr:
+                    return False
+        return True
+
+    # Ensure each port and any valid >=0.17mm-clear 1-ring escape cell around tight BGA ports are open
+    for plist in ports_by_cluster.values():
+        for pt in plist:
+            gx0, gy0 = _to_grid(pt)
+            occ[gy0, gx0] = False
+            for ox in (-1, 0, 1):
+                for oy in (-1, 0, 1):
+                    cx, cy = gx0 + ox, gy0 + oy
+                    if 0 <= cx < nx and 0 <= cy < ny and occ[cy, cx]:
+                        if _point_has_true_drc_clearance(cx * grid_mm, cy * grid_mm):
+                            occ[cy, cx] = False
+
+    dirs = (
+        (1, 0, 1.0),
+        (-1, 0, 1.0),
+        (0, 1, 1.0),
+        (0, -1, 1.0),
+        (1, 1, 1.41421356),
+        (1, -1, 1.41421356),
+        (-1, 1, 1.41421356),
+        (-1, -1, 1.41421356),
+    )
+
+    def _astar_multi_start_to_tree(
+        starts: Sequence[Tuple[float, float]],
+        goal_cells: Set[Tuple[int, int]],
+        goal_world: Dict[Tuple[int, int], Tuple[float, float]],
+    ) -> Tuple[List[Tuple[int, int]], List[Tuple[Tuple[float, float], Tuple[float, float]]], Tuple[float, float]]:
+        goals_list = list(goal_cells)
+
+        def _heur(cx: int, cy: int) -> float:
+            # Octile distance heuristic
+            best = 1e30
+            for gx_, gy_ in goals_list:
+                adx = abs(gx_ - cx)
+                ady = abs(gy_ - cy)
+                d = max(adx, ady) + 0.41421356 * min(adx, ady)
+                if d < best:
+                    best = d
+            return best
+
+        g_score: Dict[Tuple[int, int], float] = {}
+        parent: Dict[Tuple[int, int], Optional[Tuple[int, int]]] = {}
+        start_world_by_cell: Dict[Tuple[int, int], Tuple[float, float]] = {}
+        pq: List[Tuple[float, float, int, int]] = []
+
+        for spt in starts:
+            sc = _to_grid(spt)
+            occ[sc[1], sc[0]] = False
+            if sc not in g_score:
+                g_score[sc] = 0.0
+                parent[sc] = None
+                start_world_by_cell[sc] = (_round_mm(spt[0]), _round_mm(spt[1]))
+                heapq.heappush(pq, (_heur(sc[0], sc[1]), 0.0, sc[0], sc[1]))
+
+        for gc in goals_list:
+            occ[gc[1], gc[0]] = False
+
+        hit: Optional[Tuple[int, int]] = None
+        while pq:
+            _f, g, ux, uy = heapq.heappop(pq)
+            if (ux, uy) in goal_cells:
+                hit = (ux, uy)
+                break
+            if g > g_score.get((ux, uy), 1e30) + 1e-9:
+                continue
+            p_prev = parent[(ux, uy)]
+            pdx = (ux - p_prev[0]) if p_prev is not None else 0
+            pdy = (uy - p_prev[1]) if p_prev is not None else 0
+            for dx, dy, step in dirs:
+                vx, vy = ux + dx, uy + dy
+                if not (0 <= vx < nx and 0 <= vy < ny) or occ[vy, vx]:
+                    continue
+                if dx != 0 and dy != 0 and occ[uy, vx] and occ[vy, ux]:
+                    continue
+                bend = 0.03 if (p_prev is not None and (dx != pdx or dy != pdy)) else 0.0
+                ng = g + step + bend + float(soft_penalty[vy, vx])
+                if ng < g_score.get((vx, vy), 1e30):
+                    g_score[(vx, vy)] = ng
+                    parent[(vx, vy)] = (ux, uy)
+                    heapq.heappush(pq, (ng + _heur(vx, vy), ng, vx, vy))
+
+        if hit is None:
+            raise RuntimeError(
+                f"Failed to route {layer} trunk (net_id={net_id}) from {starts[:2]} at grid={grid_mm} mm"
+            )
+
+        path_g: List[Tuple[int, int]] = []
+        cur: Optional[Tuple[int, int]] = hit
+        while cur is not None:
+            path_g.append(cur)
+            cur = parent[cur]
+        path_g.reverse()
+
+        start_w = start_world_by_cell[path_g[0]]
+        end_w = goal_world.get(hit, (_round_mm(hit[0] * grid_mm), _round_mm(hit[1] * grid_mm)))
+        if len(path_g) == 1:
+            if math.hypot(end_w[0] - start_w[0], end_w[1] - start_w[1]) > 1e-4:
+                return path_g, [(start_w, end_w)], end_w
+            return path_g, [], end_w
+
+        wpts: List[Tuple[float, float]] = [start_w]
+        for gx_, gy_ in path_g[1:-1]:
+            wpts.append((_round_mm(gx_ * grid_mm), _round_mm(gy_ * grid_mm)))
+        wpts.append(end_w)
+
+        simp: List[Tuple[float, float]] = [wpts[0]]
+        for pt in wpts[1:]:
+            if len(simp) >= 2:
+                ax, ay = simp[-2]
+                bx, by = simp[-1]
+                cx, cy = pt
+                if abs((bx - ax) * (cy - by) - (by - ay) * (cx - bx)) < 1e-6:
+                    simp[-1] = pt
+                    continue
+            if math.hypot(pt[0] - simp[-1][0], pt[1] - simp[-1][1]) > 1e-4:
+                simp.append(pt)
+        segs = [(a, b) for a, b in zip(simp[:-1], simp[1:])]
+        return path_g, segs, end_w
+
+    cluster_names = sorted(ports_by_cluster.keys())
+    # Seed Steiner tree with first cluster, then greedily attach closest remaining cluster (Prim-Steiner)
+    seed_c = cluster_names[0]
+    remaining_c = set(cluster_names[1:])
+    tree_cells: Set[Tuple[int, int]] = set()
+    tree_world: Dict[Tuple[int, int], Tuple[float, float]] = {}
+    for spt in ports_by_cluster[seed_c]:
+        gc = _to_grid(spt)
+        tree_cells.add(gc)
+        tree_world[gc] = (_round_mm(spt[0]), _round_mm(spt[1]))
+
+    emitted_segs: List[Tuple[Tuple[float, float], Tuple[float, float]]] = []
+
+    try:
+        while remaining_c:
+            # Pick remaining cluster closest in Euclidean distance to current Steiner tree
+            def _dist_to_tree(cname: str) -> float:
+                best = 1e30
+                for pt in ports_by_cluster[cname]:
+                    for tw in tree_world.values():
+                        d = math.hypot(pt[0] - tw[0], pt[1] - tw[1])
+                        if d < best:
+                            best = d
+                return best
+
+            next_c = min(remaining_c, key=lambda c: (_dist_to_tree(c), c))
+            remaining_c.remove(next_c)
+            path_cells, new_segs, join_pt = _astar_multi_start_to_tree(
+                ports_by_cluster[next_c],
+                tree_cells,
+                tree_world,
+            )
+            emitted_segs = _split_segments_at_point(emitted_segs, join_pt)
+            emitted_segs.extend(new_segs)
+            for gc in path_cells:
+                tree_cells.add(gc)
+                tree_world.setdefault(gc, (_round_mm(gc[0] * grid_mm), _round_mm(gc[1] * grid_mm)))
+            if new_segs:
+                tree_world[path_cells[0]] = new_segs[0][0]
+                tree_world[path_cells[-1]] = new_segs[-1][1]
+    except RuntimeError:
+        if grid_mm > 0.11:
+            return _route_universal_steiner_trunk(
+                board_w_mm=board_w_mm,
+                board_h_mm=board_h_mm,
+                net_id=net_id,
+                layer=layer,
+                width_mm=width_mm,
+                ports_by_cluster=ports_by_cluster,
+                all_vias=all_vias,
+                layer_pads=layer_pads,
+                existing_layer_segs=existing_layer_segs,
+                hs_pad_positions=hs_pad_positions,
+                other_local_zones=other_local_zones,
+                edge_margin_mm=max(0.45, edge_margin_mm - 0.15),
+                grid_mm=0.10,
+            )
+        raise
+
+    return emitted_segs
+
+
+def _build_cluster_side_envelopes(
+    *,
+    board: BoardModel,
+    clusters: Dict[str, Set[str]],
+    courtyards: Dict[str, Polygon],
+    via_clusters: Sequence[Optional[str]],
+    kept_segments: Sequence[
+        Tuple[Optional[int], str, int, str, Tuple[float, float], Tuple[float, float], float]
+    ],
+) -> Tuple[
+    Dict[str, BaseGeometry],
+    Dict[str, BaseGeometry],
+    Dict[str, Dict[str, BaseGeometry]],
+    Dict[str, BaseGeometry],
+]:
+    """Build exact per-cluster Shapely mechanical unions for F.Cu, B.Cu, inner layers, and full envelope."""
+    fcu_geoms: Dict[str, List[BaseGeometry]] = {c: [] for c in clusters}
+    bcu_geoms: Dict[str, List[BaseGeometry]] = {c: [] for c in clusters}
+    inner_geoms: Dict[str, Dict[str, List[BaseGeometry]]] = {c: defaultdict(list) for c in clusters}
+    all_geoms: Dict[str, List[BaseGeometry]] = {c: [] for c in clusters}
+
+    for cname, refs in clusters.items():
+        for ref in refs:
+            fp = board.footprints[ref]
+            poly = courtyards.get(ref)
+            if poly is None or poly.is_empty:
+                poly = _pad_bbox_courtyard(fp.pads)
+            if poly is not None and not poly.is_empty:
+                if fp.layer.upper().startswith("B."):
+                    bcu_geoms[cname].append(poly)
+                else:
+                    fcu_geoms[cname].append(poly)
+                all_geoms[cname].append(poly)
+            for pad in fp.pads:
+                if "*.Cu" in pad.layers:
+                    pr = 0.5 * max(pad.size_mm[0], pad.size_mm[1], 0.1)
+                    p_circ = Point(pad.pos.x, pad.pos.y).buffer(pr, quad_segs=6)
+                    fcu_geoms[cname].append(p_circ)
+                    bcu_geoms[cname].append(p_circ)
+                    all_geoms[cname].append(p_circ)
+
+    for v, vc in zip(board.vias, via_clusters):
+        if vc is None:
+            continue
+        v_circ = Point(v.pos.x, v.pos.y).buffer(0.5 * v.pad_mm, quad_segs=6)
+        fcu_geoms[vc].append(v_circ)
+        bcu_geoms[vc].append(v_circ)
+        for lyr in board.layers:
+            if lyr.startswith("In") and lyr.endswith(".Cu"):
+                inner_geoms[vc][lyr].append(v_circ)
+        all_geoms[vc].append(v_circ)
+
+    for _aidx, cname, _nid, layer, p0, p1, sw in kept_segments:
+        seg_poly = LineString([p0, p1]).buffer(max(0.05, 0.5 * sw), quad_segs=4)
+        all_geoms[cname].append(seg_poly)
+        if layer == "F.Cu":
+            fcu_geoms[cname].append(seg_poly)
+        elif layer == "B.Cu":
+            bcu_geoms[cname].append(seg_poly)
+        elif layer.endswith(".Cu"):
+            inner_geoms[cname][layer].append(seg_poly)
+
+    poly_fcu = {c: unary_union(gs) if gs else Polygon() for c, gs in fcu_geoms.items()}
+    poly_bcu = {c: unary_union(gs) if gs else Polygon() for c, gs in bcu_geoms.items()}
+    poly_inner = {
+        c: {lyr: unary_union(gs) for lyr, gs in lmap.items() if gs}
+        for c, lmap in inner_geoms.items()
+    }
+    poly_all = {c: unary_union(gs) if gs else Polygon() for c, gs in all_geoms.items()}
+    return poly_fcu, poly_bcu, poly_inner, poly_all
+
+
+def _same_side_cluster_distance(
+    c_a: str,
+    off_a: Tuple[float, float],
+    c_b: str,
+    off_b: Tuple[float, float],
+    *,
+    poly_fcu: Dict[str, BaseGeometry],
+    poly_bcu: Dict[str, BaseGeometry],
+    poly_inner: Dict[str, Dict[str, BaseGeometry]],
+) -> float:
+    """Exact minimum same-side / same-layer distance (mm) between rigid clusters ``c_a`` and ``c_b``."""
+    best = float("inf")
+    fa, fb = poly_fcu[c_a], poly_fcu[c_b]
+    if not fa.is_empty and not fb.is_empty:
+        ta = translate(fa, off_a[0], off_a[1])
+        tb = translate(fb, off_b[0], off_b[1])
+        if ta.intersects(tb):
+            return -float(ta.intersection(tb).area + 1e-4)
+        best = min(best, float(ta.distance(tb)))
+
+    ba, bb = poly_bcu[c_a], poly_bcu[c_b]
+    if not ba.is_empty and not bb.is_empty:
+        ta = translate(ba, off_a[0], off_a[1])
+        tb = translate(bb, off_b[0], off_b[1])
+        if ta.intersects(tb):
+            return -float(ta.intersection(tb).area + 1e-4)
+        best = min(best, float(ta.distance(tb)))
+
+    ia = poly_inner.get(c_a, {})
+    ib = poly_inner.get(c_b, {})
+    for lyr in set(ia.keys()) & set(ib.keys()):
+        ta = translate(ia[lyr], off_a[0], off_a[1])
+        tb = translate(ib[lyr], off_b[0], off_b[1])
+        if ta.intersects(tb):
+            return -float(ta.intersection(tb).area + 1e-4)
+        best = min(best, float(ta.distance(tb)))
+
+    return best
+
+
+def _snap_near_axis_unit(vx: float, vy: float, snap_ratio: float = 0.10) -> Tuple[float, float]:
+    """Return unit 2D vector, snapping to exact ``(+-1, 0)`` or ``(0, +-1)`` when nearly axis-aligned."""
+    norm = math.hypot(vx, vy)
+    if norm <= 1e-9:
+        return (1.0, 0.0)
+    ux, uy = vx / norm, vy / norm
+    if abs(uy) <= snap_ratio:
+        return (1.0 if ux >= 0.0 else -1.0, 0.0)
+    if abs(ux) <= snap_ratio:
+        return (0.0, 1.0 if uy >= 0.0 else -1.0)
+    return (ux, uy)
+
+
+def _solve_universal_cluster_offsets(
+    *,
+    board: BoardModel,
+    ctrl_ref: Optional[str],
+    dram_refs: Tuple[str, ...],
+    courtyards: Dict[str, Polygon],
+    hs_net_ids: Set[int],
+    poly_fcu: Dict[str, BaseGeometry],
+    poly_bcu: Dict[str, BaseGeometry],
+    poly_inner: Dict[str, Dict[str, BaseGeometry]],
+    poly_all: Dict[str, BaseGeometry],
+    pitch_3w: float,
+    safety_tracks_3w: float,
+    edge_clearance_mm: float,
+    target_dims_mm: Optional[Tuple[float, float]],
+    heatmap_result: Optional[object],
+) -> Tuple[Dict[str, Tuple[float, float]], float, float, str]:
+    """Solve 2D non-overlapping translations for all ``K`` clusters and normalize to ``(0, 0)..(W, H)``."""
+    anchor_ics = ([ctrl_ref] if ctrl_ref is not None else []) + list(dram_refs)
+    rel_offsets: Dict[str, Tuple[float, float]] = {c: (0.0, 0.0) for c in anchor_ics}
+
+    mode = "target_dims" if target_dims_mm is not None else (
+        "heatmap_guided" if heatmap_result is not None else "netlist_demand"
+    )
+    min_mech_sep = 0.35 if target_dims_mm is not None else 0.48
+
+    # Pre-index HS net membership per IC for netlist crossing demand
+    ic_hs_nets: Dict[str, Set[int]] = {c: set() for c in anchor_ics}
+    for c in anchor_ics:
+        for pad in board.footprints[c].pads:
+            if pad.net_id in hs_net_ids:
+                ic_hs_nets[c].add(pad.net_id)
+
+    dram_net_counts: Dict[int, int] = defaultdict(int)
+    for d in dram_refs:
+        for nid in ic_hs_nets[d]:
+            dram_net_counts[nid] += 1
+    n_multi_dram = sum(1 for _nid, cnt in dram_net_counts.items() if cnt >= 2)
+    n_single_dram = sum(1 for _nid, cnt in dram_net_counts.items() if cnt == 1)
+
+    # Extract heatmap corridor recommendations if present and axis-consistent
+    hm_inter_pushes: Dict[Tuple[str, str], Tuple[str, float]] = {}
+    hm_inter_by_idx: List[Tuple[str, float]] = []
+    hm_ctrl_push: Optional[Tuple[str, float]] = None
+    if heatmap_result is not None:
+        for corr in getattr(heatmap_result, "inter_dram_corridors", ()) or ():
+            ra = str(getattr(corr, "left_or_top_ref", ""))
+            rb = str(getattr(corr, "right_or_bottom_ref", ""))
+            ax = str(getattr(corr, "squeeze_axis", ""))
+            c2c = float(getattr(corr, "c2c_pitch_mm", 0.0))
+            push = max(0.0, float(getattr(corr, "recommended_push_closer_mm", 0.0)))
+            if c2c > 1.0:
+                hm_inter_pushes[(ra, rb)] = (ax, push)
+                hm_inter_pushes[(rb, ra)] = (ax, push)
+                hm_inter_by_idx.append((ax, push))
+        ctrl_corr = getattr(heatmap_result, "ctrl_to_dram_corridor", None)
+        if ctrl_corr is not None:
+            c_ax = str(getattr(ctrl_corr, "squeeze_axis", ""))
+            c_push = max(0.0, float(getattr(ctrl_corr, "recommended_push_closer_mm", 0.0)))
+            hm_ctrl_push = (c_ax, c_push)
+
+    # 1. Place and compact DRAM chain [d_0, d_1, ..., d_{M-1}] along true 2D inter-DRAM vectors
+    placed_drams: List[str] = []
+    if dram_refs:
+        placed_drams.append(dram_refs[0])
+        rel_offsets[dram_refs[0]] = (0.0, 0.0)
+
+    min_inter_dram_floor = max(min_mech_sep, 1.25 * safety_tracks_3w * pitch_3w)
+
+    for idx in range(1, len(dram_refs)):
+        d_cur = dram_refs[idx]
+        cur_pos = board.footprints[d_cur].pos
+        # Attach to closest already-placed DRAM in source space
+        d_parent = min(
+            placed_drams,
+            key=lambda dp: math.hypot(
+                cur_pos.x - board.footprints[dp].pos.x,
+                cur_pos.y - board.footprints[dp].pos.y,
+            ),
+        )
+        p_pos = board.footprints[d_parent].pos
+        vx, vy = cur_pos.x - p_pos.x, cur_pos.y - p_pos.y
+        dist_src = math.hypot(vx, vy)
+        ux, uy = _snap_near_axis_unit(vx, vy)
+        expected_axis = "X" if abs(ux) >= abs(uy) else "Y"
+
+        base_off = rel_offsets[d_parent]
+        src_gap = min(
+            _same_side_cluster_distance(
+                d_cur,
+                base_off,
+                dp,
+                rel_offsets[dp],
+                poly_fcu=poly_fcu,
+                poly_bcu=poly_bcu,
+                poly_inner=poly_inner,
+            )
+            for dp in placed_drams
+        )
+
+        n_shared = len(ic_hs_nets[d_parent] & ic_hs_nets[d_cur])
+        demand_gap = max(min_mech_sep, (safety_tracks_3w + 0.15 * n_shared) * pitch_3w)
+
+        if target_dims_mm is not None:
+            # Estimate target gap along expected_axis from target_dims_mm budget
+            target_span = target_dims_mm[0] if expected_axis == "X" else target_dims_mm[1]
+            avail_span = target_span - 2.0 * edge_clearance_mm
+            total_w = sum(
+                (poly_all[d].bounds[2] - poly_all[d].bounds[0])
+                if expected_axis == "X"
+                else (poly_all[d].bounds[3] - poly_all[d].bounds[1])
+                for d in dram_refs
+            )
+            even_gap = (avail_span - total_w) / max(1, len(dram_refs) - 1)
+            desired_gap = max(min_mech_sep, min(demand_gap, even_gap))
+        else:
+            hm_match = hm_inter_pushes.get((d_parent, d_cur))
+            if hm_match is None and idx - 1 < len(hm_inter_by_idx):
+                hm_match = hm_inter_by_idx[idx - 1]
+            if hm_match is not None and hm_match[0] == expected_axis:
+                desired_gap = max(min_inter_dram_floor, src_gap - hm_match[1])
+            else:
+                desired_gap = min(src_gap, demand_gap) if src_gap >= min_mech_sep else min_mech_sep
+
+        def _dram_min_clr(slide_s: float) -> float:
+            cand_off = (base_off[0] - slide_s * ux, base_off[1] - slide_s * uy)
+            return min(
+                _same_side_cluster_distance(
+                    d_cur,
+                    cand_off,
+                    dp,
+                    rel_offsets[dp],
+                    poly_fcu=poly_fcu,
+                    poly_bcu=poly_bcu,
+                    poly_inner=poly_inner,
+                )
+                for dp in placed_drams
+            )
+
+        if src_gap > desired_gap + 1e-4:
+            lo_s, hi_s = 0.0, dist_src
+            for _ in range(28):
+                mid_s = 0.5 * (lo_s + hi_s)
+                if _dram_min_clr(mid_s) >= desired_gap:
+                    lo_s = mid_s
+                else:
+                    hi_s = mid_s
+            best_s = lo_s
+        elif src_gap < min_mech_sep - 1e-4:
+            # Push apart slightly if source had an overlap
+            lo_s, hi_s = -dist_src, 0.0
+            for _ in range(24):
+                mid_s = 0.5 * (lo_s + hi_s)
+                if _dram_min_clr(mid_s) >= min_mech_sep:
+                    lo_s = mid_s
+                else:
+                    hi_s = mid_s
+            best_s = lo_s
+        else:
+            best_s = 0.0
+
+        rel_offsets[d_cur] = (base_off[0] - best_s * ux, base_off[1] - best_s * uy)
+        placed_drams.append(d_cur)
+
+    # 2. Place controller relative to compacted DRAM group along true 2D normal + lateral centering
+    if ctrl_ref is not None and placed_drams:
+        ctrl_pos = board.footprints[ctrl_ref].pos
+        ctrl_ic_poly = courtyards[ctrl_ref]
+        dram_ic_polys_shifted = [
+            translate(courtyards[d], rel_offsets[d][0], rel_offsets[d][1]) for d in placed_drams
+        ]
+        dram_ic_union_shifted = unary_union(dram_ic_polys_shifted)
+
+        dram_centers_shifted = [
+            (
+                board.footprints[d].pos.x + rel_offsets[d][0],
+                board.footprints[d].pos.y + rel_offsets[d][1],
+            )
+            for d in placed_drams
+        ]
+        dram_cx_new = float(np.mean([p[0] for p in dram_centers_shifted]))
+        dram_cy_new = float(np.mean([p[1] for p in dram_centers_shifted]))
+
+        dram_centers_src = [(board.footprints[d].pos.x, board.footprints[d].pos.y) for d in placed_drams]
+        dram_cx_src = float(np.mean([p[0] for p in dram_centers_src]))
+        dram_cy_src = float(np.mean([p[1] for p in dram_centers_src]))
+
+        # Determine intrinsic 2D tangent t_hat (along DRAM row/col) and normal n_hat (DRAM -> CTRL)
+        if len(placed_drams) >= 2:
+            p_first = dram_centers_shifted[0]
+            p_last = dram_centers_shifted[-1]
+            chain_dx, chain_dy = p_last[0] - p_first[0], p_last[1] - p_first[1]
+            tx, ty = _snap_near_axis_unit(chain_dx, chain_dy)
+            wx, wy = ctrl_pos.x - dram_cx_src, ctrl_pos.y - dram_cy_src
+            # Perpendicular normal pointing from DRAM centroid toward controller
+            px_perp = wx - (wx * tx + wy * ty) * tx
+            py_perp = wy - (wx * tx + wy * ty) * ty
+            if math.hypot(px_perp, py_perp) > 1.0:
+                nx_u, ny_u = _snap_near_axis_unit(px_perp, py_perp)
+            else:
+                nx_u, ny_u = _snap_near_axis_unit(-ty, tx)
+                if nx_u * wx + ny_u * wy < 0.0:
+                    nx_u, ny_u = -nx_u, -ny_u
+        else:
+            # 1-DRAM layout: choose primary separating axis of IC courtyards
+            d0_poly_src = courtyards[placed_drams[0]]
+            cb = ctrl_ic_poly.bounds
+            db = d0_poly_src.bounds
+            sep_x = max(0.0, db[0] - cb[2], cb[0] - db[2])
+            sep_y = max(0.0, db[1] - cb[3], cb[1] - db[3])
+            wx, wy = ctrl_pos.x - dram_cx_src, ctrl_pos.y - dram_cy_src
+            if sep_y > sep_x + 1e-3 or (abs(sep_y - sep_x) <= 1e-3 and abs(wy) >= abs(wx)):
+                nx_u, ny_u = (0.0, 1.0 if wy >= 0.0 else -1.0)
+                tx, ty = (1.0, 0.0)
+            else:
+                nx_u, ny_u = (1.0 if wx >= 0.0 else -1.0, 0.0)
+                tx, ty = (0.0, 1.0)
+
+        ctrl_squeeze_axis = "X" if abs(nx_u) >= abs(ny_u) else "Y"
+
+        # Source IC courtyard gap between controller and DRAMs
+        src_dram_ic_union = unary_union([courtyards[d] for d in placed_drams])
+        src_ic_crt_gap = float(ctrl_ic_poly.distance(src_dram_ic_union))
+
+        demand_ctrl_crt_gap = max(
+            1.50,
+            (safety_tracks_3w + 0.25 * n_multi_dram + 0.075 * n_single_dram) * pitch_3w,
+        )
+        min_ctrl_crt_floor = max(1.50, (safety_tracks_3w + 0.14 * n_multi_dram) * pitch_3w)
+
+        if target_dims_mm is not None:
+            # Maximize controller-to-DRAM channel within target_dims_mm while staying >= min_mech_sep
+            desired_ctrl_crt_gap = min_mech_sep
+        elif hm_ctrl_push is not None and hm_ctrl_push[0] == ctrl_squeeze_axis:
+            desired_ctrl_crt_gap = max(min_ctrl_crt_floor, src_ic_crt_gap - hm_ctrl_push[1])
+        else:
+            desired_ctrl_crt_gap = min(src_ic_crt_gap, demand_ctrl_crt_gap)
+
+        # Anchor controller center at DRAM centroid + s_perp * n_hat + delta_lat * t_hat
+        # so delta_lat = 0 centers controller symmetrically over the compacted DRAM group!
+        base_shift_x = dram_cx_new - ctrl_pos.x
+        base_shift_y = dram_cy_new - ctrl_pos.y
+        orig_perp = max(
+            15.0,
+            abs((ctrl_pos.x - dram_cx_src) * nx_u + (ctrl_pos.y - dram_cy_src) * ny_u) + 25.0,
+        )
+
+        def _solve_perp_for_lat(delta_lat: float, req_crt_gap: float) -> Tuple[float, Tuple[float, float]]:
+            lo_p, hi_p = 0.0, orig_perp
+            for _ in range(30):
+                mid_p = 0.5 * (lo_p + hi_p)
+                cand_off = (
+                    base_shift_x + delta_lat * tx + mid_p * nx_u,
+                    base_shift_y + delta_lat * ty + mid_p * ny_u,
+                )
+                mech_d = min(
+                    _same_side_cluster_distance(
+                        ctrl_ref,
+                        cand_off,
+                        dp,
+                        rel_offsets[dp],
+                        poly_fcu=poly_fcu,
+                        poly_bcu=poly_bcu,
+                        poly_inner=poly_inner,
+                    )
+                    for dp in placed_drams
+                )
+                ic_d = float(
+                    translate(ctrl_ic_poly, cand_off[0], cand_off[1]).distance(dram_ic_union_shifted)
+                )
+                # Must also lie on the +n_hat side of DRAM centroid
+                proj_ok = mid_p >= 1.0
+                if proj_ok and mech_d >= min_mech_sep and ic_d >= req_crt_gap:
+                    hi_p = mid_p
+                else:
+                    lo_p = mid_p
+            final_off = (
+                base_shift_x + delta_lat * tx + hi_p * nx_u,
+                base_shift_y + delta_lat * ty + hi_p * ny_u,
+            )
+            return hi_p, final_off
+
+        if target_dims_mm is not None:
+            # Push controller toward outer board edge along +n_hat to maximize corridor inside target_dims_mm
+            req_gap = min_mech_sep
+        else:
+            req_gap = desired_ctrl_crt_gap
+
+        # Search delta_lat = 0.0 first (exact symmetry), plus small lateral shifts in case an asymmetric
+        # passive arm (e.g. east/west decoupling column) can be cleared to save perpendicular height
+        lat_candidates = [0.0] + [s * step for step in (0.5, 1.0, 1.5, 2.5, 3.5, 5.0) for s in (-1.0, 1.0)]
+        best_ctrl_off: Tuple[float, float] = (0.0, 0.0)
+        best_obj = float("inf")
+        dram_env_union = unary_union(
+            [translate(poly_all[d], rel_offsets[d][0], rel_offsets[d][1]) for d in placed_drams]
+        )
+
+        for d_lat in lat_candidates:
+            _sp, cand_off = _solve_perp_for_lat(d_lat, req_gap)
+            full_env = unary_union([dram_env_union, translate(poly_all[ctrl_ref], cand_off[0], cand_off[1])])
+            bx0, by0, bx1, by1 = full_env.bounds
+            w_cand = (bx1 - bx0) + 2.0 * edge_clearance_mm
+            h_cand = (by1 - by0) + 2.0 * edge_clearance_mm
+            if target_dims_mm is not None:
+                over_w = max(0.0, w_cand - target_dims_mm[0])
+                over_h = max(0.0, h_cand - target_dims_mm[1])
+                obj = 1e4 * (over_w + over_h) + w_cand * h_cand + 1.5 * abs(d_lat)
+            else:
+                # Strongly prefer exact symmetry (d_lat = 0) unless shifting saves significant area
+                obj = w_cand * h_cand + 6.0 * abs(d_lat)
+            if obj < best_obj:
+                best_obj = obj
+                best_ctrl_off = cand_off
+
+        if target_dims_mm is not None:
+            # Expand controller outward along +n_hat up to target_dims_mm edge clearance to maximize routing channel!
+            full_without_ctrl = dram_env_union
+            fx0, fy0, fx1, fy1 = full_without_ctrl.bounds
+            target_span_perp = target_dims_mm[0] if ctrl_squeeze_axis == "X" else target_dims_mm[1]
+            avail_perp = target_span_perp - 2.0 * edge_clearance_mm
+            lo_extra, hi_extra = 0.0, max(0.0, avail_perp)
+            for _ in range(24):
+                mid_e = 0.5 * (lo_extra + hi_extra)
+                test_off = (best_ctrl_off[0] + mid_e * nx_u, best_ctrl_off[1] + mid_e * ny_u)
+                cb = translate(poly_all[ctrl_ref], test_off[0], test_off[1]).bounds
+                span = (
+                    (max(fx1, cb[2]) - min(fx0, cb[0]))
+                    if ctrl_squeeze_axis == "X"
+                    else (max(fy1, cb[3]) - min(fy0, cb[1]))
+                )
+                if span <= avail_perp + 1e-6:
+                    lo_extra = mid_e
+                else:
+                    hi_extra = mid_e
+            best_ctrl_off = (best_ctrl_off[0] + lo_extra * nx_u, best_ctrl_off[1] + lo_extra * ny_u)
+
+        rel_offsets[ctrl_ref] = best_ctrl_off
+
+    # 3. Normalize entire compacted assembly into (0, 0)..(W, H)
+    moved_all = [translate(poly_all[c], rel_offsets[c][0], rel_offsets[c][1]) for c in anchor_ics if not poly_all[c].is_empty]
+    if not moved_all:
+        raise ValueError("Board contains no valid component geometry to compact")
+    total_bounds = unary_union(moved_all).bounds
+    min_x, min_y, max_x, max_y = total_bounds
+    span_x = max_x - min_x
+    span_y = max_y - min_y
+
+    if target_dims_mm is not None:
+        board_w_mm = _round_mm(float(target_dims_mm[0]))
+        board_h_mm = _round_mm(float(target_dims_mm[1]))
+        min_allowed_clr = 0.30
+        if span_x + 2.0 * min_allowed_clr > board_w_mm + 1e-4 or span_y + 2.0 * min_allowed_clr > board_h_mm + 1e-4:
+            raise ValueError(
+                f"target_dims_mm=({board_w_mm}, {board_h_mm}) is too small for rigid clusters "
+                f"(required >= ({span_x + 2.0 * min_allowed_clr:.2f}, {span_y + 2.0 * min_allowed_clr:.2f}) mm)"
+            )
+    else:
+        # Round up to clean 0.5 mm CAD increments (preserves exact W<->H swap under 90-deg rotation!)
+        board_w_mm = _round_mm(math.ceil((span_x + 2.0 * edge_clearance_mm - 1e-6) * 2.0) / 2.0)
+        board_h_mm = _round_mm(math.ceil((span_y + 2.0 * edge_clearance_mm - 1e-6) * 2.0) / 2.0)
+
+    pad_x = 0.5 * (board_w_mm - span_x)
+    pad_y = 0.5 * (board_h_mm - span_y)
+    shift_x = pad_x - min_x
+    shift_y = pad_y - min_y
+
+    final_offsets: Dict[str, Tuple[float, float]] = {
+        c: (_round_mm(rel_offsets[c][0] + shift_x), _round_mm(rel_offsets[c][1] + shift_y))
+        for c in anchor_ics
+    }
+    return final_offsets, board_w_mm, board_h_mm, mode
+
+
+def _reshape_edge_cuts_universal(ast: SexpList, board_w_mm: float, board_h_mm: float) -> None:
+    """Reshape ``gr_rect`` / ``gr_poly`` / ``gr_line`` ``Edge.Cuts`` outlines cleanly to ``(0, 0)..(W, H)``."""
+    w = _round_mm(board_w_mm)
+    h = _round_mm(board_h_mm)
+    edge_tags = {"gr_rect", "gr_poly", "gr_line", "gr_arc", "gr_circle", "gr_curve"}
+    edge_indices: List[Tuple[int, str]] = []
+
+    for idx, child in enumerate(ast):
+        if not (isinstance(child, list) and child):
+            continue
+        tag = symbol_name(child[0])
+        if tag not in edge_tags:
+            continue
+        lyr = find_child(child, "layer")
+        if lyr and len(lyr) >= 2 and _as_str(lyr[1]) == "Edge.Cuts":
+            edge_indices.append((idx, tag))
+
+    rect_idxs = [idx for idx, tag in edge_indices if tag == "gr_rect"]
+    poly_idxs = [idx for idx, tag in edge_indices if tag == "gr_poly"]
+    line_idxs = [idx for idx, tag in edge_indices if tag == "gr_line"]
+
+    if rect_idxs:
+        keep_idx = rect_idxs[0]
+        rect = ast[keep_idx]
+        s = find_child(rect, "start")
+        e = find_child(rect, "end")
+        if s and e:
+            _set_xy(s, 0.0, 0.0)
+            _set_xy(e, w, h)
+        for idx, _tag in reversed(edge_indices):
+            if idx != keep_idx:
+                del ast[idx]
+        return
+
+    if poly_idxs:
+        keep_idx = poly_idxs[0]
+        pnode = ast[keep_idx]
+        pts = find_child(pnode, "pts")
+        new_pts: SexpList = [
+            Symbol("pts"),
+            [Symbol("xy"), 0.0, 0.0],
+            [Symbol("xy"), w, 0.0],
+            [Symbol("xy"), w, h],
+            [Symbol("xy"), 0.0, h],
+        ]
+        if pts is not None:
+            pnode[pnode.index(pts)] = new_pts
+        else:
+            pnode.insert(1, new_pts)
+        for idx, _tag in reversed(edge_indices):
+            if idx != keep_idx:
+                del ast[idx]
+        return
+
+    if line_idxs:
+        first_idx = edge_indices[0][0]
+        template = ast[line_idxs[0]]
+        stroke_node = copy.deepcopy(find_child(template, "stroke"))
+        width_node = copy.deepcopy(find_child(template, "width"))
+        for idx, _tag in reversed(edge_indices):
+            del ast[idx]
+        corners = [((0.0, 0.0), (w, 0.0)), ((w, 0.0), (w, h)), ((w, h), (0.0, h)), ((0.0, h), (0.0, 0.0))]
+        for k, ((x0, y0), (x1, y1)) in enumerate(corners):
+            ln: SexpList = [
+                Symbol("gr_line"),
+                [Symbol("start"), x0, y0],
+                [Symbol("end"), x1, y1],
+            ]
+            if stroke_node is not None:
+                ln.append(copy.deepcopy(stroke_node))
+            elif width_node is not None:
+                ln.append(copy.deepcopy(width_node))
+            else:
+                ln.append([Symbol("stroke"), [Symbol("width"), 0.1], [Symbol("type"), Symbol("default")]])
+            ln.append([Symbol("layer"), "Edge.Cuts"])
+            ln.append([Symbol("uuid"), deterministic_uuid(f"edge_line:{w}x{h}:{k}")])
+            ast.insert(first_idx + k, ln)
+        return
+
+    # Fallback: replace any non-rect/poly/line Edge.Cuts or insert new gr_rect
+    insert_idx = edge_indices[0][0] if edge_indices else len(ast)
+    for idx, _tag in reversed(edge_indices):
+        del ast[idx]
+    if not edge_indices:
+        for idx, child in enumerate(ast):
+            if isinstance(child, list) and child and symbol_name(child[0]) == "footprint":
+                insert_idx = idx
+                break
+    ast.insert(
+        insert_idx,
+        [
+            Symbol("gr_rect"),
+            [Symbol("start"), 0.0, 0.0],
+            [Symbol("end"), w, h],
+            [Symbol("stroke"), [Symbol("width"), 0.1], [Symbol("type"), Symbol("default")]],
+            [Symbol("fill"), Symbol("none")],
+            [Symbol("layer"), "Edge.Cuts"],
+            [Symbol("uuid"), deterministic_uuid(f"edge_rect:{w}x{h}")],
+        ],
+    )
+
+
+def _reshape_zones_universal(
+    *,
+    ast: SexpList,
+    board: BoardModel,
+    src_board_area: float,
+    board_w_mm: float,
+    board_h_mm: float,
+    zone_edge_clearance_mm: float,
+    fp_to_cluster: Dict[str, str],
+    via_clusters: Sequence[Optional[str]],
+    cluster_crt_unions: Dict[str, BaseGeometry],
+    final_offsets: Dict[str, Tuple[float, float]],
+) -> List[Tuple[int, str, Polygon]]:
+    """Reshape full-board plane zones and translate+clip local copper island zones cleanly.
+
+    Returns ``[(zone_net_id, zone_layer, new_zone_polygon), ...]`` for all local island zones
+    so cross-cluster Steiner routing can avoid slicing other-net local copper islands.
+    """
+    m = _round_mm(zone_edge_clearance_mm)
+    w_in = _round_mm(board_w_mm - zone_edge_clearance_mm)
+    h_in = _round_mm(board_h_mm - zone_edge_clearance_mm)
+    plane_coords = [(m, m), (w_in, m), (w_in, h_in), (m, h_in)]
+    inset_box = box(m, m, max(m + 0.1, w_in), max(m + 0.1, h_in))
+    local_zones_out: List[Tuple[int, str, Polygon]] = []
+
+    for z_node in find_all_children(ast, "zone"):
+        # Clear any stale filled_polygon / fill_segments blocks so KiCad refills cleanly
+        for idx in range(len(z_node) - 1, 0, -1):
+            child = z_node[idx]
+            if isinstance(child, list) and child and symbol_name(child[0]) in {"filled_polygon", "fill_segments"}:
+                del z_node[idx]
+
+        poly_node = find_child(z_node, "polygon")
+        if poly_node is None:
+            continue
+        pts_node = find_child(poly_node, "pts")
+        if pts_node is None:
+            continue
+        orig_pts = _parse_xy_pts(pts_node)
+        if len(orig_pts) < 3:
+            continue
+
+        z_poly = _largest_valid_polygon(Polygon(orig_pts))
+        net_node = find_child(z_node, "net")
+        z_nid = int(_as_float(net_node[1])) if net_node and len(net_node) >= 2 else 0
+        lyr_node = find_child(z_node, "layer") or find_child(z_node, "layers")
+        z_layer = _as_str(lyr_node[1]) if lyr_node and len(lyr_node) >= 2 else ""
+
+        if z_poly is None or z_poly.area >= 0.45 * max(src_board_area, 1.0):
+            new_coords = plane_coords
+        else:
+            # Local copper island zone (e.g. Kintex-7 In2.Cu VTT zone): bind to owning cluster(s)
+            z_buf = z_poly.buffer(0.35)
+            owner_counts: Dict[str, int] = defaultdict(int)
+            moved_member_pts: List[Tuple[float, float]] = []
+
+            for ref, fp in board.footprints.items():
+                c_ref = fp_to_cluster[ref]
+                dx, dy = final_offsets[c_ref]
+                for pad in fp.pads:
+                    if pad.net_id == z_nid and z_buf.contains(Point(pad.pos.x, pad.pos.y)):
+                        owner_counts[c_ref] += 1
+                        moved_member_pts.append((pad.pos.x + dx, pad.pos.y + dy))
+
+            for v, vc in zip(board.vias, via_clusters):
+                if vc is not None and v.net_id == z_nid and z_buf.contains(Point(v.pos.x, v.pos.y)):
+                    owner_counts[vc] += 1
+                    dx, dy = final_offsets[vc]
+                    moved_member_pts.append((v.pos.x + dx, v.pos.y + dy))
+
+            if len(owner_counts) == 1:
+                best_c = next(iter(owner_counts.keys()))
+                dx, dy = final_offsets[best_c]
+                moved_poly = translate(z_poly, dx, dy)
+            elif len(owner_counts) > 1 and moved_member_pts:
+                from shapely.geometry import MultiPoint
+
+                moved_poly = MultiPoint(moved_member_pts).convex_hull.buffer(1.2, join_style=2)
+            else:
+                best_c = min(
+                    cluster_crt_unions,
+                    key=lambda c: float(cluster_crt_unions[c].distance(z_poly)),
+                )
+                dx, dy = final_offsets[best_c]
+                moved_poly = translate(z_poly, dx, dy)
+
+            clipped = _largest_valid_polygon(moved_poly.intersection(inset_box))
+            if clipped is None or clipped.area <= 0.05:
+                if moved_member_pts:
+                    from shapely.geometry import MultiPoint
+
+                    clipped = _largest_valid_polygon(
+                        MultiPoint(moved_member_pts).envelope.buffer(0.8, join_style=2).intersection(inset_box)
+                    )
+            if clipped is not None and clipped.area > 0.0:
+                ring = [(_round_mm(x), _round_mm(y)) for x, y in list(clipped.exterior.coords)[:-1]]
+                dedup_ring: List[Tuple[float, float]] = []
+                for pt in ring:
+                    if not dedup_ring or pt != dedup_ring[-1]:
+                        dedup_ring.append(pt)
+                if len(dedup_ring) >= 3 and dedup_ring[0] == dedup_ring[-1]:
+                    dedup_ring.pop()
+                new_coords = dedup_ring if len(dedup_ring) >= 3 else plane_coords
+                if len(dedup_ring) >= 3:
+                    local_zones_out.append((z_nid, z_layer, Polygon(dedup_ring)))
+            else:
+                new_coords = plane_coords
+
+        new_pts_node: SexpList = [Symbol("pts")] + [[Symbol("xy"), x, y] for x, y in new_coords]
+        poly_node[poly_node.index(pts_node)] = new_pts_node
+
+    return local_zones_out
+
+
+def compact_placement_universal(
+    source_pcb: Union[str, Path],
+    output_pcb: Union[str, Path],
+    *,
+    routed_reference_pcb: Optional[Union[str, Path]] = None,
+    target_dims_mm: Optional[Tuple[float, float]] = None,
+    safety_tracks_3w: float = 3.8,
+    edge_clearance_mm: float = 0.65,
+    zone_edge_clearance_mm: float = 0.50,
+    run_drc: bool = False,
+) -> UniversalCompactionResult:
+    """Losslessly compact an arbitrary ``K``-cluster KiCad PCB placement onto ``(0, 0)..(W, H)``.
+
+    Features:
+      - Connectivity-driven ``K``-IC discovery and rigid passive clustering (netlist affinity,
+        local non-HS copper islands, and courtyard proximity; zero hardcoded designators or axes).
+      - Automatic decomposition and 8-direction 45-degree A* Steiner re-routing of ALL cross-cluster
+        non-HS copper trunks on their original copper layer.
+      - 2D non-overlapping cluster translation solver guided by :func:`analyze_board_channel_heatmap`
+        (when ``routed_reference_pcb`` or routed HS copper is present) or unrouted netlist crossing
+        demand, preserving opposite-side (``F.Cu`` vs ``B.Cu``) passive stacking.
+      - Normalized ``(0, 0)..(W, H)`` board coordinates with clean reshaping of ``gr_rect``,
+        ``gr_poly``, or ``gr_line`` ``Edge.Cuts`` outlines plus full-board and local ``zone`` outlines.
+    """
+    src = Path(source_pcb)
+    dst = Path(output_pcb)
+    if not src.exists():
+        raise FileNotFoundError(f"Source PCB not found: {src}")
+    if src.resolve() == dst.resolve():
+        raise ValueError("Refusing to overwrite source_pcb in place")
+
+    src_model = read_kicad_pcb(src)
+    src_outline, src_crts, _srcs = _load_enhanced_geometry(src)
+    for ref, fp in src_model.footprints.items():
+        if ref not in src_crts or src_crts[ref].is_empty:
+            pad_poly = _pad_bbox_courtyard(fp.pads)
+            if pad_poly is not None:
+                src_crts[ref] = pad_poly
+
+    if src_outline is not None and not src_outline.is_empty:
+        sbx0, sby0, sbx1, sby1 = src_outline.bounds
+        src_w_mm = _round_mm(sbx1 - sbx0)
+        src_h_mm = _round_mm(sby1 - sby0)
+        src_board_area = float(src_outline.area)
+    elif src_crts:
+        ub = unary_union(list(src_crts.values())).bounds
+        src_w_mm = _round_mm(ub[2] - ub[0] + 2.0 * edge_clearance_mm)
+        src_h_mm = _round_mm(ub[3] - ub[1] + 2.0 * edge_clearance_mm)
+        src_board_area = float(src_w_mm * src_h_mm)
+    else:
+        src_w_mm, src_h_mm, src_board_area = 0.0, 0.0, 0.0
+
+    hs_net_ids = _extract_universal_hs_net_ids(src_model)
+    src_has_routed_hs = sum(1 for s in src_model.segments if s.net_id in hs_net_ids) >= 8
+
+    ref_path: Optional[Path] = None
+    ref_model: Optional[BoardModel] = None
+    if routed_reference_pcb is not None:
+        ref_path = Path(routed_reference_pcb)
+        if not ref_path.exists():
+            raise FileNotFoundError(f"Routed reference PCB not found: {ref_path}")
+        ref_model = read_kicad_pcb(ref_path)
+    elif src_has_routed_hs:
+        ref_path = src
+        ref_model = src_model
+
+    stackup_name, _w_se, pitch_3w = _detect_stackup_from_board(src_model, hs_net_ids, ref_model)
+
+    heatmap_res: Optional[object] = None
+    if ref_path is not None:
+        try:
+            from ..eval.channel_heatmap import analyze_board_channel_heatmap
+
+            heatmap_res = analyze_board_channel_heatmap(
+                ref_path,
+                stackup=stackup_name,
+                elastic_buffer_mm=round(max(0.80, safety_tracks_3w * pitch_3w), 4),
+            )
+        except Exception:
+            heatmap_res = None
+
+    # 1. Discover K primary IC clusters and assign all footprints & vias
+    ctrl_ref, dram_refs, clusters, fp_to_cluster = _discover_universal_clusters(
+        src_model,
+        src_crts,
+        hs_net_ids,
+        src_board_area,
+    )
+    cluster_crt_unions: Dict[str, BaseGeometry] = {
+        cname: unary_union([src_crts[r] for r in refs if r in src_crts])
+        for cname, refs in clusters.items()
+    }
+
+    pads_by_net: Dict[int, List[Tuple[float, float, str]]] = defaultdict(list)
+    for ref, fp in src_model.footprints.items():
+        for pad in fp.pads:
+            if pad.net_id > 0:
+                pads_by_net[pad.net_id].append((pad.pos.x, pad.pos.y, ref))
+
+    via_clusters: List[Optional[str]] = []
+    for v in src_model.vias:
+        cands = pads_by_net.get(v.net_id, ())
+        if cands:
+            d_min, best_ref = min((math.hypot(v.pos.x - px, v.pos.y - py), r) for px, py, r in cands)
+            if d_min <= 2.50:
+                via_clusters.append(fp_to_cluster[best_ref])
+                continue
+        if src_has_routed_hs and v.net_id in hs_net_ids:
+            via_clusters.append(None)
+            continue
+        vpt = Point(v.pos.x, v.pos.y)
+        via_clusters.append(
+            min(cluster_crt_unions, key=lambda c: (float(cluster_crt_unions[c].distance(vpt)), c))
+        )
+
+    ast = loads_sexp(src.read_text(encoding="utf-8"))
+
+    # 2. Decompose intra-cluster segments vs cross-cluster non-HS copper trunks
+    kept_segments, drop_ast_indices, trunks_to_reroute = _decompose_segments_and_trunks(
+        ast=ast,
+        board=src_model,
+        hs_net_ids=hs_net_ids,
+        strip_routed_hs=src_has_routed_hs,
+        fp_to_cluster=fp_to_cluster,
+        via_clusters=via_clusters,
+        cluster_crt_unions=cluster_crt_unions,
+    )
+
+    # 3. Build exact per-side mechanical envelopes and solve 2D K-cluster translations
+    poly_fcu, poly_bcu, poly_inner, poly_all = _build_cluster_side_envelopes(
+        board=src_model,
+        clusters=clusters,
+        courtyards=src_crts,
+        via_clusters=via_clusters,
+        kept_segments=kept_segments,
+    )
+
+    final_offsets, board_w_mm, board_h_mm, compaction_mode = _solve_universal_cluster_offsets(
+        board=src_model,
+        ctrl_ref=ctrl_ref,
+        dram_refs=dram_refs,
+        courtyards=src_crts,
+        hs_net_ids=hs_net_ids,
+        poly_fcu=poly_fcu,
+        poly_bcu=poly_bcu,
+        poly_inner=poly_inner,
+        poly_all=poly_all,
+        pitch_3w=pitch_3w,
+        safety_tracks_3w=safety_tracks_3w,
+        edge_clearance_mm=edge_clearance_mm,
+        target_dims_mm=target_dims_mm,
+        heatmap_result=heatmap_res,
+    )
+
+    # 4. Translate footprints in AST (preserving rotations, sides, pads, UUIDs verbatim)
+    fp_count = 0
+    for fp_node in find_all_children(ast, "footprint"):
+        ref = _fp_ref(fp_node)
+        if not ref or ref not in fp_to_cluster:
+            continue
+        dx, dy = final_offsets[fp_to_cluster[ref]]
+        at_node = find_child(fp_node, "at")
+        if at_node is None or len(at_node) < 3:
+            raise ValueError(f"Footprint {ref} missing valid (at ...) node")
+        _set_xy(at_node, _as_float(at_node[1]) + dx, _as_float(at_node[2]) + dy)
+        fp_count += 1
+
+    # 5. Translate kept vias (drop routed channel HS vias if source_pcb was pre-routed)
+    via_ast_indices = [
+        idx
+        for idx, child in enumerate(ast)
+        if isinstance(child, list) and child and symbol_name(child[0]) == "via"
+    ]
+    translated_vias: List[Tuple[int, float, float, float]] = []
+    via_count = 0
+    for v_idx_pos, ast_idx in enumerate(via_ast_indices):
+        vc = via_clusters[v_idx_pos] if v_idx_pos < len(via_clusters) else None
+        if vc is None:
+            drop_ast_indices.add(ast_idx)
+            continue
+        v_node = ast[ast_idx]
+        at_node = find_child(v_node, "at")
+        net_node = find_child(v_node, "net")
+        size_node = find_child(v_node, "size")
+        if at_node is None or len(at_node) < 3:
+            continue
+        dx, dy = final_offsets[vc]
+        nvx = _round_mm(_as_float(at_node[1]) + dx)
+        nvy = _round_mm(_as_float(at_node[2]) + dy)
+        _set_xy(at_node, nvx, nvy)
+        vn_id = int(_as_float(net_node[1])) if net_node and len(net_node) >= 2 else 0
+        vpad = _as_float(size_node[1]) if size_node and len(size_node) >= 2 else 0.40
+        translated_vias.append((vn_id, nvx, nvy, vpad))
+        via_count += 1
+
+    # 6. Translate non-Edge.Cuts board-level graphics/arcs with their nearest cluster
+    non_edge_gr_tags = {"gr_text", "gr_text_box", "gr_line", "gr_arc", "gr_circle", "gr_poly", "gr_rect", "arc"}
+    for ast_idx, child in enumerate(ast):
+        if ast_idx in drop_ast_indices or not (isinstance(child, list) and child):
+            continue
+        tag = symbol_name(child[0])
+        if tag not in non_edge_gr_tags:
+            continue
+        lyr_node = find_child(child, "layer")
+        lyr_name = _as_str(lyr_node[1]) if lyr_node and len(lyr_node) >= 2 else ""
+        if lyr_name == "Edge.Cuts":
+            continue
+        anchor_xy: Optional[Tuple[float, float]] = None
+        for key in ("at", "start", "center"):
+            cnode = find_child(child, key)
+            if cnode and len(cnode) >= 3:
+                anchor_xy = (_as_float(cnode[1]), _as_float(cnode[2]))
+                break
+        if anchor_xy is None:
+            pts_n = find_child(child, "pts")
+            pts_list = _parse_xy_pts(pts_n)
+            if pts_list:
+                anchor_xy = pts_list[0]
+        if anchor_xy is None:
+            continue
+        apt = Point(anchor_xy[0], anchor_xy[1])
+        best_c = min(cluster_crt_unions, key=lambda c: float(cluster_crt_unions[c].distance(apt)))
+        dx, dy = final_offsets[best_c]
+        for key in ("at", "start", "mid", "end", "center"):
+            cnode = find_child(child, key)
+            if cnode and len(cnode) >= 3:
+                _set_xy(cnode, _as_float(cnode[1]) + dx, _as_float(cnode[2]) + dy)
+        pts_n = find_child(child, "pts")
+        if pts_n is not None:
+            for xy in pts_n[1:]:
+                if isinstance(xy, list) and xy and symbol_name(xy[0]) == "xy" and len(xy) >= 3:
+                    _set_xy(xy, _as_float(xy[1]) + dx, _as_float(xy[2]) + dy)
+
+    # 7. Translate kept intra-cluster segments and collect per-layer segment obstacles
+    kept_segs_by_layer: Dict[str, List[Tuple[int, Tuple[float, float], Tuple[float, float], float]]] = defaultdict(list)
+    split_new_seg_nodes: List[SexpList] = []
+
+    for opt_aidx, cname, sn_id, layer, p0, p1, sw in kept_segments:
+        dx, dy = final_offsets[cname]
+        np0 = (_round_mm(p0[0] + dx), _round_mm(p0[1] + dy))
+        np1 = (_round_mm(p1[0] + dx), _round_mm(p1[1] + dy))
+        if opt_aidx is not None:
+            seg_node = ast[opt_aidx]
+            s_node = find_child(seg_node, "start")
+            e_node = find_child(seg_node, "end")
+            if s_node is not None and e_node is not None:
+                _set_xy(s_node, np0[0], np0[1])
+                _set_xy(e_node, np1[0], np1[1])
+        else:
+            tag = f"compact_split:{sn_id}:{layer}:{np0}:{np1}"
+            split_new_seg_nodes.append(_make_segment_node(sn_id, layer, np0, np1, sw, tag))
+        kept_segs_by_layer[layer].append((sn_id, np0, np1, sw))
+
+    for ast_idx in sorted(drop_ast_indices, reverse=True):
+        del ast[ast_idx]
+
+    # 8. Reshape Edge.Cuts and all zones (both board-wide plane zones and local copper islands)
+    _reshape_edge_cuts_universal(ast, board_w_mm, board_h_mm)
+    local_zones = _reshape_zones_universal(
+        ast=ast,
+        board=src_model,
+        src_board_area=src_board_area,
+        board_w_mm=board_w_mm,
+        board_h_mm=board_h_mm,
+        zone_edge_clearance_mm=zone_edge_clearance_mm,
+        fp_to_cluster=fp_to_cluster,
+        via_clusters=via_clusters,
+        cluster_crt_unions=cluster_crt_unions,
+        final_offsets=final_offsets,
+    )
+
+    # 9. Re-route all cross-cluster non-HS copper trunks on their original layer
+    pads_by_layer: Dict[str, List[Tuple[int, float, float, float, float]]] = defaultdict(list)
+    translated_hs_pad_pts: List[Tuple[float, float]] = []
+    all_cu_layers = tuple(
+        l for l in src_model.layers if l.endswith(".Cu")
+    ) or ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
+
+    for ref, fp in src_model.footprints.items():
+        dx, dy = final_offsets[fp_to_cluster[ref]]
+        for pad in fp.pads:
+            px, py = pad.pos.x + dx, pad.pos.y + dy
+            if pad.net_id in hs_net_ids:
+                translated_hs_pad_pts.append((px, py))
+            rx = max(0.05, 0.5 * pad.size_mm[0])
+            ry = max(0.05, 0.5 * pad.size_mm[1])
+            rot_mod = abs(pad.rotation_deg) % 180.0
+            if abs(rot_mod - 90.0) < 15.0:
+                rx, ry = ry, rx
+            eff_lyrs = all_cu_layers if "*.Cu" in pad.layers else tuple(
+                l for l in pad.layers if l.endswith(".Cu")
+            )
+            for lyr in eff_lyrs:
+                pads_by_layer[lyr].append((pad.net_id, px, py, rx, ry))
+
+    rerouted_seg_nodes: List[SexpList] = list(split_new_seg_nodes)
+    rerouted_seg_total = 0
+    trunk_edge_margin = max(edge_clearance_mm, zone_edge_clearance_mm + 0.25)
+
+    for t_idx, trunk in enumerate(trunks_to_reroute):
+        moved_ports: Dict[str, List[Tuple[float, float]]] = {}
+        for cname, pts in trunk.ports_by_cluster.items():
+            dx, dy = final_offsets[cname]
+            moved_ports[cname] = [(_round_mm(p[0] + dx), _round_mm(p[1] + dy)) for p in pts]
+
+        other_l_zones = [
+            zpoly
+            for znid, zlyr, zpoly in local_zones
+            if znid != trunk.net_id and (not zlyr or zlyr == trunk.layer)
+        ]
+        new_segs = _route_universal_steiner_trunk(
+            board_w_mm=board_w_mm,
+            board_h_mm=board_h_mm,
+            net_id=trunk.net_id,
+            layer=trunk.layer,
+            width_mm=trunk.width_mm,
+            ports_by_cluster=moved_ports,
+            all_vias=translated_vias,
+            layer_pads=pads_by_layer.get(trunk.layer, ()),
+            existing_layer_segs=kept_segs_by_layer[trunk.layer],
+            hs_pad_positions=translated_hs_pad_pts,
+            other_local_zones=other_l_zones,
+            edge_margin_mm=trunk_edge_margin,
+        )
+        for k, (p0, p1) in enumerate(new_segs):
+            tag = f"univ_trunk:{board_w_mm}x{board_h_mm}:{t_idx}:{trunk.net_id}:{trunk.layer}:{k}:{p0}:{p1}"
+            rerouted_seg_nodes.append(
+                _make_segment_node(trunk.net_id, trunk.layer, p0, p1, trunk.width_mm, tag)
+            )
+            kept_segs_by_layer[trunk.layer].append((trunk.net_id, p0, p1, trunk.width_mm))
+        rerouted_seg_total += len(new_segs)
+
+    insert_at = len(ast)
+    for idx, child in enumerate(ast):
+        if isinstance(child, list) and child and symbol_name(child[0]) == "zone":
+            insert_at = idx
+            break
+    for k, seg_node in enumerate(rerouted_seg_nodes):
+        ast.insert(insert_at + k, seg_node)
+
+    # 10. Validate edge clearances and write compacted PCB + companion .kicad_pro
+    min_edge_clr = float("inf")
+    for cname, env_poly in poly_all.items():
+        if env_poly.is_empty:
+            continue
+        dx, dy = final_offsets[cname]
+        x0, y0, x1, y1 = translate(env_poly, dx, dy).bounds
+        min_edge_clr = min(min_edge_clr, x0, y0, board_w_mm - x1, board_h_mm - y1)
+    if min_edge_clr == float("inf"):
+        min_edge_clr = edge_clearance_mm
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(dumps_sexp(ast) + "\n", encoding="utf-8")
+
+    src_pro = src.with_suffix(".kicad_pro")
+    dst_pro = dst.with_suffix(".kicad_pro")
+    if src_pro.exists():
+        shutil.copy2(src_pro, dst_pro)
+
+    # 11. Verify 0.0000 mm^2 same-side courtyard overlap and compute summary metrics
+    metrics = evaluate_placement_density(dst)
+    if metrics.courtyard_overlap_mm2 > _OVERLAP_EPS_MM2:
+        raise ValueError(
+            f"Universal compact placement {board_w_mm}x{board_h_mm} has illegal same-side courtyard overlap: "
+            f"{metrics.courtyard_overlap_mm2:.4f} mm^2 ({metrics.courtyard_overlap_pairs} pairs)"
+        )
+
+    anchor_list = sorted(clusters.keys())
+    min_inter_cluster_gap = float("inf")
+    for i, ca in enumerate(anchor_list):
+        for cb in anchor_list[i + 1 :]:
+            d_ab = _same_side_cluster_distance(
+                ca,
+                final_offsets[ca],
+                cb,
+                final_offsets[cb],
+                poly_fcu=poly_fcu,
+                poly_bcu=poly_bcu,
+                poly_inner=poly_inner,
+            )
+            min_inter_cluster_gap = min(min_inter_cluster_gap, d_ab)
+    if min_inter_cluster_gap == float("inf"):
+        min_inter_cluster_gap = 0.0
+
+    dst_area = max(1e-6, float(board_w_mm * board_h_mm))
+    area_red_pct = (
+        round(100.0 * (1.0 - dst_area / src_board_area), 2)
+        if src_board_area > 1e-6
+        else 0.0
+    )
+
+    seg_count = len(find_all_children(ast, "segment"))
+    drc_errors: Optional[int] = None
+    drc_unconnected: Optional[int] = None
+    if run_drc:
+        report = run_kicad_drc(dst, refill_zones=True, severity_all=True)
+        drc_errors = report.error_count
+        drc_unconnected = report.unconnected_count
+
+    return UniversalCompactionResult(
+        output_pcb=dst,
+        output_pro=dst_pro,
+        source_w_mm=src_w_mm,
+        source_h_mm=src_h_mm,
+        board_w_mm=board_w_mm,
+        board_h_mm=board_h_mm,
+        area_reduction_pct=area_red_pct,
+        ctrl_ref=ctrl_ref,
+        dram_refs=dram_refs,
+        cluster_refs={c: tuple(sorted(refs)) for c, refs in sorted(clusters.items())},
+        cluster_offsets=dict(sorted(final_offsets.items())),
+        compaction_mode=compaction_mode,
+        footprint_count=fp_count,
+        segment_count=seg_count,
+        via_count=via_count,
+        rerouted_trunks_count=len(trunks_to_reroute),
+        rerouted_segments_count=rerouted_seg_total,
+        min_inter_cluster_gap_mm=_round_mm(min_inter_cluster_gap),
+        ctrl_to_dram_gap_mm=_round_mm(metrics.ctrl_to_dram_min_gap_mm),
+        dram_c2c_pitch_mm=_round_mm(metrics.dram_c2c_pitch_mm),
+        min_edge_clearance_mm=_round_mm(min_edge_clr),
+        placement_metrics=metrics,
+        drc_errors=drc_errors,
+        drc_unconnected=drc_unconnected,
+    )
+
+
 __all__ = [
     "U1_CLUSTER_REFS",
     "U2_CLUSTER_REFS",
@@ -995,9 +3211,11 @@ __all__ = [
     "DEFAULT_COMPACT_PRESETS",
     "ElasticChannelReport",
     "CompactionResult",
+    "UniversalCompactionResult",
     "compute_elastic_channel_demand",
     "solve_elastic_compact_offsets",
     "compact_zynq7020_placement",
     "compact_zynq7020_from_heatmap",
     "generate_compact_zynq7020_seeds",
+    "compact_placement_universal",
 ]

@@ -496,3 +496,252 @@ def test_full_71_net_corouting_and_retune_zynq7020_and_compact(
         l_dqs = 0.5 * (dqs_rec.sink_lengths_pos_mm[dref] + dqs_rec.sink_lengths_neg_mm[dref])
         assert 0.0 <= l_ck - l_dqs <= 84.0, f"WL out of range for BYTE{lane_id}@{dref}: CK={l_ck:.2f}, DQS={l_dqs:.2f}"
 
+
+
+# ---------------------------------------------------------------------------
+# Universal arbitrary-orientation / arbitrary-designator / N-DRAM coupled backbones
+# ---------------------------------------------------------------------------
+
+import importlib.util  # noqa: E402
+import re  # noqa: E402
+from types import ModuleType  # noqa: E402
+from typing import Dict, Sequence, Tuple  # noqa: E402
+
+from ddr_router.xp.diff_pair_backbone import (  # noqa: E402
+    _discover_ctrl_and_dram_refs,
+    _footprint_pad_bbox,
+    _is_south_of_2dram_horizontal_layout,
+    _measure_net_sink_paths,
+    _verify_backbone_plan_clean,
+)
+
+KINTEX_PCB = REPO_ROOT / "examples" / "kintex7_7k325t_4x_ddr3_unrouted.kicad_pcb"
+_LAYOUT_HELPERS_PATH = Path(__file__).resolve().parent / "test_universal_arbitrary_layouts.py"
+
+
+def _load_layout_helpers() -> ModuleType:
+    """Load the shared lossless KiCad transformer helpers (rotate / shift / rename / 1-DRAM subset)."""
+    if not _LAYOUT_HELPERS_PATH.is_file():
+        pytest.skip(f"Missing layout transformer helpers: {_LAYOUT_HELPERS_PATH}")
+    spec = importlib.util.spec_from_file_location("_backbone_layout_helpers", _LAYOUT_HELPERS_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _rename_soc_mem_ab(ref: str) -> str:
+    """Fully renamed designators: U1->SOC_CTRL, U2->MEM_A, U3->MEM_B, R_VTTn->RN_TERMn."""
+    fixed = {"U1": "SOC_CTRL", "U2": "MEM_A", "U3": "MEM_B"}
+    if ref in fixed:
+        return fixed[ref]
+    m = re.match(r"^R_VTT(\d+)$", ref)
+    if m:
+        return f"RN_TERM{m.group(1)}"
+    return ref
+
+
+@pytest.fixture(scope="module")
+def universal_layouts(tmp_path_factory: pytest.TempPathFactory) -> Dict[str, Path]:
+    if not ZYNQ_PCB.is_file():
+        pytest.skip(f"Missing board fixture: {ZYNQ_PCB}")
+    helpers = _load_layout_helpers()
+    base = tmp_path_factory.mktemp("backbone_universal_layouts")
+    layouts: Dict[str, Path] = {
+        "rot90_renamed": helpers.transform_and_rename_kicad_pcb(
+            ZYNQ_PCB,
+            base / "zynq_rot90_renamed.kicad_pcb",
+            rot_deg=90.0,
+            shift_xy_mm=(17.3, 23.7),
+            ref_map=helpers.rename_ref_arbitrary,
+            net_map=helpers.rename_net_arbitrary,
+        ),
+        "rot180": helpers.transform_and_rename_kicad_pcb(
+            ZYNQ_PCB,
+            base / "zynq_rot180.kicad_pcb",
+            rot_deg=180.0,
+            shift_xy_mm=(9.5, 12.5),
+        ),
+        "rot270_renamed": helpers.transform_and_rename_kicad_pcb(
+            ZYNQ_PCB,
+            base / "zynq_rot270_renamed.kicad_pcb",
+            rot_deg=270.0,
+            shift_xy_mm=(5.0, 8.0),
+            ref_map=helpers.rename_ref_arbitrary,
+        ),
+        "renamed_soc_mem_ab": helpers.transform_and_rename_kicad_pcb(
+            ZYNQ_PCB,
+            base / "zynq_renamed_soc_mem_ab.kicad_pcb",
+            rot_deg=0.0,
+            ref_map=_rename_soc_mem_ab,
+        ),
+        "one_dram": helpers.build_1dram_subset_pcb(ZYNQ_PCB, base / "zynq_1dram.kicad_pcb"),
+    }
+    if KINTEX_PCB.is_file():
+        layouts["kintex7_4dram"] = KINTEX_PCB
+    return layouts
+
+
+def _load_board(pcb_path: Path, topology_mode: str):
+    cfg = build_preset_config("JLC04161H-3313", "50_100", topology_mode)  # type: ignore[arg-type]
+    board = read_kicad_pcb(pcb_path, cfg)
+    xcfg = XPConfig.from_router_config(cfg)
+    return board, xcfg
+
+
+def _assert_universal_plan_clean(
+    pcb_path: Path,
+    plan: DiffBackbonePlan,
+    *,
+    topology_mode: str,
+    expected_pairs: int,
+    max_skew_mm: float = 0.030,
+) -> None:
+    board, xcfg = _load_board(pcb_path, topology_mode)
+    tag = f"{pcb_path.name}/{topology_mode}"
+
+    assert len(plan.pairs) == expected_pairs, f"{tag}: expected {expected_pairs} pairs, got {len(plan.pairs)}"
+    assert len(plan.locked_net_ids) == 2 * expected_pairs
+
+    bad_bends, total_bends = count_non_obtuse_bends(plan.segments)
+    assert total_bends > 0
+    assert bad_bends == 0, f"{tag}: {bad_bends} non-obtuse bends"
+
+    for pname, pr in plan.pairs.items():
+        assert pr.sink_refs, f"{tag}: {pname} has no sinks"
+        for sref in pr.sink_refs:
+            vp = pr.sink_path_vias_pos[sref]
+            vn = pr.sink_path_vias_neg[sref]
+            assert vp == vn, f"{tag}: {pname}->{sref} via parity P={vp} N={vn}"
+            lp = pr.sink_lengths_pos_mm[sref]
+            ln = pr.sink_lengths_neg_mm[sref]
+            assert abs(lp - ln) <= max_skew_mm, f"{tag}: {pname}->{sref} |L_P - L_N| = {abs(lp - ln):.4f} mm"
+
+    checker = _BackboneCollisionChecker(board, xcfg, exclude_net_ids=plan.locked_net_ids)
+    for v in plan.vias:
+        ok_v, mv = checker.via_is_clean(v.pos, v.net_id)
+        assert ok_v, f"{tag}: via collision on {board.nets[v.net_id].name}@{v.pos} (margin={mv:.4f})"
+        checker.register_via(v)
+    for pr in plan.pairs.values():
+        p_segs = [s for s in pr.segments if s.net_id == pr.pos_net_id]
+        n_segs = [s for s in pr.segments if s.net_id == pr.neg_net_id]
+        ok_p, mp = checker.segments_are_clean(p_segs, partner_net_id=pr.neg_net_id)
+        ok_n, mn = checker.segments_are_clean(n_segs, partner_net_id=pr.pos_net_id)
+        assert ok_p, f"{tag}: {pr.pos_net_name} collision (margin={mp:.4f})"
+        assert ok_n, f"{tag}: {pr.neg_net_name} collision (margin={mn:.4f})"
+        checker.register_segments(pr.segments)
+
+    assert _verify_backbone_plan_clean(board, plan, xcfg, max_skew_mm=max_skew_mm), f"{tag}: plan not clean"
+
+
+def test_discover_ctrl_and_dram_refs_without_hardcoded_designators(universal_layouts: Dict[str, Path]) -> None:
+    expectations: Sequence[Tuple[str, str, int, Tuple[str, ...]]] = (
+        ("rot90_renamed", "SOC_CTRL", 2, ("MEM_NORTH", "MEM_SOUTH")),
+        ("rot270_renamed", "SOC_CTRL", 2, ("MEM_NORTH", "MEM_SOUTH")),
+        ("renamed_soc_mem_ab", "SOC_CTRL", 2, ("MEM_A", "MEM_B")),
+        ("rot180", "U1", 2, ("U2", "U3")),
+        ("one_dram", "U1", 1, ()),
+    )
+    for key, exp_ctrl, exp_n, exp_set in expectations:
+        board, _ = _load_board(universal_layouts[key], "fly_by")
+        ctrl_ref, dram_refs = _discover_ctrl_and_dram_refs(board)
+        assert ctrl_ref == exp_ctrl, f"{key}: ctrl={ctrl_ref}"
+        assert len(dram_refs) == exp_n, f"{key}: drams={dram_refs}"
+        if exp_set:
+            assert set(dram_refs) == set(exp_set), f"{key}: drams={dram_refs}"
+        assert ctrl_ref not in dram_refs
+
+    if "kintex7_4dram" in universal_layouts:
+        board, _ = _load_board(universal_layouts["kintex7_4dram"], "fly_by")
+        ctrl_ref, dram_refs = _discover_ctrl_and_dram_refs(board)
+        assert ctrl_ref == "U1"
+        assert dram_refs == ["U2", "U3", "U4", "U5"], f"Kintex-7 chain order: {dram_refs}"
+
+    # 0-deg renamed Zynq must keep the same West->East chain ordering as the canonical U2 -> U3 row
+    board_ab, _ = _load_board(universal_layouts["renamed_soc_mem_ab"], "fly_by")
+    assert _discover_ctrl_and_dram_refs(board_ab)[1] == ["MEM_A", "MEM_B"]
+
+
+def test_fast_path_gate_only_for_ctrl_south_of_2dram_row(universal_layouts: Dict[str, Path]) -> None:
+    def _gate(pcb_path: Path) -> bool:
+        board, _ = _load_board(pcb_path, "fly_by")
+        ctrl_ref, dram_refs = _discover_ctrl_and_dram_refs(board)
+        dram_bboxes = {r: _footprint_pad_bbox(board, r) for r in dram_refs}
+        return _is_south_of_2dram_horizontal_layout(_footprint_pad_bbox(board, ctrl_ref), dram_refs, dram_bboxes)
+
+    assert _gate(ZYNQ_PCB)
+    assert _gate(universal_layouts["renamed_soc_mem_ab"])
+    for key in ("rot90_renamed", "rot180", "rot270_renamed", "one_dram"):
+        assert not _gate(universal_layouts[key]), f"{key} must not take the South-of-2-DRAM fast path"
+    if "kintex7_4dram" in universal_layouts:
+        assert not _gate(universal_layouts["kintex7_4dram"])
+
+    # Canonical and fully-renamed 0-deg Zynq-7020 keep the reproducible fast coupled scaffold
+    for pcb_path in (ZYNQ_PCB, universal_layouts["renamed_soc_mem_ab"]):
+        board, xcfg = _load_board(pcb_path, "fly_by")
+        plan = synthesize_coupled_diff_backbones(board, xcfg, topology_mode="fly_by")
+        assert plan.diagnostics.get("synthesizer_mode") == "fast_south_2dram", pcb_path.name
+        assert plan.diagnostics.get("used_fast_zynq_scaffold") is True, pcb_path.name
+        _assert_universal_plan_clean(pcb_path, plan, topology_mode="fly_by", expected_pairs=5)
+
+
+@pytest.mark.parametrize(
+    "layout_key,topology_mode,expected_pairs",
+    [
+        ("rot90_renamed", "fly_by", 5),
+        ("rot90_renamed", "t_topology", 5),
+        ("rot180", "daisy_chain", 5),
+        ("rot180", "star", 5),
+        ("rot270_renamed", "multidrop", 5),
+        ("renamed_soc_mem_ab", "t_topology", 5),
+        ("one_dram", "fly_by", 3),
+        ("one_dram", "multidrop", 3),
+        ("kintex7_4dram", "fly_by", 9),
+        ("kintex7_4dram", "t_topology", 9),
+    ],
+)
+def test_universal_backbones_arbitrary_orientation_designators_and_dram_count(
+    universal_layouts: Dict[str, Path],
+    layout_key: str,
+    topology_mode: str,
+    expected_pairs: int,
+) -> None:
+    if layout_key not in universal_layouts:
+        pytest.skip(f"Missing layout fixture: {layout_key}")
+    pcb_path = universal_layouts[layout_key]
+    board, xcfg = _load_board(pcb_path, topology_mode)
+    plan = synthesize_coupled_diff_backbones(board, xcfg, topology_mode=topology_mode)  # type: ignore[arg-type]
+    if layout_key in ("rot90_renamed", "rot180", "rot270_renamed", "one_dram", "kintex7_4dram"):
+        assert plan.diagnostics.get("synthesizer_mode") == "universal_octilinear_astar"
+        assert plan.diagnostics.get("used_fast_zynq_scaffold") is False
+        assert plan.reserved_keepout_segments == []
+        assert len(plan.bays) >= expected_pairs
+    assert plan.diagnostics.get("ctrl_ref") == _discover_ctrl_and_dram_refs(board)[0]
+    _assert_universal_plan_clean(
+        pcb_path, plan, topology_mode=topology_mode, expected_pairs=expected_pairs, max_skew_mm=0.030
+    )
+
+
+def test_measure_net_sink_paths_default_source_ref_is_discovered_ctrl(universal_layouts: Dict[str, Path]) -> None:
+    pcb_path = universal_layouts["rot90_renamed"]
+    board, xcfg = _load_board(pcb_path, "fly_by")
+    plan = synthesize_coupled_diff_backbones(board, xcfg, topology_mode="fly_by")
+    ctrl_ref, dram_refs = _discover_ctrl_and_dram_refs(board)
+    for pr in plan.pairs.values():
+        for nid in (pr.pos_net_id, pr.neg_net_id):
+            auto = _measure_net_sink_paths(board, plan.segments, plan.vias, nid)
+            explicit = _measure_net_sink_paths(board, plan.segments, plan.vias, nid, source_ref=ctrl_ref)
+            assert auto == explicit
+            assert ctrl_ref not in auto
+            assert set(pr.sink_refs) <= set(auto)
+            assert set(auto) <= set(dram_refs) | {
+                p.footprint_ref for p in board.get_pads_by_net(nid) if p.footprint_ref != ctrl_ref
+            }
+
+
+def test_retune_universal_backbones_rot90_closes_phase(universal_layouts: Dict[str, Path]) -> None:
+    pcb_path = universal_layouts["rot90_renamed"]
+    board, xcfg = _load_board(pcb_path, "fly_by")
+    plan = synthesize_coupled_diff_backbones(board, xcfg, topology_mode="fly_by")
+    retuned = retune_coupled_diff_backbones(board, plan, [], [], xcfg, phase_trim_tol_mm=0.020)
+    _assert_universal_plan_clean(pcb_path, retuned, topology_mode="fly_by", expected_pairs=5, max_skew_mm=0.030)

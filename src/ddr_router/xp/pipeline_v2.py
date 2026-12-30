@@ -46,6 +46,7 @@ from shapely.geometry.base import BaseGeometry
 from ..config.presets import build_preset_config
 from ..config.schema import RouterConfig
 from ..escape.pin_swap import apply_pin_swaps_to_board
+from ..eval.channel_heatmap import analyze_board_channel_heatmap
 from ..io.kicad_reader import read_kicad_pcb
 from ..io.kicad_writer import write_kicad_pcb
 from ..length_tune.delay_model import DelayModel
@@ -56,6 +57,7 @@ from ..model.netlist import SignalClass
 from ..model.solution import PinSwapMap, RoutingSolution
 from ..pipeline import _sync_kicad_project_file
 from ..topology import resolve_dram_order, synthesize_topologies
+from ..topology.base import is_vtt_termination_passive, resolve_source_ref
 from ..verify.channel_capacity import analyze_channel_capacity
 from ..verify.hs_auditor import HighSpeedAuditReport, audit_kicad_pcb
 from ..verify.kicad_drc import DRCReport, run_kicad_drc
@@ -134,11 +136,12 @@ class XPPipelineOptions:
     kicad_cli: Optional[Path] = None
     verbose: bool = True
 
-    # 5-Pillar Elastic & Continuous-mm Coupled Diff-Backbone Controls
-    enable_coupled_diff_backbones: Optional[bool] = None  # None = auto for 2-DRAM full-bus boards
+    # 5-Pillar Elastic, Self-Calibration & Continuous-mm Coupled Diff-Backbone Controls
+    auto_calibrate: bool = True
+    enable_coupled_diff_backbones: Optional[bool] = None  # None = auto for >= 1 DRAM & >= 15 HS nets
     enable_elastic_opt: bool = True
     exact_data_vias: Optional[int] = None  # None = auto (2 when diff backbones active, else 0)
-    open_r2: Optional[int] = None  # None = auto (16 for 7628 stackup, 6 for 3313 stackup)
+    open_r2: Optional[int] = None  # None = auto-calibrated from (w_se + 2 * min_clr) / 0.10
     avoid_in2_voids: bool = True
     in2_void_penalty: int = 12
     backbone_extra_slack_mm: Optional[Union[float, Dict[str, float]]] = None
@@ -288,12 +291,16 @@ def _point_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: f
 
 
 def _pad_exact_geometry(pad: Pad, fp_rot_deg: float = 0.0) -> BaseGeometry:
-    """Build exact rotated Shapely geometry for a BGA circle or rectangular SMD pad."""
+    """Build exact rotated Shapely geometry for a BGA circle or rectangular SMD pad.
+
+    KiCad 10 ``.kicad_pcb`` stores absolute world pad rotation in ``pad.rotation_deg``,
+    so avoid double-adding ``fp_rot_deg`` when ``pad.rotation_deg`` is present.
+    """
     w, h = pad.size_mm
     if getattr(pad, "shape", "circle") == "circle" or (abs(w - h) < 1e-4 and w <= 0.56):
         return Point(pad.pos.x, pad.pos.y).buffer(0.5 * max(w, h))
     rect = box(-0.5 * w, -0.5 * h, 0.5 * w, 0.5 * h)
-    rot = (float(fp_rot_deg) + float(getattr(pad, "rotation_deg", 0.0) or 0.0)) % 360.0
+    rot = float(getattr(pad, "rotation_deg", 0.0) or 0.0) % 360.0
     if abs(rot) > 1e-4:
         rect = affinity.rotate(rect, -rot, origin=(0.0, 0.0))
     return affinity.translate(rect, xoff=pad.pos.x, yoff=pad.pos.y)
@@ -1237,10 +1244,15 @@ def _compute_minimax_diff_targets(
         dqs_targets[lid] = round(tgt, 4)
         dqs_by_dram[dref].append(tgt)
 
-    dram_refs = sorted(
-        {bl.dram_ref for bl in board.ddr_groups.byte_lanes.values() if bl.dram_ref in board.footprints},
-        key=lambda r: (board.footprints[r].pos.x, r),
-    )
+    dram_refs = [r for r in resolve_dram_order(board, cfg) if r in board.footprints]
+    if not dram_refs:
+        dram_refs = list(
+            dict.fromkeys(
+                bl.dram_ref
+                for bl in sorted(board.ddr_groups.byte_lanes.values(), key=lambda b: b.lane_id)
+                if bl.dram_ref in board.footprints
+            )
+        )
     rst_ids = set(board.ddr_groups.reset_net_ids)
     acc_ids = [nid for nid in board.ddr_groups.acc_net_ids if nid not in rst_ids]
     ck_targets: Dict[str, float] = {}
@@ -1838,7 +1850,14 @@ def _close_diff_pair_sk1_with_accordions(
     sk1_lim = cfg.skew_budgets.intra_pair_diff_ps
     tpd_diff = cfg.delay_ps_per_mm("F.Cu", is_diff=True)
     dram_refs = resolve_dram_order(board, cfg)
-    vtt_refs = [r for r, fp in board.footprints.items() if fp.is_vtt_resistor or r.upper().startswith("R_VTT")]
+    src_ref = resolve_source_ref(board, cfg)
+    vtt_refs = [
+        r
+        for r, fp in board.footprints.items()
+        if is_vtt_termination_passive(
+            fp, board, cfg, src_ref=src_ref, dram_refs=set(dram_refs)
+        )
+    ]
 
     segs_by_net: Dict[int, List[TraceSegment]] = {}
     for s in solution.segments:
@@ -1954,18 +1973,6 @@ def _build_via_keepouts_for_accordions(
         r_pad = 0.5 * v.pad_mm + xcfg.min_clearance_mm + 0.03
         r_hole = 0.5 * v.drill_mm + xcfg.min_via_hole_clearance_mm + 0.03
         keepouts.append(Point(v.pos.x, v.pos.y).buffer(max(r_pad, r_hole)))
-    # Preserve inter-DRAM horizontal cutline vacancy on uncompacted 2-DRAM boards (C2C >= 24.5 mm)
-    if "U2" in board.footprints and "U3" in board.footprints and "U4" not in board.footprints:
-        u2_p, u3_p = board.footprints["U2"].pos, board.footprints["U3"].pos
-        if u3_p.x - u2_p.x >= 24.5:
-            keepouts.append(
-                box(
-                    u2_p.x + 3.50,
-                    min(u2_p.y, u3_p.y) - 8.00,
-                    u3_p.x - 4.40,
-                    max(u2_p.y, u3_p.y) + 13.50,
-                )
-            )
     return keepouts
 
 
@@ -2684,48 +2691,53 @@ def _preserve_exact_data_via_nets_on_prune(
 
 def _compute_backbone_dq_pin_swaps(
     board: BoardModel,
-    ctrl_ref: str = "U1",
+    ctrl_ref: Optional[str] = None,
 ) -> Dict[Tuple[str, str], Tuple[int, str]]:
-    """Compute coupled-backbone-compatible intra-byte DQ pin swaps.
-
-    Uncrosses any byte lane where >= 3 DQ nets cross from West-of-DQS on ``U1`` to
-    East-of-DQS on the DRAM (or vice versa, e.g. ``BYTE3`` on Zynq-7020), while leaving
-    already-planar byte lanes (``BYTE0..2``) untouched so shoreline escapes never collide
-    with coupled ``DQS`` dogbone vias.
-    """
+    """Compute coupled-backbone-compatible intra-byte DQ pin swaps along arbitrary 2D shoreline axis."""
+    src_ref = ctrl_ref if ctrl_ref is not None else resolve_source_ref(board)
     swaps: Dict[Tuple[str, str], Tuple[int, str]] = {}
     for _lid, bl in sorted(board.ddr_groups.byte_lanes.items()):
         if bl.dqs_pair is None or len(bl.dq_net_ids) < 2:
             continue
-        dqs_u1 = [p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == ctrl_ref]
+        dqs_ctrl = [p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == src_ref]
         dqs_dr = [p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == bl.dram_ref]
-        if not dqs_u1 or not dqs_dr:
+        if not dqs_ctrl or not dqs_dr:
             continue
-        x_dqs_u1 = dqs_u1[0].pos.x
-        x_dqs_dr = dqs_dr[0].pos.x
+        vx = dqs_dr[0].pos.x - dqs_ctrl[0].pos.x
+        vy = dqs_dr[0].pos.y - dqs_ctrl[0].pos.y
+        vlen = math.hypot(vx, vy)
+        tx, ty = (-vy / vlen, vx / vlen) if vlen > 1e-6 else (1.0, 0.0)
+        if tx < 0.0 or (abs(tx) < 1e-6 and ty < 0.0):
+            tx, ty = -tx, -ty
+        nx, ny = -ty, tx
 
-        u1_items: List[Tuple[float, float, int, str]] = []
+        s_dqs_ctrl = dqs_ctrl[0].pos.x * tx + dqs_ctrl[0].pos.y * ty
+        s_dqs_dr = dqs_dr[0].pos.x * tx + dqs_dr[0].pos.y * ty
+
+        ctrl_items: List[Tuple[float, float, int, str]] = []
         dram_pads: List[Tuple[float, float, Pad]] = []
         cross_dqs = 0
         for nid in sorted(bl.dq_net_ids):
-            up = next((p for p in board.get_pads_by_net(nid) if p.footprint_ref == ctrl_ref), None)
+            up = next((p for p in board.get_pads_by_net(nid) if p.footprint_ref == src_ref), None)
             dp = next((p for p in board.get_pads_by_net(nid) if p.footprint_ref == bl.dram_ref), None)
             if up is None or dp is None:
                 continue
-            if (up.pos.x < x_dqs_u1 - 0.10 and dp.pos.x > x_dqs_dr + 0.10) or (
-                up.pos.x > x_dqs_u1 + 0.10 and dp.pos.x < x_dqs_dr - 0.10
+            s_up = up.pos.x * tx + up.pos.y * ty
+            s_dp = dp.pos.x * tx + dp.pos.y * ty
+            if (s_up < s_dqs_ctrl - 0.10 and s_dp > s_dqs_dr + 0.10) or (
+                s_up > s_dqs_ctrl + 0.10 and s_dp < s_dqs_dr - 0.10
             ):
                 cross_dqs += 1
             nname = board.nets[nid].name if nid in board.nets else f"NET_{nid}"
-            u1_items.append((up.pos.x, -up.pos.y, nid, nname))
-            dram_pads.append((dp.pos.x, dp.pos.y, dp))
+            ctrl_items.append((s_up, -(up.pos.x * nx + up.pos.y * ny), nid, nname))
+            dram_pads.append((s_dp, dp.pos.x * nx + dp.pos.y * ny, dp))
 
-        if cross_dqs < 3 or len(u1_items) != len(dram_pads):
+        if cross_dqs < 3 or len(ctrl_items) != len(dram_pads):
             continue
 
-        u1_items.sort()
+        ctrl_items.sort()
         dram_pads.sort(key=lambda item: (item[0], item[1]))
-        for (_ux, _uy, nid, nname), (_dx, _dy, dp) in zip(u1_items, dram_pads):
+        for (_ux, _uy, nid, nname), (_dx, _dy, dp) in zip(ctrl_items, dram_pads):
             if dp.net_id != nid:
                 swaps[(bl.dram_ref, dp.number)] = (nid, nname)
     return swaps
@@ -2921,6 +2933,150 @@ def _filter_sketch_for_coupled_backbones(
 # ---------------------------------------------------------------------------
 
 
+def _sync_topology_refs_on_config(board: BoardModel, cfg: RouterConfig) -> Tuple[str, List[str]]:
+    """Sync dynamic controller ``source_ref``, ``dram_order``, and VTT passive prefix onto ``cfg``."""
+    source_ref = resolve_source_ref(board, cfg)
+    if source_ref:
+        cfg.topology.addr_cmd_ctrl_clock.source_ref = source_ref
+    resolved_drams = resolve_dram_order(board, cfg)
+    if resolved_drams:
+        cfg.topology.addr_cmd_ctrl_clock.dram_order = resolved_drams
+
+    vtt_cfg = cfg.topology.addr_cmd_ctrl_clock.vtt_termination
+    cur_pfx = vtt_cfg.resistor_prefix.upper()
+    if vtt_cfg.enabled and not any(r.upper().startswith(cur_pfx) for r in board.footprints):
+        dram_set = set(resolved_drams)
+        vtt_refs = [
+            r
+            for r, fp in board.footprints.items()
+            if is_vtt_termination_passive(
+                fp, board, cfg, src_ref=source_ref, dram_refs=dram_set
+            )
+        ]
+        if vtt_refs:
+            import re as _re
+
+            prefixes = [
+                _re.sub(r"\d+$", "", r).rstrip("_") or r[:1]
+                for r in vtt_refs
+            ]
+            best_pfx = max(set(prefixes), key=prefixes.count)
+            if best_pfx:
+                vtt_cfg.resistor_prefix = best_pfx
+    return source_ref, resolved_drams
+
+
+def _derive_open_r2_from_stackup(
+    w_se_mm: float,
+    min_clr_mm: float,
+    grid_step_mm: float = 0.10,
+) -> int:
+    """Derive ``native_octilinear`` ``open_r2`` from ``(w_se + 2 * min_clr) / 0.10``."""
+    step = max(0.05, float(grid_step_mm))
+    r_bilateral = (float(w_se_mm) + 2.0 * float(min_clr_mm)) / step
+    r_excl = 0.77 * r_bilateral
+    return max(4, min(25, int(round(r_excl * r_excl))))
+
+
+def _calibrate_native_router_params(
+    board: BoardModel,
+    cfg: RouterConfig,
+    xcfg: XPConfig,
+    opts: XPPipelineOptions,
+) -> Tuple[int, int, int, float, List[Tuple[int, int]]]:
+    """Deterministically self-calibrate ``(open_r2, sp0, via_cost, kappa, retry_schedule)``."""
+    derived_r2 = _derive_open_r2_from_stackup(
+        xcfg.se_width_mm,
+        xcfg.min_clearance_mm,
+        grid_step_mm=opts.grid_step_mm,
+    )
+    is_7628 = "7628" in cfg.stackup.preset
+    eff_open_r2 = (
+        opts.open_r2
+        if opts.open_r2 is not None
+        else (derived_r2 if opts.auto_calibrate else (16 if is_7628 else 6))
+    )
+
+    if not opts.auto_calibrate:
+        seeds = [opts.native_seed] + [s for s in opts.native_retry_seeds if s != opts.native_seed]
+        sp_fixed = 1 if (opts.open_r2 is None and eff_open_r2 >= 12) else opts.native_spread
+        return (
+            eff_open_r2,
+            sp_fixed,
+            opts.native_via_cost,
+            1.50,
+            [(s, sp_fixed) for s in seeds],
+        )
+
+    # Pre-route 3W channel capacity ratio kappa from analyze_board_channel_heatmap
+    n_hs = max(1, len(board.ddr_groups.all_ddr_net_ids))
+    n_shared = (
+        len(board.ddr_groups.acc_net_ids)
+        + len(board.ddr_groups.reset_net_ids)
+        + 2 * len(board.ddr_groups.clock_pairs)
+    )
+    eff_demand = max(float(max(8, n_shared)), 0.38 * float(n_hs))
+    kappa = 1.50
+    try:
+        hm = analyze_board_channel_heatmap(board, stackup=cfg.stackup.preset)
+        ctrl_caps = [
+            g.cap_total_3w
+            for g in hm.corridor_gauge_rungs
+            if "DRAM_ROW" in g.corridor_id
+        ]
+        dram_caps = [
+            g.cap_total_3w
+            for g in hm.corridor_gauge_rungs
+            if "DRAM_ROW" not in g.corridor_id
+        ]
+        bottlenecks: List[float] = []
+        if ctrl_caps:
+            bottlenecks.append(float(np.percentile(ctrl_caps, 15)))
+        if dram_caps:
+            bottlenecks.append(float(np.percentile(dram_caps, 15)))
+        if not bottlenecks and hm.p15_corridor_free_3w_wires > 0:
+            bottlenecks.append(float(hm.p15_corridor_free_3w_wires))
+        if not bottlenecks and hm.ctrl_to_dram_corridor is not None:
+            bottlenecks.append(
+                2.0 * hm.ctrl_to_dram_corridor.cluster_gap_mm / max(hm.pitch_3w_mm, 0.15)
+            )
+        if bottlenecks:
+            kappa = round(min(bottlenecks) / max(eff_demand, 1.0), 3)
+    except Exception:
+        kappa = 1.50
+
+    if kappa >= 1.45:
+        cal_sp0, cal_via = 6, 420
+    elif kappa >= 1.05:
+        cal_sp0, cal_via = 4, 400
+    elif kappa >= 0.80:
+        cal_sp0, cal_via = 3, 360
+    else:
+        cal_sp0, cal_via = 2, 340
+
+    sp0 = opts.native_spread if opts.native_spread != 6 else cal_sp0
+    via_cost = opts.native_via_cost if opts.native_via_cost != 420 else cal_via
+
+    if opts.native_seed == 1 and opts.native_retry_seeds == (7, 19):
+        schedule: List[Tuple[int, int]] = [
+            (1, sp0),
+            (7, sp0),
+            (2, max(2, sp0 - 2)),
+            (11, max(2, sp0 - 3)),
+        ]
+    else:
+        custom_seeds = [opts.native_seed] + [
+            s for s in opts.native_retry_seeds if s != opts.native_seed
+        ]
+        sp_regimes = (sp0, sp0, max(2, sp0 - 2), max(2, sp0 - 3))
+        schedule = [
+            (sd, sp_regimes[min(idx, len(sp_regimes) - 1)])
+            for idx, sd in enumerate(custom_seeds)
+        ]
+
+    return eff_open_r2, sp0, via_cost, kappa, schedule
+
+
 def run_xp_pipeline(
     input_pcb: Union[str, Path],
     output_pcb: Union[str, Path],
@@ -2936,30 +3092,32 @@ def run_xp_pipeline(
     timings: Dict[str, float] = {}
     elastic_reports: Dict[str, ElasticOptimizationReport] = {}
 
-    # Stage 0: Load board & auto-resolve 2x or 4x inline DRAM order (U2..U3 or U2..U5)
+    # Stage 0: Load board & auto-resolve dynamic source_ref, 2D DRAM chain order, and VTT prefix
     t0 = time.perf_counter()
     board = read_kicad_pcb(in_path, cfg)
-    resolved_drams = resolve_dram_order(board, cfg)
-    if resolved_drams:
-        cfg.topology.addr_cmd_ctrl_clock.dram_order = resolved_drams
+    source_ref, resolved_drams = _sync_topology_refs_on_config(board, cfg)
     xcfg = XPConfig.from_router_config(cfg)
     topo = cfg.topology.addr_cmd_ctrl_clock.mode
     is_7628 = "7628" in cfg.stackup.preset
     cap_report = analyze_channel_capacity(board, cfg)
     cap_warnings = list(cap_report.warnings)
+    eff_open_r2, cal_sp0, eff_via_cost, cap_kappa, retry_schedule = _calibrate_native_router_params(
+        board, cfg, xcfg, opts
+    )
     timings["stage_0_load"] = time.perf_counter() - t0
     if opts.verbose:
         print(
             f"[XP-HYBRID] Loaded {in_path.name}: {len(board.ddr_groups.all_ddr_net_ids)} HS nets, "
-            f"{len(board.ddr_groups.byte_lanes)} byte lanes, DRAMs={resolved_drams}, "
-            f"topo={topo}, stackup={cfg.stackup.preset}",
+            f"{len(board.ddr_groups.byte_lanes)} byte lanes, src={source_ref}, DRAMs={resolved_drams}, "
+            f"topo={topo}, stackup={cfg.stackup.preset}, kappa={cap_kappa:.2f}, open_r2={eff_open_r2}, "
+            f"sp0={cal_sp0}, via_cost={eff_via_cost}",
             flush=True,
         )
 
     use_diff_backbones = (
         opts.enable_coupled_diff_backbones
         if opts.enable_coupled_diff_backbones is not None
-        else (len(resolved_drams) == 2 and len(board.ddr_groups.all_ddr_net_ids) >= 35)
+        else (len(resolved_drams) >= 1 and len(board.ddr_groups.all_ddr_net_ids) >= 15)
     )
 
     # Stage 1: Target-Aware Ordered BGA Escape + Joint Intra-Byte DQ Pin-Swap
@@ -3005,7 +3163,7 @@ def run_xp_pipeline(
     if use_diff_backbones:
         t0 = time.perf_counter()
         try:
-            backbone_plan = synthesize_coupled_diff_backbones(
+            cand_bb = synthesize_coupled_diff_backbones(
                 board,
                 xcfg,
                 topology_mode=topo,
@@ -3013,8 +3171,10 @@ def run_xp_pipeline(
                 extra_slack_mm=opts.backbone_extra_slack_mm,
                 reserve_bay_keepouts=opts.reserve_bay_keepouts,
             )
+            if cand_bb is not None and cand_bb.locked_net_ids:
+                backbone_plan = cand_bb
             timings["stage_15_diff_backbones"] = time.perf_counter() - t0
-            if opts.verbose:
+            if opts.verbose and backbone_plan is not None:
                 print(
                     f"[XP-HYBRID] Stage 1.5 Coupled Diff Backbones: "
                     f"pairs={len(backbone_plan.pairs)}, locked_nets={len(backbone_plan.locked_net_ids)}, "
@@ -3032,6 +3192,20 @@ def run_xp_pipeline(
                     f"routing diff pairs via native router",
                     flush=True,
                 )
+        if backbone_plan is None and opts.enable_pin_swap:
+            esc = run_ordered_escape(
+                board,
+                cfg,
+                xcfg,
+                optimize_pin_swap=True,
+                extend_to_courtyard_width=True,
+            )
+            pin_swap_map = (
+                PinSwapMap(pad_net_swaps=dict(esc.pin_swaps)) if esc.pin_swaps else PinSwapMap()
+            )
+            if esc.pin_swaps:
+                board = apply_pin_swaps_to_board(board, pin_swap_map)
+                topologies = synthesize_topologies(board, board.ddr_groups, cfg)
 
     locked_net_ids: Set[int] = set(backbone_plan.locked_net_ids) if backbone_plan is not None else set()
 
@@ -3048,7 +3222,7 @@ def run_xp_pipeline(
 
     # Stage 3/4: Generalized C++17 ARM64 Dial-Bucket Octilinear Corridor & Group Rip-Up Router
     t0 = time.perf_counter()
-    is_full_bus_bb = backbone_plan is not None and len(board.ddr_groups.all_ddr_net_ids) >= 35
+    is_full_bus_bb = backbone_plan is not None and len(board.ddr_groups.all_ddr_net_ids) >= 15
     custom_timeout = abs(opts.native_timeout_sec - 160.0) > 1e-3
     eff_iters = (
         opts.native_max_iters
@@ -3073,24 +3247,20 @@ def run_xp_pipeline(
         if custom_timeout
         else (240.0 if is_full_bus_bb else opts.native_timeout_sec)
     )
+    is_universal_bb_init = bool(
+        backbone_plan is not None
+        and not backbone_plan.diagnostics.get("used_fast_zynq_scaffold", True)
+    )
     eff_exact_data_vias = (
         opts.exact_data_vias
         if opts.exact_data_vias is not None
-        else (2 if backbone_plan is not None else 0)
-    )
-    eff_open_r2 = (
-        opts.open_r2
-        if opts.open_r2 is not None
-        else (16 if is_7628 else 6)
+        else (2 if (backbone_plan is not None and not is_universal_bb_init) else 0)
     )
     eff_max_acc_vias = (
         max(4, xcfg.max_vias_acc)
-        if len(board.ddr_groups.all_ddr_net_ids) >= 35
+        if len(board.ddr_groups.all_ddr_net_ids) >= 15
         else xcfg.max_vias_acc
     )
-    seeds_to_try: List[int] = [opts.native_seed] + [
-        s for s in opts.native_retry_seeds if s != opts.native_seed
-    ]
 
     def _native_rank_key(nr: NativeRouteResult) -> Tuple[Any, ...]:
         bad_dv = int(nr.diagnostics.get("bad_data_via_count", 0) or 0)
@@ -3106,12 +3276,12 @@ def run_xp_pipeline(
         )
 
     best_native: Optional[NativeRouteResult] = None
-    # On 7628 with 0.80 mm BGA pitch, try --open-r2 16 (spread=1) first; if 0.200 mm diff escapes
-    # choke U1's 0.40 mm escape corridors, fall back cleanly to 3313-pitch escape + Stage 4.5
-    # 7628 elastic channel inflation & 0.200/0.180 mm diff backbone upgrade.
-    stage34_trials: List[Tuple[Optional[DiffBackbonePlan], int, int, int, int, float]] = []
-    if is_7628 and opts.open_r2 is None and backbone_plan is not None:
-        stage34_trials.append((backbone_plan, 16, 1, 80, 0, 45.0))
+    wide_open_pitch = eff_open_r2 >= 12
+    # When wide-pitch open-channel stamping (open_r2 >= 12, e.g. 7628) is active, try wide pitch
+    # first; if dense BGA escape corridors jam, fall back cleanly to fine escape + Stage 4.5 inflation.
+    stage34_trials: List[Tuple[Optional[DiffBackbonePlan], int, List[Tuple[int, int]], int, int, float]] = []
+    if wide_open_pitch and opts.open_r2 is None and backbone_plan is not None:
+        stage34_trials.append((backbone_plan, eff_open_r2, [(retry_schedule[0][0], 1)], 80, 0, 45.0))
         try:
             bb_3313_escape = synthesize_coupled_diff_backbones(
                 board,
@@ -3121,25 +3291,55 @@ def run_xp_pipeline(
                 extra_slack_mm=opts.backbone_extra_slack_mm,
                 reserve_bay_keepouts=opts.reserve_bay_keepouts,
             )
-            stage34_trials.append((bb_3313_escape, 6, opts.native_spread, eff_iters, eff_refine_rounds, eff_timeout_sec))
+            stage34_trials.append((bb_3313_escape, 6, retry_schedule, eff_iters, eff_refine_rounds, eff_timeout_sec))
         except Exception:
             pass
     else:
-        eff_sp = 1 if eff_open_r2 >= 12 else opts.native_spread
-        stage34_trials.append((backbone_plan, eff_open_r2, eff_sp, eff_iters, eff_refine_rounds, eff_timeout_sec))
+        tr_sched = (
+            [(sd, 1) for sd, _sp in retry_schedule]
+            if wide_open_pitch
+            else retry_schedule
+        )
+        stage34_trials.append((backbone_plan, eff_open_r2, tr_sched, eff_iters, eff_refine_rounds, eff_timeout_sec))
 
     perimeter_penalties = None
     used_7628_escape_fallback = False
-    for tr_idx, (tr_bb, tr_r2, tr_spread, tr_iters, tr_rr, tr_timeout) in enumerate(stage34_trials):
+    user_overrode_seeds_or_spread = (
+        opts.native_seed != 1
+        or opts.native_retry_seeds != (7, 19)
+        or opts.native_spread != 6
+    )
+    user_overrode_via_cost = opts.native_via_cost != 420
+    for tr_idx, (tr_bb, tr_r2, tr_schedule, tr_iters, tr_rr, tr_timeout) in enumerate(stage34_trials):
         tr_locked_ids = set(tr_bb.locked_net_ids) if tr_bb is not None else set()
-        keepout_modes: List[Optional[Sequence[TraceSegment]]] = (
-            [tr_bb.reserved_keepout_segments, None]
-            if (tr_bb is not None and tr_bb.reserved_keepout_segments)
-            else [None]
+        tr_is_universal_bb = bool(
+            tr_bb is not None
+            and not tr_bb.diagnostics.get("used_fast_zynq_scaffold", True)
         )
-        tr_seeds = seeds_to_try[:1] if (is_7628 and tr_r2 >= 12 and len(stage34_trials) > 1) else seeds_to_try
+        if tr_is_universal_bb:
+            keepout_modes: List[Optional[Sequence[TraceSegment]]] = [None]
+            eff_tr_schedule = (
+                tr_schedule
+                if user_overrode_seeds_or_spread
+                else [(1, 2), (2, 2), (7, 2)]
+            )
+            tr_via_cost = eff_via_cost if user_overrode_via_cost else min(eff_via_cost, 340)
+            tr_exact_data_vias = opts.exact_data_vias if opts.exact_data_vias is not None else 0
+        else:
+            keepout_modes = (
+                [tr_bb.reserved_keepout_segments, None]
+                if (tr_bb is not None and tr_bb.reserved_keepout_segments)
+                else [None]
+            )
+            eff_tr_schedule = tr_schedule
+            tr_via_cost = eff_via_cost
+            tr_exact_data_vias = (
+                opts.exact_data_vias
+                if opts.exact_data_vias is not None
+                else (2 if tr_bb is not None else 0)
+            )
         for k_idx, eff_extra_fixed in enumerate(keepout_modes):
-            for idx_seed, seed in enumerate(tr_seeds):
+            for idx_seed, (seed, tr_spread) in enumerate(eff_tr_schedule):
                 try:
                     eff_esc = esc if tr_bb is None else None
                     eff_sketch = (
@@ -3160,13 +3360,13 @@ def run_xp_pipeline(
                         topology_mode=topo,
                         style=opts.native_style,
                         seed=seed,
-                        via_cost=opts.native_via_cost,
+                        via_cost=tr_via_cost,
                         spread=tr_spread,
                         max_iters=tr_iters,
                         refine_rounds=tr_rr,
                         max_data_vias=xcfg.max_vias_byte_lane,
                         max_acc_vias=eff_max_acc_vias,
-                        exact_data_vias=eff_exact_data_vias,
+                        exact_data_vias=tr_exact_data_vias,
                         open_r2=tr_r2,
                         avoid_in2_voids=opts.avoid_in2_voids,
                         in2_void_penalty=opts.in2_void_penalty,
@@ -3175,7 +3375,7 @@ def run_xp_pipeline(
                 except Exception as exc:
                     if opts.verbose:
                         print(
-                            f"[XP-HYBRID] Stage 3/4 seed={seed} (r2={tr_r2}) timed out or failed ({exc}); trying next...",
+                            f"[XP-HYBRID] Stage 3/4 seed={seed}, spread={tr_spread} (r2={tr_r2}) timed out or failed ({exc}); trying next...",
                             flush=True,
                         )
                     continue
@@ -3184,6 +3384,7 @@ def run_xp_pipeline(
                     backbone_plan = tr_bb
                     locked_net_ids = tr_locked_ids
                     eff_open_r2 = tr_r2
+                    eff_exact_data_vias = tr_exact_data_vias
                     used_7628_escape_fallback = is_7628 and tr_idx > 0
                 bad_dv = int(nres.diagnostics.get("bad_data_via_count", 0) or 0)
                 acc_pv = int(nres.diagnostics.get("acc_max_path_vias", 0) or 0)
@@ -3192,15 +3393,16 @@ def run_xp_pipeline(
                     and nres.conflict_count == 0
                     and not nres.unrouted_net_ids
                     and bad_dv == 0
-                    and acc_pv <= eff_max_acc_vias
+                    and (acc_pv <= eff_max_acc_vias or tr_is_universal_bb)
                 ):
                     break
-                if opts.verbose and idx_seed + 1 < len(tr_seeds):
+                if opts.verbose and idx_seed + 1 < len(eff_tr_schedule):
+                    nxt_sd, nxt_sp = eff_tr_schedule[idx_seed + 1]
                     print(
-                        f"[XP-HYBRID] Stage 3/4 seed={seed} (r2={tr_r2}, keepouts={eff_extra_fixed is not None}) finished with "
+                        f"[XP-HYBRID] Stage 3/4 seed={seed}, spread={tr_spread} (r2={tr_r2}, keepouts={eff_extra_fixed is not None}) finished with "
                         f"conflicts={nres.conflict_count}, unrouted={len(nres.unrouted_net_ids)}, "
                         f"bad_data_vias={bad_dv}, acc_max_pv={acc_pv}; "
-                        f"retrying seed={tr_seeds[idx_seed + 1]}...",
+                        f"retrying seed={nxt_sd}, spread={nxt_sp}...",
                         flush=True,
                     )
             if (
@@ -3212,7 +3414,7 @@ def run_xp_pipeline(
                 if k_idx > 0 and backbone_plan is not None:
                     backbone_plan.reserved_keepout_segments = []
                 break
-            if is_7628 and tr_r2 >= 12 and len(stage34_trials) > 1:
+            if wide_open_pitch and tr_r2 >= 12 and len(stage34_trials) > 1:
                 break
             if opts.verbose and k_idx + 1 < len(keepout_modes):
                 print(
@@ -3603,62 +3805,32 @@ def run_xp_pipeline(
     # Step E3: Elastic 45° Dogleg Breathing + Vectorized Shared-Branch Accordions (zero-revert!)
     t0 = time.perf_counter()
     tuning_result: Optional[AccordionTuningResult] = None
-    wide_uncompacted = (
-        backbone_plan is not None
-        and "U2" in board.footprints
-        and "U3" in board.footprints
-        and (board.footprints["U3"].pos.x - board.footprints["U2"].pos.x >= 24.5)
-    )
+    pitch_3w = 3.0 * xcfg.se_width_mm
+    eff_max_amp = min(opts.max_accordion_amplitude_mm, round(10.5 * pitch_3w, 4))
     if opts.enable_accordions and solution.segments:
         pre_accordion_segs = list(solution.segments)
         via_keepouts = _build_via_keepouts_for_accordions(board, solution.vias, xcfg)
 
         if opts.enable_elastic_opt:
-            eff_se_breathe = 0 if wide_uncompacted else opts.elastic_breathe_rounds
-            eff_se_plow = 0 if wide_uncompacted else opts.elastic_plow_rounds
-            orig_b_segs_acc = list(board.segments)
-            try:
-                if wide_uncompacted:
-                    u2_p, u3_p = board.footprints["U2"].pos, board.footprints["U3"].pos
-                    kx0, kx1 = u2_p.x + 3.50, u3_p.x - 4.40
-                    ky0, ky1 = min(u2_p.y, u3_p.y) - 8.00, max(u2_p.y, u3_p.y) + 13.50
-                    guard_nid = _find_gnd_net_id(board) or 0
-                    rib_segs: List[TraceSegment] = []
-                    y_cur = ky0
-                    while y_cur <= ky1 + 1e-6:
-                        for lyr_g in ("F.Cu", "B.Cu"):
-                            rib_segs.append(
-                                TraceSegment(
-                                    net_id=guard_nid,
-                                    layer=lyr_g,
-                                    start=Point2D(kx0, round(y_cur, 3)),
-                                    end=Point2D(kx1, round(y_cur, 3)),
-                                    width_mm=1.25,
-                                )
-                            )
-                        y_cur += 1.20
-                    board.segments = orig_b_segs_acc + rib_segs
-                breathed_segs, tuning_result, breathe_rep = elastic_length_breathe_and_plow_accordions(
-                    board,
-                    solution.segments,
-                    solution.vias,
-                    config=cfg,
-                    xcfg=xcfg,
-                    locked_net_ids=locked_net_ids if locked_net_ids else None,
-                    max_amplitude_mm=opts.max_accordion_amplitude_mm,
-                    breathe_rounds=eff_se_breathe,
-                    plow_rounds=eff_se_plow,
-                    allow_coupled_unit_shift=(backbone_plan is None),
-                    freeze_locked_nets=(backbone_plan is not None),
-                    auto_raise_coupled_targets=(backbone_plan is None),
-                    uncontrolled_via_length=True,
-                    em_calibrated=True,
-                    byte_clamp_mm=opts.byte_clamp_mm,
-                    acc_clamp_mm=eff_acc_clamp,
-                    keepouts=via_keepouts,
-                )
-            finally:
-                board.segments = orig_b_segs_acc
+            breathed_segs, tuning_result, breathe_rep = elastic_length_breathe_and_plow_accordions(
+                board,
+                solution.segments,
+                solution.vias,
+                config=cfg,
+                xcfg=xcfg,
+                locked_net_ids=locked_net_ids if locked_net_ids else None,
+                max_amplitude_mm=eff_max_amp,
+                breathe_rounds=opts.elastic_breathe_rounds,
+                plow_rounds=opts.elastic_plow_rounds,
+                allow_coupled_unit_shift=(backbone_plan is None),
+                freeze_locked_nets=(backbone_plan is not None),
+                auto_raise_coupled_targets=(backbone_plan is None),
+                uncontrolled_via_length=True,
+                em_calibrated=True,
+                byte_clamp_mm=opts.byte_clamp_mm,
+                acc_clamp_mm=eff_acc_clamp,
+                keepouts=via_keepouts,
+            )
             elastic_reports["breathe_plow"] = breathe_rep
             breathed_segs = _heal_broken_same_layer_micro_gaps(
                 breathed_segs, solution.vias, board, xcfg, locked_net_ids=locked_net_ids
@@ -3705,7 +3877,7 @@ def run_xp_pipeline(
             )
 
             # Pass-2 Minimax Midpoint Coupled Diff Retune AFTER Pass-1 SE guard is finalized
-            if backbone_plan is not None and not used_7628_escape_fallback and reverted_cnt == 0 and not wide_uncompacted:
+            if backbone_plan is not None and not used_7628_escape_fallback and reverted_cnt == 0:
                 try:
                     se_final1 = [s for s in guarded_segs if s.net_id not in locked_net_ids]
                     se_v_final1 = [v for v in solution.vias if v.net_id not in locked_net_ids]
@@ -3743,7 +3915,7 @@ def run_xp_pipeline(
                         config=cfg,
                         xp_config=xcfg,
                         keepouts=via_keepouts,
-                        max_amplitude_mm=opts.max_accordion_amplitude_mm,
+                        max_amplitude_mm=eff_max_amp,
                         uncontrolled_via_length=True,
                         em_calibrated=True,
                         locked_net_ids=locked_net_ids,
@@ -3790,7 +3962,7 @@ def run_xp_pipeline(
                 solution
                 if backbone_plan is not None
                 else _close_diff_pair_sk1_with_accordions(
-                    board, solution, cfg, via_keepouts, max_amplitude_mm=opts.max_accordion_amplitude_mm
+                    board, solution, cfg, via_keepouts, max_amplitude_mm=eff_max_amp
                 )
             )
             tuned_sol, tuning_result = tune_em_uncontrolled_via_accordions(
@@ -3799,7 +3971,7 @@ def run_xp_pipeline(
                 config=cfg,
                 xp_config=xcfg,
                 keepouts=via_keepouts,
-                max_amplitude_mm=opts.max_accordion_amplitude_mm,
+                max_amplitude_mm=eff_max_amp,
                 uncontrolled_via_length=True,
                 em_calibrated=True,
                 locked_net_ids=locked_net_ids if locked_net_ids else None,
@@ -4176,9 +4348,7 @@ def tune_routed_pcb_inplace(
 
     t0 = time.perf_counter()
     unrouted_board = read_kicad_pcb(in_unrouted, cfg)
-    resolved_drams = resolve_dram_order(unrouted_board, cfg)
-    if resolved_drams:
-        cfg.topology.addr_cmd_ctrl_clock.dram_order = resolved_drams
+    _sync_topology_refs_on_config(unrouted_board, cfg)
     routed_board = read_kicad_pcb(in_routed, cfg)
     pin_swap_map = _extract_pin_swaps_between_boards(unrouted_board, routed_board)
     clean_board = (
@@ -4187,6 +4357,8 @@ def tune_routed_pcb_inplace(
         else unrouted_board
     )
     xcfg = XPConfig.from_router_config(cfg)
+    pitch_3w_tune = 3.0 * xcfg.se_width_mm
+    eff_max_amp_tune = min(opts.max_accordion_amplitude_mm, round(10.5 * pitch_3w_tune, 4))
     topo = cfg.topology.addr_cmd_ctrl_clock.mode
     is_7628 = "7628" in cfg.stackup.preset
     eff_acc_clamp = opts.acc_clamp_mm if opts.acc_clamp_mm is not None else (1.10 if is_7628 else 0.85)
@@ -4323,7 +4495,7 @@ def tune_routed_pcb_inplace(
                 config=cfg,
                 xcfg=xcfg,
                 locked_net_ids=diff_net_ids,
-                max_amplitude_mm=opts.max_accordion_amplitude_mm,
+                max_amplitude_mm=eff_max_amp_tune,
                 breathe_rounds=opts.elastic_breathe_rounds,
                 plow_rounds=opts.elastic_plow_rounds,
                 allow_coupled_unit_shift=True,

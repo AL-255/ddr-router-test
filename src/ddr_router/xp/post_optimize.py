@@ -36,10 +36,16 @@ from shapely.geometry.base import BaseGeometry
 
 from ..config.schema import RouterConfig
 from ..eval.em_solver import em_delay_ps_per_mm
-from ..io.kicad_reader import read_kicad_pcb
+from ..io.kicad_reader import (
+    _classify_jedec_stem,
+    _strip_net_hierarchy_and_prefix,
+    read_kicad_pcb,
+)
 from ..io.sexp_codec import dumps_sexp, find_all_children, find_child, loads_sexp
 from ..model.board import BoardModel
 from ..model.geometry import Point2D, TraceSegment, Via
+from ..model.netlist import SignalClass
+from ..topology.base import resolve_dram_order, resolve_source_ref
 from ..verify.hs_auditor import audit_board
 from ..verify.kicad_drc import find_kicad_cli
 from .types import TopologyMode, XPConfig
@@ -65,6 +71,11 @@ def _resolve_net_id(board: BoardModel, key: Union[int, str]) -> int:
     prefixed = f"DDR_{key}"
     if prefixed in board.net_name_to_id:
         return board.net_name_to_id[prefixed]
+    k_leaf, k_stem = _strip_net_hierarchy_and_prefix(str(key))
+    for nname, nid in board.net_name_to_id.items():
+        leaf, stem = _strip_net_hierarchy_and_prefix(nname)
+        if leaf == k_leaf or (k_stem and stem == k_stem):
+            return nid
     raise KeyError(f"Cannot resolve net key {key!r} on board")
 
 
@@ -94,32 +105,65 @@ def _is_diff_net(board: BoardModel, net_id: int) -> bool:
     spec = board.ddr_groups.get(net_id)
     if spec.signal_class.is_differential:
         return True
-    short = spec.name.removeprefix("DDR_")
-    return short.startswith(("CK_", "DQS"))
+    leaf, stem = _strip_net_hierarchy_and_prefix(spec.name)
+    jedec = _classify_jedec_stem(leaf, stem)
+    if jedec is not None:
+        return jedec[0] in (SignalClass.DDR_CK, SignalClass.DDR_DQS)
+    su = stem.upper()
+    return su.startswith(("CK_", "CLK_", "CK+", "CK-", "CLK+", "CLK-", "DQS"))
 
 
 def _is_data_net(board: BoardModel, net_id: int) -> bool:
-    short = _net_name(board, net_id).removeprefix("DDR_")
-    return short.startswith(("DQ", "DM")) and not short.startswith("DQS")
+    spec = board.ddr_groups.specs_by_id.get(net_id)
+    if spec is not None and spec.signal_class != SignalClass.OTHER:
+        return spec.signal_class in (SignalClass.DDR_DQ, SignalClass.DDR_DM)
+    leaf, stem = _strip_net_hierarchy_and_prefix(_net_name(board, net_id))
+    jedec = _classify_jedec_stem(leaf, stem)
+    if jedec is not None:
+        return jedec[0] in (SignalClass.DDR_DQ, SignalClass.DDR_DM)
+    su = stem.upper()
+    return su.startswith(("DQ", "DM", "UDM", "LDM")) and not su.startswith("DQS")
+
+
+def _is_clock_net(board: BoardModel, net_id: int) -> bool:
+    spec = board.ddr_groups.get(net_id)
+    if spec.signal_class == SignalClass.DDR_CK:
+        return True
+    leaf, stem = _strip_net_hierarchy_and_prefix(spec.name)
+    jedec = _classify_jedec_stem(leaf, stem)
+    if jedec is not None:
+        return jedec[0] == SignalClass.DDR_CK
+    return stem.upper().startswith(("CK_", "CLK_", "CK+", "CK-", "CLK+", "CLK-"))
+
+
+def _is_reset_net(board: BoardModel, net_id: int) -> bool:
+    spec = board.ddr_groups.get(net_id)
+    if spec.signal_class == SignalClass.DDR_RST:
+        return True
+    leaf, stem = _strip_net_hierarchy_and_prefix(spec.name)
+    jedec = _classify_jedec_stem(leaf, stem)
+    if jedec is not None:
+        return jedec[0] == SignalClass.DDR_RST
+    return stem.upper().startswith(("DRST", "RESET", "RST"))
 
 
 def _nominal_width_for_net(board: BoardModel, net_id: int, xcfg: XPConfig) -> float:
     return xcfg.diff_width_mm if _is_diff_net(board, net_id) else xcfg.se_width_mm
 
 
-def _discover_controller_and_drams(board: BoardModel) -> Tuple[str, List[str]]:
-    drams = sorted(
-        {bl.dram_ref for bl in board.ddr_groups.byte_lanes.values()},
-        key=lambda r: board.footprints[r].pos.x if r in board.footprints else 0.0,
-    )
+def _discover_controller_and_drams(
+    board: BoardModel,
+    config: Optional[RouterConfig] = None,
+) -> Tuple[str, List[str]]:
+    ctrl = resolve_source_ref(board, config)
+    drams = [r for r in resolve_dram_order(board, config) if r in board.footprints]
     if not drams:
-        drams = sorted(
-            [r for r in board.footprints if r.startswith("U") and r != "U1"],
-            key=lambda r: board.footprints[r].pos.x,
-        )
-    ctrl = "U1" if "U1" in board.footprints else next(
-        (r for r in sorted(board.footprints) if r not in drams), "U1"
-    )
+        drams = [
+            bl.dram_ref
+            for bl in sorted(board.ddr_groups.byte_lanes.values(), key=lambda b: b.lane_id)
+            if bl.dram_ref in board.footprints and bl.dram_ref != ctrl
+        ]
+        drams = list(dict.fromkeys(drams))
     return ctrl, drams
 
 
@@ -182,13 +226,30 @@ def compute_em_joint_target_length_mm(
 # ---------------------------------------------------------------------------
 
 
-def _to_grid_coord(pt: Any, grid_scale: float) -> GridCoord:
+def _to_grid_coord(
+    pt: Any,
+    grid_scale: float,
+    origin_xy: Tuple[float, float] = (0.0, 0.0),
+) -> GridCoord:
     if len(pt) == 3 and isinstance(pt[0], (int, np.integer)):
         return (int(pt[0]), int(pt[1]), int(pt[2]))
     if len(pt) == 2 and isinstance(pt[0], Point2D):
+        ox, oy = origin_xy
         z = _LAYER_IDX.get(str(pt[1]), 0)
-        return (int(round(pt[0].x * grid_scale)), int(round(pt[0].y * grid_scale)), z)
+        return (
+            int(round((pt[0].x - ox) * grid_scale)),
+            int(round((pt[0].y - oy) * grid_scale)),
+            z,
+        )
     raise ValueError(f"Unsupported path coordinate format: {pt!r}")
+
+
+def _paths_use_mm_coords(paths: PathMap) -> bool:
+    for legs in paths.values():
+        for leg in legs:
+            for pt in leg:
+                return len(pt) == 2 and isinstance(pt[0], Point2D)
+    return False
 
 
 def _merge_colinear_segments(
@@ -321,6 +382,12 @@ def prune_and_merge_barrels_raw(
     ctrl_ref, _ = _discover_controller_and_drams(board)
     merge_grid = max(1.0, merge_radius_mm * grid_scale)
     locked_set = _resolve_locked_set(board, locked_net_ids)
+    origin_xy = (
+        (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
+        if (_paths_use_mm_coords(paths) and board.outline is not None)
+        else (0.0, 0.0)
+    )
+    ox, oy = origin_xy
     result: Dict[int, List[List[GridCoord]]] = {}
 
     for key, legs in paths.items():
@@ -330,8 +397,8 @@ def prune_and_merge_barrels_raw(
         g = nx.Graph()
         for leg in legs:
             for raw_a, raw_b in zip(leg, leg[1:]):
-                a = _to_grid_coord(raw_a, grid_scale)
-                b = _to_grid_coord(raw_b, grid_scale)
+                a = _to_grid_coord(raw_a, grid_scale, origin_xy=origin_xy)
+                b = _to_grid_coord(raw_b, grid_scale, origin_xy=origin_xy)
                 dx, dy, dz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
                 m = max(abs(dx), abs(dy), abs(dz))
                 if m == 0:
@@ -380,7 +447,7 @@ def prune_and_merge_barrels_raw(
         src_node: Optional[GridCoord] = None
         for p in pads:
             z = _LAYER_IDX.get(board.footprints[p.footprint_ref].layer, 0)
-            tc = (int(round(p.pos.x * grid_scale)), int(round(p.pos.y * grid_scale)), z)
+            tc = (int(round((p.pos.x - ox) * grid_scale)), int(round((p.pos.y - oy) * grid_scale)), z)
             terms.append(tc)
             if p.footprint_ref == ctrl_ref:
                 src_node = tc
@@ -499,6 +566,12 @@ def prune_and_merge_barrels(
     """
     cfg = xcfg or XPConfig()
     locked_set = _resolve_locked_set(board, locked_net_ids)
+    origin_xy = (
+        (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
+        if (_paths_use_mm_coords(paths) and board.outline is not None)
+        else (0.0, 0.0)
+    )
+    ox, oy = origin_xy
     clean_trees = prune_and_merge_barrels_raw(
         paths,
         board,
@@ -519,7 +592,7 @@ def prune_and_merge_barrels(
         for leg in legs:
             for a, b in zip(leg, leg[1:]):
                 if a[2] != b[2]:
-                    vx, vy = round(a[0] * inv_s, 4), round(a[1] * inv_s, 4)
+                    vx, vy = round(ox + a[0] * inv_s, 4), round(oy + a[1] * inv_s, 4)
                     vkey = (net_id, vx, vy)
                     if vkey not in seen_vias:
                         seen_vias.add(vkey)
@@ -542,8 +615,8 @@ def prune_and_merge_barrels(
                     TraceSegment(
                         net_id=net_id,
                         layer=_LAYERS[a[2]],
-                        start=Point2D(round(a[0] * inv_s, 4), round(a[1] * inv_s, 4)),
-                        end=Point2D(round(b[0] * inv_s, 4), round(b[1] * inv_s, 4)),
+                        start=Point2D(round(ox + a[0] * inv_s, 4), round(oy + a[1] * inv_s, 4)),
+                        end=Point2D(round(ox + b[0] * inv_s, 4), round(oy + b[1] * inv_s, 4)),
                         width_mm=w,
                     )
                 )
@@ -942,8 +1015,7 @@ def _compute_ndram_deficits(
 
     for nid in all_target_nets:
         spec = board.ddr_groups.get(nid)
-        short = spec.name.removeprefix("DDR_")
-        if _is_diff_net(board, nid) or short.startswith("DRST"):
+        if _is_diff_net(board, nid) or _is_reset_net(board, nid):
             continue
         for ref in dram_refs:
             res = _metrics_to_dram(nid, ref)
@@ -1237,9 +1309,7 @@ def lp_channel_spread_and_pretune(
                 if esc:
                     target = max(req_drc, 0.245)
                 elif _is_diff_net(board, int(nets_arr[a])) or _is_diff_net(board, int(nets_arr[b])):
-                    sn_a = _net_name(board, int(nets_arr[a])).removeprefix("DDR_")
-                    sn_b = _net_name(board, int(nets_arr[b])).removeprefix("DDR_")
-                    if sn_a.startswith("CK_") or sn_b.startswith("CK_"):
+                    if _is_clock_net(board, int(nets_arr[a])) or _is_clock_net(board, int(nets_arr[b])):
                         target = max(req_drc, c2c_5w)
                     else:
                         target = max(req_drc, c2c_4w)
@@ -1455,6 +1525,26 @@ def _check_all_sink_paths(
             for j in range(i + 1, len(v.layers)):
                 graphs[v.net_id].add_edge((v.layers[i], vp[0], vp[1]), (v.layers[j], vp[0], vp[1]), weight=0.1)
 
+    # Stitch sub-0.015 mm continuous-mm float endpoint seams on the same net & layer
+    for g in graphs.values():
+        by_layer: Dict[str, List[Tuple[str, float, float]]] = defaultdict(list)
+        for node in list(g.nodes):
+            by_layer[node[0]].append(node)
+        for nodes_l in by_layer.values():
+            nodes_l.sort(key=lambda nd: (nd[1], nd[2]))
+            n_len = len(nodes_l)
+            for i in range(n_len):
+                n1 = nodes_l[i]
+                x1, y1 = n1[1], n1[2]
+                for j in range(i + 1, n_len):
+                    n2 = nodes_l[j]
+                    if n2[1] - x1 > 0.015:
+                        break
+                    if abs(n2[2] - y1) <= 0.015:
+                        d_seam = hypot(n2[1] - x1, n2[2] - y1)
+                        if d_seam <= 0.015 and not g.has_edge(n1, n2):
+                            g.add_edge(n1, n2, weight=d_seam)
+
     def _nearest(g: nx.Graph, lyr: str, x: float, y: float) -> Optional[Tuple[str, float, float]]:
         best: Optional[Tuple[str, float, float]] = None
         best_d = 0.08
@@ -1531,10 +1621,10 @@ def require_connected_dual_drc(
                 "Stopping before any further tuning."
             )
 
-    board = read_kicad_pcb(path)
     if config is None and mode is not None:
         config = RouterConfig()
         config.topology.addr_cmd_ctrl_clock.mode = mode
+    board = read_kicad_pcb(path, config)
 
     auto_expected, _ = _expected_sink_count(board)
     target_paths = auto_expected if expected_sink_paths is None else expected_sink_paths

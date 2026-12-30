@@ -429,32 +429,213 @@ def detect_bgas(
     return bgas
 
 
+_RE_BUS_PREFIX = re.compile(
+    r"^(?:(?:CH\d+|MC\d*|DDR[234L]*|LPDDR\d*|MEM|DRAM|M)[_.\-]+)+",
+    re.IGNORECASE,
+)
+_RE_JEDEC_DQS_A = re.compile(
+    r"^(?:(U|L)DQS|DQS(\d*))(?:[_.\-]*([PNTC])|([+\-]))$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_DQS_B = re.compile(
+    r"^DQS[_.\-]*([PNTC])(\d*)$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_CK_A = re.compile(
+    r"^(?:CK|CLK)(\d*)(?:[_.\-]*([PNTC])|([+\-]))$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_CK_B = re.compile(
+    r"^(?:CK|CLK)[_.\-]*([PNTC])(\d*)$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_DM = re.compile(
+    r"^(?:(U|L)D(?:Q)?M|D(?:Q)?M(\d*))(?:[_.\-]*(?:B|N|#))?$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_DQ = re.compile(
+    r"^DQ[_.\-]*\[?(\d+)\]?$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_RST = re.compile(
+    r"^(?:DRST|RESET|RST)(?:[_.\-]*(?:B|N|#))?$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_ADDR = re.compile(
+    r"^(?:A|ADDR)[_.\-]*\[?(\d+)\]?$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_BANK = re.compile(
+    r"^(?:BA|BG)[_.\-]*\[?(\d+)\]?$",
+    re.IGNORECASE,
+)
+_RE_JEDEC_CTRL = re.compile(
+    r"^(?:RAS|CAS|WE|CS|CKE|ODT|ACT|PAR)(?:\d*)(?:[_.\-]*(?:B|N|#))?$",
+    re.IGNORECASE,
+)
+
+
+def _strip_net_hierarchy_and_prefix(name: str) -> Tuple[str, str]:
+    """Strip hierarchical ``/sheet/.../`` path and optional bus prefix (``DDR_``, ``MEM_``, etc.)."""
+    leaf = name.strip().rsplit("/", 1)[-1].strip()
+    stem = _RE_BUS_PREFIX.sub("", leaf)
+    return leaf, stem
+
+
+def _classify_jedec_stem(
+    leaf: str,
+    stem: str,
+) -> Optional[Tuple[SignalClass, Optional[int], Optional[str]]]:
+    """Universal JEDEC DDR signal classifier returning ``(signal_class, index, polarity)``."""
+    lu = leaf.upper()
+    su = stem.upper()
+    if not su:
+        return None
+    if lu in {"GND", "VSS", "VSSQ", "DGND", "AGND"} or lu.startswith("GND"):
+        return None
+    if any(
+        tok in lu
+        for tok in (
+            "VTT",
+            "VREF",
+            "VRN",
+            "VRP",
+            "ZQ",
+            "VDD",
+            "VCC",
+            "1V35",
+            "1V5",
+            "1V2",
+            "1V8",
+            "2V5",
+            "3V3",
+            "PWR",
+        )
+    ):
+        return None
+
+    m = _RE_JEDEC_DQS_A.match(su)
+    if m:
+        ul, digits, pntc, pm = m.groups()
+        lane = 1 if (ul and ul.upper() == "U") else (0 if ul else (int(digits) if digits else 0))
+        raw_pol = (pntc or pm or "P").upper()
+        pol = "P" if raw_pol in ("P", "T", "+") else "N"
+        return (SignalClass.DDR_DQS, lane, pol)
+
+    m = _RE_JEDEC_DQS_B.match(su)
+    if m:
+        pntc, digits = m.groups()
+        lane = int(digits) if digits else 0
+        pol = "P" if pntc.upper() in ("P", "T") else "N"
+        return (SignalClass.DDR_DQS, lane, pol)
+
+    m = _RE_JEDEC_CK_A.match(su)
+    if m:
+        digits, pntc, pm = m.groups()
+        ck_idx = int(digits) if digits else 0
+        raw_pol = (pntc or pm or "P").upper()
+        pol = "P" if raw_pol in ("P", "T", "+") else "N"
+        return (SignalClass.DDR_CK, ck_idx, pol)
+
+    m = _RE_JEDEC_CK_B.match(su)
+    if m:
+        pntc, digits = m.groups()
+        ck_idx = int(digits) if digits else 0
+        pol = "P" if pntc.upper() in ("P", "T") else "N"
+        return (SignalClass.DDR_CK, ck_idx, pol)
+
+    m = _RE_JEDEC_DM.match(su)
+    if m:
+        ul, digits = m.groups()
+        lane = 1 if (ul and ul.upper() == "U") else (0 if ul else (int(digits) if digits else 0))
+        return (SignalClass.DDR_DM, lane, None)
+
+    m = _RE_JEDEC_DQ.match(su)
+    if m:
+        bit = int(m.group(1))
+        return (SignalClass.DDR_DQ, bit // 8, None)
+
+    if _RE_JEDEC_RST.match(su):
+        return (SignalClass.DDR_RST, None, None)
+
+    m = _RE_JEDEC_ADDR.match(su)
+    if m and 0 <= int(m.group(1)) <= 20:
+        return (SignalClass.DDR_ACC, None, None)
+
+    m = _RE_JEDEC_BANK.match(su)
+    if m and 0 <= int(m.group(1)) <= 7:
+        return (SignalClass.DDR_ACC, None, None)
+
+    if _RE_JEDEC_CTRL.match(su):
+        return (SignalClass.DDR_ACC, None, None)
+
+    return None
+
+
+def _auto_resolve_source_ref_from_footprints(
+    footprints: Optional[Dict[str, Footprint]],
+    bgas: Optional[Dict[str, BGAInfo]],
+    configured_src: str,
+    hs_net_ids: Sequence[int],
+    byte_lane_net_ids: Sequence[int] = (),
+) -> str:
+    """Auto-resolve controller/SoC footprint reference from DDR net connectivity & BGA geometry."""
+    if not footprints:
+        return configured_src
+    if configured_src and configured_src in footprints:
+        return configured_src
+
+    hs_set = set(hs_net_ids)
+    bl_set = set(byte_lane_net_ids)
+    bga_map = bgas or {}
+
+    candidates = [
+        ref for ref, fp in footprints.items() if ref in bga_map or len(fp.pads) >= 8
+    ]
+    if not candidates:
+        candidates = [ref for ref, fp in footprints.items() if len(fp.pads) > 2]
+    if not candidates:
+        candidates = list(footprints.keys())
+
+    def _rank(ref: str) -> Tuple[int, int, int, int, int, str]:
+        fp = footprints[ref]
+        pad_nids = {p.net_id for p in fp.pads if p.net_id > 0}
+        hs_cnt = len(pad_nids & hs_set)
+        bl_cnt = len(pad_nids & bl_set)
+        is_bga = 1 if ref in bga_map else 0
+        meta = f"{ref} {fp.value} {fp.library_id}".upper()
+        ctrl_hint = (
+            1
+            if any(
+                tok in meta
+                for tok in ("CTRL", "SOC", "FPGA", "CPU", "MCU", "PROC", "ZYNQ", "KINTEX", "XC7")
+            )
+            else 0
+        )
+        dram_pen = (
+            1
+            if any(tok in meta for tok in ("MT41", "DDR3", "DDR4", "SDRAM", "DRAM", "FBGA-96"))
+            else 0
+        )
+        return (-hs_cnt, -bl_cnt, -is_bga, -len(fp.pads), -(ctrl_hint - dram_pen), ref)
+
+    return min(candidates, key=_rank)
+
+
 def classify_ddr_nets(
     nets: Dict[int, NetInfo],
     config: RouterConfig,
     footprints: Optional[Dict[str, Footprint]] = None,
+    bgas: Optional[Dict[str, BGAInfo]] = None,
 ) -> DDRNetGroups:
     """Classify all PCB nets into DDR byte lanes, ACC, CK, RST, and power/GND groups."""
     groups = DDRNetGroups()
     name_to_id = {info.name: nid for nid, info in nets.items()}
-    src_ref = config.topology.addr_cmd_ctrl_clock.source_ref
     dram_order_set = set(config.topology.addr_cmd_ctrl_clock.dram_order)
 
-    # Pre-index net_id -> non-source footprint references for auto-resolving ByteLaneSpec.dram_ref
-    net_to_dram_refs: Dict[int, List[str]] = {}
-    if footprints:
-        for ref, fp in footprints.items():
-            if ref == src_ref:
-                continue
-            is_dram_candidate = ref in dram_order_set or len(fp.pads) >= 16
-            if not is_dram_candidate:
-                continue
-            for pad in fp.pads:
-                if pad.net_id > 0:
-                    net_to_dram_refs.setdefault(pad.net_id, []).append(ref)
-
-    # 1. Clock pairs
+    # 1. Explicit Clock pairs from config
     clock_assigned: Dict[int, Tuple[str, str, int]] = {}
+    used_clock_names: set[str] = set()
     for cp in config.net_groups.clock_pairs:
         pid = name_to_id.get(cp.pos)
         nid = name_to_id.get(cp.neg)
@@ -469,12 +650,19 @@ def classify_ddr_nets(
                 group_id="CLOCK",
             )
             groups.clock_pairs.append(spec)
+            used_clock_names.add(cp.name)
             clock_assigned[pid] = (cp.name, "P", nid)
             clock_assigned[nid] = (cp.name, "N", pid)
 
-    # 2. Byte lanes (DQS, DM, DQ)
+    # 2. Explicit Byte lanes (DQS, DM, DQ) from config
     lane_assigned: Dict[int, Tuple[SignalClass, int, Optional[Tuple[str, str, int]]]] = {}
+    lane_dqs_specs: Dict[int, Optional[DiffPairSpec]] = {}
+    lane_dm_ids: Dict[int, Optional[int]] = {}
+    lane_dq_ids: Dict[int, List[int]] = {}
+    lane_cfg_dram: Dict[int, str] = {}
+
     for bl in config.net_groups.byte_lanes:
+        lane_cfg_dram[bl.id] = bl.dram
         dqs_pid = name_to_id.get(bl.dqs_p)
         dqs_nid = name_to_id.get(bl.dqs_n)
         dqs_spec: Optional[DiffPairSpec] = None
@@ -504,36 +692,162 @@ def classify_ddr_nets(
                 lane_assigned[nid] = (SignalClass.DDR_DQ, bl.id, None)
 
         if dqs_spec is not None or dm_id is not None or dq_ids:
-            # Auto-resolve actual DRAM footprint ref from board pads (supports any legal
-            # byte-lane-to-DRAM assignment, e.g. Bytes 2/3 on U2 and Bytes 0/1 on U3)
-            resolved_dram = bl.dram
-            if net_to_dram_refs:
-                lane_nids = list(dq_ids)
-                if dm_id is not None:
-                    lane_nids.append(dm_id)
-                if dqs_spec is not None:
-                    lane_nids.extend([dqs_spec.pos_net_id, dqs_spec.neg_net_id])
-                counts: Dict[str, int] = {}
-                for lnid in lane_nids:
-                    for dref in net_to_dram_refs.get(lnid, ()):
-                        counts[dref] = counts.get(dref, 0) + 1
-                if counts:
-                    resolved_dram = max(counts.items(), key=lambda kv: (kv[1], kv[0] == bl.dram))[0]
-            groups.byte_lanes[bl.id] = ByteLaneSpec(
-                lane_id=bl.id,
-                dram_ref=resolved_dram,
-                dqs_pair=dqs_spec,
-                dm_net_id=dm_id,
-                dq_net_ids=dq_ids,
-            )
+            lane_dqs_specs[bl.id] = dqs_spec
+            lane_dm_ids[bl.id] = dm_id
+            lane_dq_ids[bl.id] = dq_ids
 
     acc_regexes = [re.compile(pat) for pat in config.net_groups.acc_patterns]
     rst_names = set(config.topology.async_reset.nets)
+    rst_assigned: set[int] = set()
+    acc_assigned: set[int] = set()
+    for nid, info in sorted(nets.items()):
+        if nid in clock_assigned or nid in lane_assigned:
+            continue
+        if info.name in rst_names:
+            rst_assigned.add(nid)
+        elif any(rx.match(info.name) for rx in acc_regexes):
+            acc_assigned.add(nid)
+
+    # 2.5. Universal JEDEC regex fallback for hierarchical /sheet/ or custom net naming
+    fb_ck_by_idx: Dict[int, Dict[str, Tuple[int, str]]] = {}
+    fb_dqs_by_lane: Dict[int, Dict[str, Tuple[int, str]]] = {}
+
+    for nid, info in sorted(nets.items()):
+        if nid <= 0 or nid in clock_assigned or nid in lane_assigned or nid in rst_assigned or nid in acc_assigned:
+            continue
+        leaf, stem = _strip_net_hierarchy_and_prefix(info.name)
+        jedec = _classify_jedec_stem(leaf, stem)
+        if jedec is None:
+            continue
+        scls, idx_val, pol = jedec
+        if scls == SignalClass.DDR_CK and pol is not None:
+            ck_idx = idx_val if idx_val is not None else 0
+            fb_ck_by_idx.setdefault(ck_idx, {}).setdefault(pol, (nid, info.name))
+        elif scls == SignalClass.DDR_DQS and pol is not None:
+            lid = idx_val if idx_val is not None else 0
+            fb_dqs_by_lane.setdefault(lid, {}).setdefault(pol, (nid, info.name))
+        elif scls == SignalClass.DDR_DM:
+            lid = idx_val if idx_val is not None else 0
+            if lane_dm_ids.get(lid) is None:
+                lane_dm_ids[lid] = nid
+                lane_dq_ids.setdefault(lid, [])
+                lane_assigned[nid] = (SignalClass.DDR_DM, lid, None)
+        elif scls == SignalClass.DDR_DQ:
+            lid = idx_val if idx_val is not None else 0
+            lane_dq_ids.setdefault(lid, []).append(nid)
+            lane_assigned[nid] = (SignalClass.DDR_DQ, lid, None)
+        elif scls == SignalClass.DDR_RST:
+            rst_assigned.add(nid)
+        elif scls == SignalClass.DDR_ACC:
+            acc_assigned.add(nid)
+
+    for ck_idx, pol_map in sorted(fb_ck_by_idx.items()):
+        if "P" in pol_map and "N" in pol_map:
+            pid, pname = pol_map["P"]
+            nnid, nname = pol_map["N"]
+            cname = "CK" if (ck_idx == 0 and "CK" not in used_clock_names) else f"CK{ck_idx}"
+            used_clock_names.add(cname)
+            spec = DiffPairSpec(
+                name=cname,
+                signal_class=SignalClass.DDR_CK,
+                pos_net_id=pid,
+                neg_net_id=nnid,
+                pos_name=pname,
+                neg_name=nname,
+                group_id="CLOCK",
+            )
+            groups.clock_pairs.append(spec)
+            clock_assigned[pid] = (cname, "P", nnid)
+            clock_assigned[nnid] = (cname, "N", pid)
+
+    for lid, pol_map in sorted(fb_dqs_by_lane.items()):
+        if lane_dqs_specs.get(lid) is None and "P" in pol_map and "N" in pol_map:
+            pid, pname = pol_map["P"]
+            nnid, nname = pol_map["N"]
+            dqs_spec = DiffPairSpec(
+                name=f"DQS{lid}",
+                signal_class=SignalClass.DDR_DQS,
+                pos_net_id=pid,
+                neg_net_id=nnid,
+                pos_name=pname,
+                neg_name=nname,
+                group_id=f"BYTE{lid}",
+                byte_lane_id=lid,
+            )
+            lane_dqs_specs[lid] = dqs_spec
+            lane_dq_ids.setdefault(lid, [])
+            lane_assigned[pid] = (SignalClass.DDR_DQS, lid, (dqs_spec.name, "P", nnid))
+            lane_assigned[nnid] = (SignalClass.DDR_DQS, lid, (dqs_spec.name, "N", pid))
+
+    # Auto-resolve source_ref from net connectivity / BGA geometry when configured "U1" is absent
+    all_hs_nids = (
+        set(clock_assigned.keys())
+        | set(lane_assigned.keys())
+        | rst_assigned
+        | acc_assigned
+    )
+    src_ref = _auto_resolve_source_ref_from_footprints(
+        footprints,
+        bgas,
+        config.topology.addr_cmd_ctrl_clock.source_ref,
+        list(all_hs_nids),
+        list(lane_assigned.keys()),
+    )
+
+    # Pre-index net_id -> non-source DRAM candidate references for ByteLaneSpec.dram_ref
+    net_to_dram_refs: Dict[int, List[str]] = {}
+    if footprints:
+        bga_set = set(bgas.keys()) if bgas else set()
+        dram_cands = [
+            ref
+            for ref, fp in footprints.items()
+            if ref != src_ref and (ref in bga_set or ref in dram_order_set or len(fp.pads) >= 16)
+        ]
+        if not dram_cands:
+            dram_cands = [
+                ref for ref, fp in footprints.items() if ref != src_ref and len(fp.pads) >= 4
+            ]
+        for ref in dram_cands:
+            for pad in footprints[ref].pads:
+                if pad.net_id > 0:
+                    net_to_dram_refs.setdefault(pad.net_id, []).append(ref)
+
+    all_lane_ids = sorted(
+        set(lane_dqs_specs.keys()) | set(lane_dm_ids.keys()) | set(lane_dq_ids.keys())
+    )
+    for lid in all_lane_ids:
+        dqs_spec = lane_dqs_specs.get(lid)
+        dm_id = lane_dm_ids.get(lid)
+        dq_ids = lane_dq_ids.get(lid, [])
+        if dqs_spec is None and dm_id is None and not dq_ids:
+            continue
+        cfg_dram = lane_cfg_dram.get(lid, f"U{2 + lid // 2}")
+        resolved_dram = cfg_dram
+        if net_to_dram_refs:
+            lane_nids = list(dq_ids)
+            if dm_id is not None:
+                lane_nids.append(dm_id)
+            if dqs_spec is not None:
+                lane_nids.extend([dqs_spec.pos_net_id, dqs_spec.neg_net_id])
+            counts: Dict[str, int] = {}
+            for lnid in lane_nids:
+                for dref in net_to_dram_refs.get(lnid, ()):
+                    counts[dref] = counts.get(dref, 0) + 1
+            if counts:
+                resolved_dram = max(counts.items(), key=lambda kv: (kv[1], kv[0] == cfg_dram))[0]
+        groups.byte_lanes[lid] = ByteLaneSpec(
+            lane_id=lid,
+            dram_ref=resolved_dram,
+            dqs_pair=dqs_spec,
+            dm_net_id=dm_id,
+            dq_net_ids=dq_ids,
+        )
 
     # 3. Classify every net
     for nid, info in nets.items():
         name = info.name
-        upper = name.upper()
+        leaf, _ = _strip_net_hierarchy_and_prefix(name)
+        upper = leaf.upper()
         if nid in clock_assigned:
             pair_name, pol, partner = clock_assigned[nid]
             ns = NetSpec(
@@ -557,10 +871,10 @@ def classify_ddr_nets(
                 diff_polarity=diff_info[1] if diff_info else None,
                 diff_partner_net_id=diff_info[2] if diff_info else None,
             )
-        elif name in rst_names:
+        elif nid in rst_assigned:
             ns = NetSpec(net_id=nid, name=name, signal_class=SignalClass.DDR_RST, group_id="RST")
             groups.reset_net_ids.append(nid)
-        elif any(rx.match(name) for rx in acc_regexes):
+        elif nid in acc_assigned:
             ns = NetSpec(net_id=nid, name=name, signal_class=SignalClass.DDR_ACC, group_id="ACC")
             groups.acc_net_ids.append(nid)
         elif upper in {"GND", "VSS", "VSSQ", "DGND", "AGND"} or upper.startswith("GND"):
@@ -572,7 +886,7 @@ def classify_ddr_nets(
         elif "VREF" in upper:
             ns = NetSpec(net_id=nid, name=name, signal_class=SignalClass.VREF, group_id="VREF")
             groups.vref_net_ids.add(nid)
-        elif any(tok in upper for tok in ("VDD", "VCC", "1V35", "1V5", "3V3", "PWR")):
+        elif any(tok in upper for tok in ("VDD", "VCC", "1V35", "1V5", "1V2", "1V8", "2V5", "3V3", "PWR")):
             ns = NetSpec(net_id=nid, name=name, signal_class=SignalClass.POWER, group_id="PWR")
             groups.power_net_ids.add(nid)
         else:
@@ -703,5 +1017,10 @@ def read_kicad_pcb(
         board.footprints,
         collar_margin_mm=cfg.impedance.neckdown.bga_collar_margin_mm,
     )
-    board.ddr_groups = classify_ddr_nets(board.nets, cfg, footprints=board.footprints)
+    board.ddr_groups = classify_ddr_nets(
+        board.nets,
+        cfg,
+        footprints=board.footprints,
+        bgas=board.bgas,
+    )
     return board

@@ -1,8 +1,9 @@
 # DDR Router for KiCad (Hybrid XP + Codex Engine)
 
-A fully automated, KiCad 10-verified DDR3/DDR3L PCB router featuring a **Five-Pillar Elastic Routing & Optimization Engine** across 4-layer JLCPCB controlled-impedance stackups:
+A fully automated, KiCad 10-verified DDR3/DDR3L PCB router featuring a **Five-Pillar Elastic Routing & Optimization Engine** with **Universal Arbitrary-Layout Generalization (Zero Per-Layout Tuning)** across 4-layer JLCPCB controlled-impedance stackups:
 - **Profile 1 — 32-bit Zynq-7020 (`XC7Z020-CLG400`) + 2× DDR3L (`MT41K256M16TW-107`, `U2..U3`)**: `72.0 × 64.0 mm` down to **`43.0 × 43.0 mm` (`-59.9%` area, `40.29%` density)**, `71` high-speed DDR3L nets (`BYTE0..3`, `125` sink paths)
 - **Profile 2 — 64-bit Kintex-7 (`XC7K325T-FFG900`) + 4× Inline DDR3L (`MT41K256M16TW-107`, `U2..U5`)**: `108.0 × 80.0 mm` down to `58.0 × 55.0 mm` (`-63.1%` area), `115` high-speed DDR3L nets (`BYTE0..7`, `223` sink paths)
+- **Universal Arbitrary PCB Layouts (Any Designators, `0°/90°/180°/270°` Orientations, Non-Zero Origins & `1..N` DRAMs)**: Connectivity-driven controller/DRAM/VTT passive auto-discovery (`SOC_CTRL`, `MEM_NORTH`/`MEM_SOUTH`, `RN_TERM*`), hierarchical JEDEC regex net classification (`/MEM/DQ*`, `/MEM/DQS*`, `/MEM/CK*`), arbitrary-axis `K`-cluster placement compaction (`compact_placement_universal`), universal 8-direction coupled diff-pair backbones, and `auto_calibrate` self-tuning capacity-ratio ($\kappa$) native routing.
 
 Every benchmark board uses **verbatim official KiCad 10 BGA & SMD footprints** (`Xilinx_CLG400`, `Xilinx_FFG900_FFG901`, `Micron_FBGA-96_7.5x13.5mm_Layout9x16_P0.8mm`, `0402` passives) with solid inner `In1.Cu` (`GND`) and `In2.Cu` (`VDD_DDR` + `VTT` island) planes and **`0` KiCad 10 DRC errors / `0` unconnected items** in BOTH `as-saved` and `--refill-zones` states.
 
@@ -26,9 +27,9 @@ See [docs/XP_DDR_ALGORITHMS.md](docs/XP_DDR_ALGORITHMS.md) and [docs/ALGORITHM_P
 2. **Native C++17 Elastic Octilinear Core (`native_octilinear.cpp`, `native_router.py`)**: Auto-compiled MSVC ARM64 `O(1)` Dial-bucket router with `--exact-data-vias 2` (`36/36` `DQ/DM` exact `2` vias, `Δvias = 0`), hard `max_acc_vias <= 4`, smooth radial elastic corridor springs, soft forward `U1 -> U2 -> U3 -> R_VTT` chaining, `--open-r2 16` (`7628`), and `In2.Cu` void avoidance.
 3. **Sequential Sparse HiGHS Elastic Spring LPs (`elastic_optimizer.py`)**: Multi-joint `45°` hinge subdivision (`elastic_tauten_and_open_channels`, `elastic_length_breathe_and_plow_accordions`, `elastic_isometric_crosstalk_spread`) featuring rigid coupled-unit shifting (`Δx_P == Δx_N`), `>= 0.308 mm` via-hole exclusion, neighbor-plowing bay inflation, elastic via micro-sliding, and hard isometric length conservation (`|ΔL_net| <= 0.05 mm`).
 4. **Fine `0.005 mm` Impedance-Ladder Restoration & `0.15 mm` GND Stitching (`post_optimize.py`, `bus_untangler.py`)**: `0.26 mm` necked-segment subdivision lifting `SE ±10%` to **`93.54–97.30%`** and `Diff ±10%` to **`94.29–97.68%`** (`3313`), plus drill-to-pad-safe `<= 1.495 mm` GND return stitching (up to **`96.63%`** coverage).
-5. **Channel-Vacancy Compaction & Perpendicular `3W` Gap-Capacity Calipers (`placement_compactor.py`, `channel_heatmap.py`)**: Lossless 3-cluster compaction (`55/55` FPs, `155/155` vias, `0.0000 mm²` overlaps, `72×64 mm -> 43×43 mm`, **`-59.9%` area**) guided by discrete **perpendicular (`⊥`) `3W` gap-capacity caliper rungs (`GapRung` & `CorridorGaugeRung`)**, matching empirical saturation (`C2C = 20.10 mm` predicted vs `20.00 mm` achieved at `43×43 mm`).
+5. **Universal `K`-Cluster Placement Compaction & Perpendicular `3W` Gap-Capacity Calipers (`placement_compactor.py`, `channel_heatmap.py`)**: Connectivity-driven IC/cluster discovery (`discover_ic_roles_and_clusters` -> `ICClusterDiscovery`), arbitrary-axis `K`-cluster lossless compaction (`compact_placement_universal` -> `UniversalCompactionResult` across `1..N` DRAMs and arbitrary rotations with `0.0000 mm²` overlap & `0` KiCad 10 DRC errors; `72×64 mm -> 43×43 mm`, **`-59.9%` area** on Zynq-7020), and orientation-invariant discrete **perpendicular (`⊥`) `3W` gap-capacity caliper rungs (`GapRung` & `CorridorGaugeRung`)** with stackup-scaled defaults.
 
-All routed boards pass `save_filled_planes` inner-plane persistence, `require_connected_dual_drc` (`0/0` errors/opens BOTH `as-saved` and `--refill-zones`), Profile 1+2 `G0..G6` gates (`xp_gate.py`), and dual/split + channel-caliper renders (`renderer.py`). Fast `< 30s` in-place tuning API: `tune_routed_pcb_inplace(...)`.
+All routed boards pass `save_filled_planes` inner-plane persistence, `require_connected_dual_drc` (`0/0` errors/opens BOTH `as-saved` and `--refill-zones`), Profile 1+2 `G0..G6` gates (`xp_gate.py`), and dual/split + channel-caliper renders (`renderer.py`). Deterministic pre-route self-calibration (`XPPipelineOptions(auto_calibrate=True)`) derives `open_r2`, `(spread, via_cost)`, and multi-regime retry schedules automatically from the board's `3W` channel capacity ratio $\kappa$ with **zero per-layout tuning**. Fast `< 30s` in-place tuning API: `tune_routed_pcb_inplace(...)`.
 
 ## Repository Structure
 
@@ -101,7 +102,7 @@ C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe evaluate `
   --task all --workers 8 --plots `
   --output-dir C:\Users\andy1\github\ddr-router-test\benchmarks
 
-# 6. Run the complete automated test suite
+# 6. Run the complete automated test suite (335 tests across 35 suites)
 C:\Users\andy1\github\ddr-router-test\.venv\Scripts\python.exe -m pytest C:\Users\andy1\github\ddr-router-test\tests -v
 ```
 

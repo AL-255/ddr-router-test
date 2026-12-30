@@ -757,12 +757,36 @@ static inline int dist2_2d(int a, int b) {
     return dx * dx + dy * dy;
 }
 
+static inline bool compute_flyby_chain_axis(
+    const Net &s,
+    double &dx_u,
+    double &dy_u,
+    double &max_dram_proj
+) {
+    if (s.pins.size() < 3) return false;
+    size_t k_last = (s.pins.size() >= 4) ? (s.pins.size() - 2) : 2;
+    int p_first = s.pins[1];
+    int p_last = s.pins[k_last];
+    double vx = double(X(p_last) - X(p_first));
+    double vy = double(Y(p_last) - Y(p_first));
+    double span = hypot(vx, vy);
+    if (span <= 60.0) return false;
+    dx_u = vx / span;
+    dy_u = vy / span;
+    max_dram_proj = -1e18;
+    for (size_t j = 1; j <= k_last; ++j) {
+        double pj = double(X(s.pins[j])) * dx_u + double(Y(s.pins[j])) * dy_u;
+        if (pj > max_dram_proj) max_dram_proj = pj;
+    }
+    return true;
+}
+
 static bool net_has_flyby_backtap_or_wrap(const Net &s) {
     if (mode_tree || mode_star || mode_multidrop || s.locked || s.data() ||
         s.pins.size() < 3 || s.paths.size() < 2) {
         return false;
     }
-    int u1_pin = s.pins[0], u2_pin = s.pins[1], u3_pin = s.pins[2];
+    int ctrl_pin = s.pins[0], first_dram_pin = s.pins[1];
     ++self_soft_id;
     auto mark3x3 = [&](int c) {
         int cx = X(c), cy = Y(c), cz = layer_of(c);
@@ -771,7 +795,7 @@ static bool net_has_flyby_backtap_or_wrap(const Net &s) {
                 int nx = cx + dx, ny = cy + dy;
                 if (nx >= 0 && nx < W && ny >= 0 && ny < H) {
                     int qc = idx(nx, ny, cz);
-                    if (dist2_2d(qc, u2_pin) > 2025) {
+                    if (dist2_2d(qc, first_dram_pin) > 2025) {
                         self_soft_pen[qc] = self_soft_id;
                     }
                 }
@@ -780,13 +804,16 @@ static bool net_has_flyby_backtap_or_wrap(const Net &s) {
     };
     for (size_t pi = 0; pi + 1 < s.paths.size(); ++pi) {
         for (int c : s.paths[pi]) {
-            if (dist2_2d(c, u2_pin) > 2025) mark3x3(c);
+            if (dist2_2d(c, first_dram_pin) > 2025) mark3x3(c);
         }
     }
-    int east_wrap_x = (X(u2_pin) < X(u3_pin) - 60) ? max(X(u1_pin) + 80, X(u3_pin) + 25) : INF_COST;
+    double fly_dx = 1.0, fly_dy = 0.0, max_dram_proj = 0.0;
+    const bool has_axis = compute_flyby_chain_axis(s, fly_dx, fly_dy, max_dram_proj);
+    const double ctrl_proj = double(X(ctrl_pin)) * fly_dx + double(Y(ctrl_pin)) * fly_dy;
+    const double wrap_proj = has_axis ? max(ctrl_proj + 80.0, max_dram_proj + 25.0) : 1e18;
     for (int c : s.paths.back()) {
         if (self_soft_pen[c] == self_soft_id) return true;
-        if (X(c) > east_wrap_x) return true;
+        if (has_axis && (double(X(c)) * fly_dx + double(Y(c)) * fly_dy) > wrap_proj) return true;
     }
     return false;
 }
@@ -812,16 +839,18 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
     if (req_layers > 1) ensure_astar_layers(req_layers);
 
     const bool use_jump_state = (exact_jumps >= 0 || max_jumps >= 0 || root_init_jumps != nullptr);
+    const bool goal_is_ctrl = (!net.pins.empty() && goal == net.pins[0]);
     const bool can_invert_capped = (exact_jumps < 0 && max_jumps >= 0 && root_init_jumps != nullptr &&
                                     (mode_corridor || mode_compact) && !mode_tree && !mode_star &&
-                                    Y(goal) > (has_global_soft_box ? (global_soft_box.y0 + global_soft_box.y1) / 2 : H / 2));
+                                    goal_is_ctrl);
     const bool invert = can_invert_capped ||
                         (!use_jump_state && (mode_corridor || mode_compact) && !mode_tree && !mode_star &&
-                         has_global_soft_box &&
-                         Y(goal) > (global_soft_box.y0 + global_soft_box.y1) / 2);
-    const bool soft_u1_to_u2 = (use_self_soft && !net.data() && net.pins.size() >= 3 &&
-                                goal == net.pins[0] && X(net.pins[1]) < X(net.pins[2]) - 60);
-    const int east_soft_x = soft_u1_to_u2 ? max(X(goal) + 55, X(net.pins[2])) : INF_COST;
+                         goal_is_ctrl);
+    double fly_dx = 1.0, fly_dy = 0.0, max_dram_proj = 0.0;
+    const bool soft_ctrl_to_first = (use_self_soft && !net.data() && goal_is_ctrl &&
+                                     compute_flyby_chain_axis(net, fly_dx, fly_dy, max_dram_proj));
+    const double goal_proj = double(X(goal)) * fly_dx + double(Y(goal)) * fly_dy;
+    const double soft_proj_lim = soft_ctrl_to_first ? max(goal_proj + 55.0, max_dram_proj) : 1e18;
     // Tighten max_jumps for inverted capped search so A* never explores unreachable jump layers.
     int orig_max_jumps = max_jumps;
     if (can_invert_capped) {
@@ -949,8 +978,11 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
                 if (self_soft_pen[q] == self_soft_id) {
                     cost += 260;
                 }
-                if (soft_u1_to_u2 && X(q) > east_soft_x) {
-                    cost += min(28, 6 + (X(q) - east_soft_x) / 3);
+                if (soft_ctrl_to_first) {
+                    double pq = double(X(q)) * fly_dx + double(Y(q)) * fly_dy;
+                    if (pq > soft_proj_lim) {
+                        cost += min(28, 6 + int((pq - soft_proj_lim) / 3.0));
+                    }
                 }
             }
             if (drill && soft_jump_cap >= 0 && next_j > soft_jump_cap) {
@@ -1049,7 +1081,9 @@ static bool reroute_net(Net &s, bool strict) {
             init_ptr = &init_j;
             eff_cap = max(min_rj, span_cap);
         }
-        int cap_exp = post_converge_soft_fwd ? 45000 : (strict ? -1 : 180000);
+        int cap_exp = post_converge_soft_fwd
+                          ? 45000
+                          : (exact_data_vias > 0 ? (strict ? -1 : 180000) : (strict ? 110000 : 90000));
         Path p_cap = connect_nodes(
             s, roots, goal, strict, -1, eff_cap, init_ptr, 0, soft_cap, soft_pen, cap_exp, use_self_soft
         );
@@ -1554,6 +1588,7 @@ int main(int argc, char **argv) {
         }
 
         int clean = 0;
+        int clean_zero_conf = 0;
         bool routed_ok = false;
         for (int iter = 0; iter < max_iters; ++iter) {
             current_iter = iter;
@@ -1622,7 +1657,14 @@ int main(int argc, char **argv) {
                  << " bad_dv=" << bad_data_v << " max_acc_pv=" << max_acc_pv
                  << " expansions=" << explored << endl;
             last_nc = nc;
-            if (!nc && !missing && !bad_data_v && over_acc_pv > 0) {
+            if (!nc && !missing && !bad_data_v) {
+                ++clean_zero_conf;
+            } else {
+                clean_zero_conf = 0;
+            }
+            const int max_pv_att = (exact_data_vias > 0) ? 18 : 6;
+            if (!nc && !missing && !bad_data_v && over_acc_pv > 0 &&
+                (exact_data_vias > 0 || clean_zero_conf <= 2)) {
                 // Immediately tighten any over-cap ACC nets (single-net strict first, then atomic neighborhood rip-up)
                 int fixed_pv = 0;
                 for (int k : order) {
@@ -1634,7 +1676,7 @@ int main(int argc, char **argv) {
                             ++fixed_pv;
                             continue;
                         }
-                        for (int att = 0; att < 18; ++att) {
+                        for (int att = 0; att < max_pv_att; ++att) {
                             improve_neighborhood(k, rng, iter + att);
                             if (compute_net_max_path_vias(s, false) <= max_acc_vias) {
                                 ++fixed_pv;
@@ -1656,7 +1698,8 @@ int main(int argc, char **argv) {
                 }
             }
             save_routes(out_file);
-            bool acc_ok = (over_acc_pv == 0) || (iter >= max_iters - 2);
+            bool acc_ok = (over_acc_pv == 0) || (iter >= max_iters - 2) ||
+                          (exact_data_vias <= 0 && clean_zero_conf >= 6);
             if (!nc && !missing && !bad_data_v && acc_ok && ++clean >= 6) {
                 routed_ok = true;
                 break;

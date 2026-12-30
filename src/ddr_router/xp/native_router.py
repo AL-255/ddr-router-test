@@ -17,9 +17,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from ..io.kicad_reader import _classify_jedec_stem, _strip_net_hierarchy_and_prefix
 from ..model.board import BoardModel
 from ..model.geometry import Point2D, TraceSegment, Via
 from ..model.netlist import SignalClass
+from ..topology.base import resolve_dram_order, resolve_source_ref
 from .types import OrderedEscapeResult, SketchPlan, XPConfig, count_non_obtuse_bends
 
 _CPP_SOURCE = Path(__file__).resolve().parent / "native_octilinear.cpp"
@@ -143,27 +145,59 @@ def ensure_native_octilinear_binary(
 
 
 def _discover_ddr_net_ids(board: BoardModel) -> List[int]:
-    """Return sorted HS DDR3L net IDs, supporting both 32-bit and 64-bit boards."""
+    """Return sorted HS DDR net IDs across arbitrary net naming and 1..N DRAM buses."""
     ids = set(board.ddr_groups.all_ddr_net_ids)
-    # Also catch any DQ32..63 / DM4..7 / DQS4..7 nets if parsed under default 32-bit config
     for nid, ninfo in board.nets.items():
-        nm = (ninfo.name or "").upper()
-        if nm.startswith(("DDR_DQ", "DDR_DM", "DDR_DQS", "DDR_A", "DDR_BA", "DDR_CK",
-                          "DDR_RAS", "DDR_CAS", "DDR_WE", "DDR_CS", "DDR_CKE",
-                          "DDR_ODT", "DDR_DRST", "DDR_RST")):
-            if "VRN" not in nm and "VRP" not in nm and "VREF" not in nm:
-                ids.add(nid)
+        if nid <= 0 or nid in ids:
+            continue
+        leaf, stem = _strip_net_hierarchy_and_prefix(ninfo.name or "")
+        if _classify_jedec_stem(leaf, stem) is not None:
+            ids.add(nid)
     return sorted(ids)
 
 
 def _is_pair_net(name: str) -> bool:
-    u = name.upper()
-    return ("DQS" in u) or u.startswith("DDR_CK_") or u.startswith("CK_")
+    leaf, stem = _strip_net_hierarchy_and_prefix(name)
+    jedec = _classify_jedec_stem(leaf, stem)
+    if jedec is not None:
+        return jedec[0] in (SignalClass.DDR_CK, SignalClass.DDR_DQS)
+    su = stem.upper()
+    return ("DQS" in su) or su.startswith(("CK_", "CLK_", "CK+", "CK-", "CLK+", "CLK-"))
 
 
 def _is_data_net(name: str) -> bool:
-    u = name.upper()
-    return ("DQ" in u) or ("DM" in u)
+    leaf, stem = _strip_net_hierarchy_and_prefix(name)
+    jedec = _classify_jedec_stem(leaf, stem)
+    if jedec is not None:
+        return jedec[0] in (SignalClass.DDR_DQ, SignalClass.DDR_DM, SignalClass.DDR_DQS)
+    su = stem.upper()
+    return ("DQ" in su) or ("DM" in su)
+
+
+def _estimate_ic_pitch_mm(board: BoardModel, ref: str) -> float:
+    """Estimate pad lattice pitch (mm) for BGA or multi-pin IC footprint ``ref``."""
+    if ref in board.bgas:
+        return float(board.bgas[ref].pitch_mm)
+    fp = board.footprints.get(ref)
+    if fp is None or len(fp.pads) < 4:
+        return 0.80
+    pts = [(p.pos.x, p.pos.y) for p in fp.pads]
+    nn_dists: List[float] = []
+    for i, (xi, yi) in enumerate(pts):
+        best = 1e9
+        for j, (xj, yj) in enumerate(pts):
+            if i == j:
+                continue
+            d = math.hypot(xi - xj, yi - yj)
+            if d > 0.20 and d < best:
+                best = d
+        if best < 1e8:
+            nn_dists.append(best)
+    if not nn_dists:
+        return 0.80
+    nn_dists.sort()
+    med = nn_dists[len(nn_dists) // 2]
+    return max(0.40, min(1.27, float(med)))
 
 
 def _compute_bga_neck_boxes(
@@ -171,22 +205,28 @@ def _compute_bga_neck_boxes(
     *,
     open_r2: int = 6,
 ) -> Dict[str, Tuple[float, float, float, float]]:
-    """Compute per-BGA neckdown bounding boxes (mm) from pad extents.
+    """Compute per-BGA neckdown bounding boxes (world mm) scaled from ``bga_pitch_mm``.
 
-    When wide-pitch open-board stamping is requested (``open_r2 > 6``, e.g. ``16``
-    for JLC04161H-7628), add a small fanout transition collar so dense BGA escapes
-    can spread cleanly from ``0.20 mm`` pitch to ``0.40 mm`` C2C without jamming.
+    Full-matrix controller / large BGAs (``ref == ctrl_ref`` or ``>= 144`` balls) use
+    ``1.44 * bga_pitch_mm`` (~1.4 pitches) to escape multi-ring escape peripherals, while
+    compact split-wing DRAM BGAs (``< 144`` balls) use ``1.125 * bga_pitch_mm`` so neckdown
+    collars do not encroach into adjacent open-board routing channels.
     """
+    ctrl_ref = resolve_source_ref(board)
+    dram_set = set(resolve_dram_order(board))
     collar = 0.0 if open_r2 <= 6 else min(1.2, 0.10 * (open_r2 - 6))
     boxes: Dict[str, Tuple[float, float, float, float]] = {}
     for ref, fp in board.footprints.items():
-        if ref not in board.bgas and not (ref.startswith("U") and len(fp.pads) >= 48):
+        if ref not in board.bgas and ref != ctrl_ref and ref not in dram_set and len(fp.pads) < 48:
             continue
         xs = [p.pos.x for p in fp.pads]
         ys = [p.pos.y for p in fp.pads]
         if not xs:
             continue
-        pad_margin = (1.15 if ref == "U1" else 0.90) + (collar if ref == "U1" else 0.75 * collar)
+        bga_pitch_mm = _estimate_ic_pitch_mm(board, ref)
+        is_large_ctrl = (ref == ctrl_ref) or (len(fp.pads) >= 144)
+        pitch_mult = 1.4375 if is_large_ctrl else 1.125
+        pad_margin = pitch_mult * bga_pitch_mm + (collar if is_large_ctrl else 0.75 * collar)
         boxes[ref] = (
             min(xs) - pad_margin,
             min(ys) - pad_margin,
@@ -204,26 +244,64 @@ def _point_in_box(x: float, y: float, box: Optional[Tuple[float, float, float, f
     return box is not None and box[0] <= x <= box[2] and box[1] <= y <= box[3]
 
 
-def _order_net_pins(board: BoardModel, net_id: int, topology_mode: str) -> List[Tuple[int, int, int]]:
-    """Order pads as (x_grid, y_grid, layer_idx): U1 first, DRAMs L->R, passive tail last."""
+def _order_net_pins(
+    board: BoardModel,
+    net_id: int,
+    topology_mode: str,
+    *,
+    origin_xy: Tuple[float, float] = (0.0, 0.0),
+    ctrl_ref: Optional[str] = None,
+    dram_order: Optional[Sequence[str]] = None,
+) -> List[Tuple[int, int, int]]:
+    """Order pads as local (x_grid, y_grid, layer_idx): ctrl first, 2D-ordered DRAMs, passive tail last."""
+    ox, oy = origin_xy
+    src_ref = ctrl_ref if ctrl_ref is not None else resolve_source_ref(board)
+    drams = list(dram_order) if dram_order is not None else resolve_dram_order(board)
+    dram_rank = {r: idx for idx, r in enumerate(drams)}
+
     pads = list(board.get_pads_by_net(net_id))
-    u1_pads = [p for p in pads if p.footprint_ref == "U1"]
+    ctrl_pads = [p for p in pads if p.footprint_ref == src_ref]
     dram_pads = sorted(
-        (p for p in pads if p.footprint_ref != "U1" and p.footprint_ref.startswith("U")),
-        key=lambda p: (p.pos.x, p.footprint_ref),
+        (p for p in pads if p.footprint_ref in dram_rank),
+        key=lambda p: (dram_rank[p.footprint_ref], p.number),
+    )
+    extra_bga_pads = [
+        p
+        for p in pads
+        if p.footprint_ref != src_ref
+        and p.footprint_ref not in dram_rank
+        and p.footprint_ref in board.bgas
+    ]
+    if extra_bga_pads:
+        anchor = (
+            dram_pads[-1].pos
+            if dram_pads
+            else (ctrl_pads[0].pos if ctrl_pads else Point2D(0.0, 0.0))
+        )
+        while extra_bga_pads:
+            nxt = min(extra_bga_pads, key=lambda p: (round(anchor.distance_to(p.pos), 4), p.footprint_ref))
+            dram_pads.append(nxt)
+            extra_bga_pads.remove(nxt)
+            anchor = nxt.pos
+
+    ic_refs = {src_ref} | set(dram_rank.keys()) | set(board.bgas.keys())
+    tail_anchor = (
+        dram_pads[-1].pos
+        if dram_pads
+        else (ctrl_pads[0].pos if ctrl_pads else Point2D(0.0, 0.0))
     )
     other_pads = sorted(
-        (p for p in pads if not p.footprint_ref.startswith("U")),
-        key=lambda p: (p.pos.x, p.footprint_ref),
+        (p for p in pads if p.footprint_ref not in ic_refs),
+        key=lambda p: (round(p.pos.distance_to(tail_anchor), 4), p.footprint_ref, p.number),
     )
-    ordered = u1_pads + dram_pads + other_pads
+    ordered = ctrl_pads + dram_pads + other_pads
     if not ordered:
         ordered = pads
     out: List[Tuple[int, int, int]] = []
     for p in ordered:
         fp_layer = board.footprints[p.footprint_ref].layer if p.footprint_ref in board.footprints else "F.Cu"
         li = _LAYER_TO_IDX.get(fp_layer, 0)
-        out.append((int(round(p.pos.x * 10.0)), int(round(p.pos.y * 10.0)), li))
+        out.append((int(round((p.pos.x - ox) * 10.0)), int(round((p.pos.y - oy) * 10.0)), li))
     return out
 
 
@@ -232,13 +310,53 @@ def _extract_sketch_guidance(
     sketch_plan: Optional[SketchPlan],
     topology_mode: str,
     ddr_net_ids: Sequence[int],
+    *,
+    origin_xy: Tuple[float, float] = (0.0, 0.0),
 ) -> Tuple[List[Tuple[str, int, int, int, int, int, int]], List[Tuple[str, int, int, int]]]:
-    """Convert SketchPlan corridors and Steiner hubs into soft native-router hints."""
+    """Convert SketchPlan corridors and 2D-vector Steiner hubs into soft native-router hints."""
     corridors: List[Tuple[str, int, int, int, int, int, int]] = []
     hubs: List[Tuple[str, int, int, int]] = []
 
     minx, miny, maxx, maxy = board.outline.bounds
+    ox, oy = origin_xy
     w_g, h_g = int(round((maxx - minx) * 10.0)), int(round((maxy - miny) * 10.0))
+
+    ctrl_ref = resolve_source_ref(board)
+    dram_refs = [r for r in resolve_dram_order(board) if r in board.footprints]
+
+    def _local_ic_center(ref: str) -> Tuple[float, float]:
+        pt = board.bgas[ref].center if ref in board.bgas else board.footprints[ref].pos
+        return (pt.x - ox, pt.y - oy)
+
+    # Compute 2D DRAM chain tangent \hat{t} and DRAM->controller normal \hat{n}
+    tx, ty = 1.0, 0.0
+    nx, ny = 0.0, 1.0
+    ctrl_lx, ctrl_ly = (
+        _local_ic_center(ctrl_ref)
+        if ctrl_ref in board.footprints
+        else (0.5 * (maxx - minx), 0.7 * (maxy - miny))
+    )
+    dram_lpts = [_local_ic_center(r) for r in dram_refs]
+    if dram_lpts:
+        dram_cx = sum(p[0] for p in dram_lpts) / len(dram_lpts)
+        dram_cy = sum(p[1] for p in dram_lpts) / len(dram_lpts)
+        vcx, vcy = ctrl_lx - dram_cx, ctrl_ly - dram_cy
+        vc_len = math.hypot(vcx, vcy)
+        if len(dram_lpts) >= 2:
+            dx_d = dram_lpts[-1][0] - dram_lpts[0][0]
+            dy_d = dram_lpts[-1][1] - dram_lpts[0][1]
+            d_span = math.hypot(dx_d, dy_d)
+            if d_span > 1e-4:
+                tx, ty = dx_d / d_span, dy_d / d_span
+                nx, ny = -ty, tx
+                if nx * vcx + ny * vcy < 0.0:
+                    nx, ny = -nx, -ny
+            elif vc_len > 1e-4:
+                nx, ny = vcx / vc_len, vcy / vc_len
+                tx, ty = -ny, nx
+        elif vc_len > 1e-4:
+            nx, ny = vcx / vc_len, vcy / vc_len
+            tx, ty = -ny, nx
 
     sketch_hub_pts: List[Tuple[int, int, int]] = []
     if sketch_plan is not None:
@@ -246,8 +364,8 @@ def _extract_sketch_guidance(
             pts = getattr(corr, "centerline", None) or getattr(corr, "spine", None)
             if not pts:
                 continue
-            xs = [pt.x for pt in pts]
-            ys = [pt.y for pt in pts]
+            xs = [pt.x - ox for pt in pts]
+            ys = [pt.y - oy for pt in pts]
             pad = max(1.8, 0.5 * corr.required_width_mm + 1.0)
             x0 = max(12, int(round((min(xs) - pad) * 10.0)))
             y0 = max(12, int(round((min(ys) - pad) * 10.0)))
@@ -266,11 +384,13 @@ def _extract_sketch_guidance(
                     corridors.append((nname, x0, y0, x1, y1, lpref, 18))
             jp = getattr(corr, "junction_point", None)
             branch_role = str(getattr(corr, "branch_role", ""))
-            # Skip vtt_tail dummy junction points (fixes #277 bogus extra hub at U3 north)
+            # Skip vtt_tail dummy junction points (fixes #277 bogus extra hub)
             if jp is not None and branch_role != "vtt_tail":
-                sketch_hub_pts.append((int(round(jp.x * 10.0)), int(round(jp.y * 10.0)), max(0, lpref)))
+                sketch_hub_pts.append(
+                    (int(round((jp.x - ox) * 10.0)), int(round((jp.y - oy) * 10.0)), max(0, lpref))
+                )
 
-    # Extract Steiner hubs for t_topology (M0, M_L, M_R), star (H), or multidrop (CK x-zone spine)
+    # Extract 2D-vector Steiner hubs for t_topology (M0, M_L, M_R), star (H), or multidrop (CK spine)
     if topology_mode in ("t_topology", "star", "multidrop"):
         hub_pts: List[Tuple[int, int, int]] = []
         seen_h: Set[Tuple[int, int]] = set()
@@ -278,57 +398,80 @@ def _extract_sketch_guidance(
             if (hx, hy) not in seen_h:
                 seen_h.add((hx, hy))
                 hub_pts.append((hx, hy, hz))
-        if not hub_pts:
-            dram_refs = sorted(
-                (r for r in board.footprints if r.startswith("U") and r != "U1"),
-                key=lambda r: board.footprints[r].pos.x,
-            )
-            dram_xs = [board.footprints[r].pos.x for r in dram_refs]
-            dram_y = sum(board.footprints[r].pos.y for r in dram_refs) / max(1, len(dram_refs))
-            if topology_mode == "t_topology" and len(dram_xs) >= 2:
-                x_mid = 0.5 * (dram_xs[0] + dram_xs[-1])
-                y_m0 = max(4.0, dram_y - 13.8)
-                hub_pts.append((int(round(x_mid * 10.0)), int(round(y_m0 * 10.0)), 1))
-                if len(dram_xs) >= 4:
-                    x_ml = 0.5 * (dram_xs[0] + dram_xs[1])
-                    x_mr = 0.5 * (dram_xs[2] + dram_xs[3])
-                    y_leaf = max(4.0, dram_y - 10.4)
-                    hub_pts.append((int(round(x_ml * 10.0)), int(round(y_leaf * 10.0)), 1))
-                    hub_pts.append((int(round(x_mr * 10.0)), int(round(y_leaf * 10.0)), 1))
-            elif topology_mode == "star" and len(dram_xs) >= 2:
-                x_mid = 0.5 * (dram_xs[0] + dram_xs[-1])
-                u1_y = board.footprints["U1"].pos.y if "U1" in board.footprints else dram_y + 30.0
-                y_h = 0.5 * (dram_y + u1_y) - 4.0
-                hub_pts.append((int(round(x_mid * 10.0)), int(round(y_h * 10.0)), 1))
-            elif topology_mode == "multidrop" and len(dram_xs) >= 2:
-                ck_xs: List[float] = []
-                for ck_name in ("DDR_CK_P", "DDR_CK_N"):
-                    ck_nid = board.net_name_to_id.get(ck_name)
-                    if ck_nid is None:
-                        continue
-                    for p in board.get_pads_by_net(ck_nid):
-                        if p.footprint_ref == "U1":
-                            ck_xs.append(p.pos.x)
-                x_ck = (sum(ck_xs) / len(ck_xs)) if ck_xs else 0.5 * (dram_xs[0] + dram_xs[-1])
-                # Clamp CK x-zone within the DRAM horizontal span
-                x_ck = max(dram_xs[0], min(dram_xs[-1], x_ck))
-                u1_y = board.footprints["U1"].pos.y if "U1" in board.footprints else dram_y + 25.0
-                y_spine = 0.65 * dram_y + 0.35 * u1_y
-                hub_pts.append((int(round(x_ck * 10.0)), int(round(y_spine * 10.0)), 1))
+        if not hub_pts and len(dram_lpts) >= 2:
+            mid_x = 0.5 * (dram_lpts[0][0] + dram_lpts[-1][0])
+            mid_y = 0.5 * (dram_lpts[0][1] + dram_lpts[-1][1])
+            gap_proj = max(4.0, (ctrl_lx - mid_x) * nx + (ctrl_ly - mid_y) * ny)
+
+            def _clamp_hub_grid(px_mm: float, py_mm: float, z_idx: int = 1) -> Tuple[int, int, int]:
+                gx = max(14, min(w_g - 14, int(round(px_mm * 10.0))))
+                gy = max(14, min(h_g - 14, int(round(py_mm * 10.0))))
+                return (gx, gy, z_idx)
+
+            if topology_mode == "t_topology":
+                # Place balanced T-hubs along -\hat{n} (DRAM ACC far side, clear of ctrl<->DRAM In2.Cu slots)
+                d_m0 = max(3.5, min(14.5, 0.50 * gap_proj))
+                hub_pts.append(_clamp_hub_grid(mid_x - nx * d_m0, mid_y - ny * d_m0, 1))
+                if len(dram_lpts) >= 4:
+                    d_leaf = max(2.8, min(11.0, 0.38 * gap_proj))
+                    ml_x = 0.5 * (dram_lpts[0][0] + dram_lpts[1][0]) - nx * d_leaf
+                    ml_y = 0.5 * (dram_lpts[0][1] + dram_lpts[1][1]) - ny * d_leaf
+                    mr_x = 0.5 * (dram_lpts[2][0] + dram_lpts[3][0]) - nx * d_leaf
+                    mr_y = 0.5 * (dram_lpts[2][1] + dram_lpts[3][1]) - ny * d_leaf
+                    hub_pts.append(_clamp_hub_grid(ml_x, ml_y, 1))
+                    hub_pts.append(_clamp_hub_grid(mr_x, mr_y, 1))
+            elif topology_mode == "star":
+                hx_mm = mid_x + 0.42 * (ctrl_lx - mid_x)
+                hy_mm = mid_y + 0.42 * (ctrl_ly - mid_y)
+                hub_pts.append(_clamp_hub_grid(hx_mm, hy_mm, 1))
+            elif topology_mode == "multidrop":
+                ck_pts: List[Tuple[float, float]] = []
+                for cp in board.ddr_groups.clock_pairs:
+                    for ck_nid in (cp.pos_net_id, cp.neg_net_id):
+                        for p in board.get_pads_by_net(ck_nid):
+                            if p.footprint_ref == ctrl_ref:
+                                ck_pts.append((p.pos.x - ox, p.pos.y - oy))
+                if ck_pts:
+                    ck_cx = sum(pt[0] for pt in ck_pts) / len(ck_pts)
+                    ck_cy = sum(pt[1] for pt in ck_pts) / len(ck_pts)
+                else:
+                    ck_cx, ck_cy = mid_x, mid_y
+                d_span = math.hypot(
+                    dram_lpts[-1][0] - dram_lpts[0][0],
+                    dram_lpts[-1][1] - dram_lpts[0][1],
+                )
+                s_ck = (ck_cx - dram_lpts[0][0]) * tx + (ck_cy - dram_lpts[0][1]) * ty
+                s_ck = max(0.0, min(d_span, s_ck))
+                proj_x = dram_lpts[0][0] + s_ck * tx
+                proj_y = dram_lpts[0][1] + s_ck * ty
+                d_sp = max(2.5, 0.35 * max(4.0, (ctrl_lx - proj_x) * nx + (ctrl_ly - proj_y) * ny))
+                hub_pts.append(_clamp_hub_grid(proj_x + nx * d_sp, proj_y + ny * d_sp, 1))
 
         acc_nids = [
-            nid for nid in ddr_net_ids
-            if not _is_data_net(board.nets[nid].name) and "DQS" not in board.nets[nid].name.upper()
+            nid
+            for nid in ddr_net_ids
+            if (not _is_data_net(board.nets[nid].name) and not _is_pair_net(board.nets[nid].name))
+            or board.ddr_groups.get(nid).signal_class == SignalClass.DDR_CK
+            or (_is_pair_net(board.nets[nid].name) and "DQS" not in board.nets[nid].name.upper())
         ]
         n_acc = max(1, len(acc_nids))
+        used_hub_cells: Set[Tuple[int, int, int]] = set()
         for k_idx, nid in enumerate(acc_nids):
             nname = board.nets[nid].name
-            # Stagger each net cleanly across a 0.30 mm pitch hub bar around each Steiner hub
-            # so no two nets ever share one jammed single-cell anchor (fixes #277).
-            off_x = int(round((k_idx - 0.5 * (n_acc - 1)) * 3.0))
+            # Stagger each net cleanly along the 2D DRAM chain axis \hat{t} at 0.30 mm pitch
+            off_s = (k_idx - 0.5 * (n_acc - 1)) * 3.0
             for hx, hy, hz in hub_pts:
-                shx = max(14, min(w_g - 14, hx + off_x))
-                hubs.append((nname, shx, hy, hz))
+                shx = max(14, min(w_g - 14, int(round(hx + off_s * tx))))
+                shy = max(14, min(h_g - 14, int(round(hy + off_s * ty))))
+                if (shx, shy, hz) in used_hub_cells:
+                    for nud in range(1, 30):
+                        cx_n = max(14, min(w_g - 14, int(round(shx + nud * nx))))
+                        cy_n = max(14, min(h_g - 14, int(round(shy + nud * ny))))
+                        if (cx_n, cy_n, hz) not in used_hub_cells:
+                            shx, shy = cx_n, cy_n
+                            break
+                used_hub_cells.add((shx, shy, hz))
+                hubs.append((nname, shx, shy, hz))
 
     return corridors, hubs
 
@@ -338,18 +481,16 @@ def _extract_plane_void_penalties(
     *,
     penalty: int = 40,
     seg_clearance_mm: float = 0.30,
+    origin_xy: Tuple[float, float] = (0.0, 0.0),
 ) -> Tuple[
     List[Tuple[int, int, int, int, int, int]],
     List[Tuple[int, float, float, float, float, float, int]],
     List[Tuple[int, int, List[Tuple[float, float]]]],
 ]:
-    """Extract soft outer-layer penalties mirroring In2.Cu (and In1.Cu) macro-voids.
-
-    Returns ``(void_rects, void_segs, void_polys)`` where layer index is
-    ``0`` (F.Cu, over In1.Cu voids) or ``1`` (B.Cu, over In2.Cu voids).
-    """
+    """Extract soft outer-layer penalties mirroring In2.Cu (and In1.Cu) macro-voids."""
     from shapely.geometry import Polygon
 
+    ox, oy = origin_xy
     void_rects: List[Tuple[int, int, int, int, int, int]] = []
     void_segs: List[Tuple[int, float, float, float, float, float, int]] = []
     void_polys: List[Tuple[int, int, List[Tuple[float, float]]]] = []
@@ -375,7 +516,9 @@ def _extract_plane_void_penalties(
                         if hole.area >= 1.0:
                             coords = list(hole.exterior.coords)[:-1]
                             if len(coords) >= 3:
-                                void_polys.append((sig_idx, penalty, [(float(x), float(y)) for x, y in coords]))
+                                void_polys.append(
+                                    (sig_idx, penalty, [(float(x) - ox, float(y) - oy) for x, y in coords])
+                                )
             # Secondary split-plane islands (>= 1.0 mm^2)
             for z in zones:
                 if z.net_name == prim_net:
@@ -384,7 +527,9 @@ def _extract_plane_void_penalties(
                     if p.area >= 1.0:
                         coords = list(p.exterior.coords)[:-1]
                         if len(coords) >= 3:
-                            void_polys.append((sig_idx, penalty, [(float(x), float(y)) for x, y in coords]))
+                            void_polys.append(
+                                (sig_idx, penalty, [(float(x) - ox, float(y) - oy) for x, y in coords])
+                            )
 
         # Non-primary-plane copper tracks on In2.Cu / In1.Cu carve void slots when KiCad fills zones
         for seg in board.segments:
@@ -394,7 +539,15 @@ def _extract_plane_void_penalties(
                 continue
             r_mm = 0.5 * seg.width_mm + seg_clearance_mm
             void_segs.append(
-                (sig_idx, seg.start.x, seg.start.y, seg.end.x, seg.end.y, r_mm, penalty)
+                (
+                    sig_idx,
+                    seg.start.x - ox,
+                    seg.start.y - oy,
+                    seg.end.x - ox,
+                    seg.end.y - oy,
+                    r_mm,
+                    penalty,
+                )
             )
     return void_rects, void_segs, void_polys
 
@@ -420,27 +573,81 @@ def export_board_spec(
     extra_fixed_vias: Optional[Sequence[Via]] = None,
     exclude_net_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[int], Dict[str, Tuple[float, float, float, float]]]:
-    """Export any BoardModel to ``native_octilinear.cpp`` board spec format."""
+    """Export any BoardModel (any origin, orientation, designators) to ``native_octilinear.cpp`` spec."""
     minx, miny, maxx, maxy = board.outline.bounds
-    w_g = int(round((maxx - minx) * 10.0))
-    h_g = int(round((maxy - miny) * 10.0))
+    ox, oy = float(minx), float(miny)
+    bw_mm = maxx - minx
+    bh_mm = maxy - miny
+    w_g = int(round(bw_mm * 10.0))
+    h_g = int(round(bh_mm * 10.0))
     m_g = int(round(margin_mm * 10.0))
 
     ddr_net_ids = _discover_ddr_net_ids(board)
     ddr_set = set(ddr_net_ids)
     locked_set = set(locked_net_ids or ())
+    ctrl_ref = resolve_source_ref(board)
+    dram_order = resolve_dram_order(board)
+    dram_set = set(dram_order)
     neck_boxes = _compute_bga_neck_boxes(board, open_r2=open_r2)
 
-    # Global soft routing box spanning DRAMs + U1 active shoreline
-    dram_xs = [board.footprints[r].pos.x for r in board.footprints if r.startswith("U") and r != "U1"]
-    dram_ys = [board.footprints[r].pos.y for r in board.footprints if r.startswith("U") and r != "U1"]
-    u1_pos = board.footprints["U1"].pos if "U1" in board.footprints else Point2D(0.5 * maxx, 0.7 * maxy)
-    sb_x0 = max(margin_mm, (min(dram_xs) - 7.5) if dram_xs else margin_mm)
-    sb_x1 = min(maxx - margin_mm, (max(dram_xs) + 7.5) if dram_xs else maxx - margin_mm)
-    sb_y0 = max(margin_mm, min(dram_ys) - 14.5 if dram_ys else margin_mm)
-    sb_y1 = min(maxy - margin_mm, u1_pos.y - 2.0)
+    # 2D-vector soft routing box in controller-DRAM frame (\hat{t}, \hat{n}):
+    # spans DRAMs +/- 7.5 mm laterally, -14.5 mm past DRAMs, and stops 2.0 mm short of
+    # controller centroid so traces never wrap behind the back of the controller BGA
+    # or around the outer VTT power rail of termination banks.
+    def _local_center(ref: str) -> Tuple[float, float]:
+        pt = board.bgas[ref].center if ref in board.bgas else board.footprints[ref].pos
+        return (pt.x - ox, pt.y - oy)
 
-    corridors, hubs = _extract_sketch_guidance(board, sketch_plan, topology_mode, ddr_net_ids)
+    dram_present = [r for r in dram_order if r in board.footprints]
+    if ctrl_ref in board.footprints and dram_present:
+        cx_l, cy_l = _local_center(ctrl_ref)
+        d_lpts = [_local_center(r) for r in dram_present]
+        dcx = sum(p[0] for p in d_lpts) / len(d_lpts)
+        dcy = sum(p[1] for p in d_lpts) / len(d_lpts)
+        vnx, vny = cx_l - dcx, cy_l - dcy
+        vlen = math.hypot(vnx, vny)
+        if len(d_lpts) >= 2 and math.hypot(d_lpts[-1][0] - d_lpts[0][0], d_lpts[-1][1] - d_lpts[0][1]) > 1e-3:
+            tdx = d_lpts[-1][0] - d_lpts[0][0]
+            tdy = d_lpts[-1][1] - d_lpts[0][1]
+            tlen = math.hypot(tdx, tdy)
+            stx, sty = tdx / tlen, tdy / tlen
+            snx, sny = -sty, stx
+            if snx * vnx + sny * vny < 0.0:
+                snx, sny = -snx, -sny
+        elif vlen > 1e-3:
+            snx, sny = vnx / vlen, vny / vlen
+            stx, sty = -sny, snx
+        else:
+            stx, sty, snx, sny = 1.0, 0.0, 0.0, 1.0
+
+        t_drams = [p[0] * stx + p[1] * sty for p in d_lpts]
+        n_drams = [p[0] * snx + p[1] * sny for p in d_lpts]
+        t_ctrl = cx_l * stx + cy_l * sty
+        n_ctrl = cx_l * snx + cy_l * sny
+        t_lo = min(min(t_drams) - 7.5, t_ctrl - 9.0)
+        t_hi = max(max(t_drams) + 7.5, t_ctrl + 9.0)
+        n_lo = min(n_drams) - 14.5
+        n_hi = max(min(n_drams) + 4.0, n_ctrl - 2.0)
+        corners = [
+            (t_v * stx + n_v * snx, t_v * sty + n_v * sny)
+            for t_v in (t_lo, t_hi)
+            for n_v in (n_lo, n_hi)
+        ]
+        sb_x0 = max(margin_mm, min(c[0] for c in corners))
+        sb_x1 = min(bw_mm - margin_mm, max(c[0] for c in corners))
+        sb_y0 = max(margin_mm, min(c[1] for c in corners))
+        sb_y1 = min(bh_mm - margin_mm, max(c[1] for c in corners))
+    else:
+        sb_x0, sb_y0 = margin_mm, margin_mm
+        sb_x1, sb_y1 = max(margin_mm, bw_mm - margin_mm), max(margin_mm, bh_mm - margin_mm)
+
+    corridors, hubs = _extract_sketch_guidance(
+        board,
+        sketch_plan,
+        topology_mode,
+        ddr_net_ids,
+        origin_xy=(ox, oy),
+    )
 
     lines: List[str] = [
         f"board {w_g} {h_g} {m_g}",
@@ -450,7 +657,10 @@ def export_board_spec(
         f"softbox {int(round(sb_x0*10))} {int(round(sb_y0*10))} {int(round(sb_x1*10))} {int(round(sb_y1*10))} 8",
     ]
     for _ref, (x0, y0, x1, y1) in sorted(neck_boxes.items()):
-        lines.append(f"neck {int(round(x0*10))} {int(round(y0*10))} {int(round(x1*10))} {int(round(y1*10))}")
+        lines.append(
+            f"neck {int(round((x0 - ox)*10))} {int(round((y0 - oy)*10))} "
+            f"{int(round((x1 - ox)*10))} {int(round((y1 - oy)*10))}"
+        )
     for nname, x0, y0, x1, y1, lpref, pen in corridors:
         lines.append(f"corridor {nname} {x0} {y0} {x1} {y1} {lpref} {pen}")
     for nname, hx, hy, hz in hubs:
@@ -458,7 +668,11 @@ def export_board_spec(
 
     # Soft reference-plane macro-void avoidance penalties (e.g., In2.Cu voids -> B.Cu penalty)
     if avoid_in2_voids:
-        v_rects, v_segs, v_polys = _extract_plane_void_penalties(board, penalty=in2_void_penalty)
+        v_rects, v_segs, v_polys = _extract_plane_void_penalties(
+            board,
+            penalty=in2_void_penalty,
+            origin_xy=(ox, oy),
+        )
         for li, x0g, y0g, x1g, y1g, pen in v_rects:
             lines.append(f"void_rect {li} {x0g} {y0g} {x1g} {y1g} {pen}")
         for li, ax, ay, bx, by, r_mm, pen in v_segs:
@@ -468,41 +682,51 @@ def export_board_spec(
             lines.append(f"void_poly {li} {pen} {len(pts)} {pts_toks}")
     if extra_soft_penalties:
         for li, x0_mm, y0_mm, x1_mm, y1_mm, pen in extra_soft_penalties:
-            x0g, y0g = int(round(x0_mm * 10.0)), int(round(y0_mm * 10.0))
-            x1g, y1g = int(round(x1_mm * 10.0)), int(round(y1_mm * 10.0))
+            x0g, y0g = int(round((x0_mm - ox) * 10.0)), int(round((y0_mm - oy) * 10.0))
+            x1g, y1g = int(round((x1_mm - ox) * 10.0)), int(round((y1_mm - oy) * 10.0))
             lines.append(f"void_rect {li} {x0g} {y0g} {x1g} {y1g} {pen}")
 
     # Fixed footprint pads (locked nets become permanent owner=-1 keepouts)
     for fp in board.footprints.values():
         fp_layer = _LAYER_TO_IDX.get(fp.layer, 0)
-        is_bga = fp.reference in board.bgas or (fp.reference.startswith("U") and len(fp.pads) >= 48)
+        is_bga = (
+            fp.reference in board.bgas
+            or fp.reference == ctrl_ref
+            or fp.reference in dram_set
+            or len(fp.pads) >= 48
+        )
         for p in fp.pads:
             owner = p.net_id if (p.net_id in ddr_set and p.net_id not in locked_set) else -1
             r = (p.size_mm[0] * 0.5) if is_bga else 0.41
+            px_l, py_l = p.pos.x - ox, p.pos.y - oy
             lines.append(
-                f"fixed {fp_layer} {owner} {p.pos.x:.4f} {p.pos.y:.4f} {p.pos.x:.4f} {p.pos.y:.4f} {r:.4f}"
+                f"fixed {fp_layer} {owner} {px_l:.4f} {py_l:.4f} {px_l:.4f} {py_l:.4f} {r:.4f}"
             )
 
     # Fixed pre-routed support vias and segments from board
     for v in board.vias:
         if exclude_net_ids and v.net_id in exclude_net_ids:
             continue
-        lines.append(f"fixed 2 -1 {v.pos.x:.4f} {v.pos.y:.4f} {v.pos.x:.4f} {v.pos.y:.4f} {v.pad_mm * 0.5:.4f}")
+        vx_l, vy_l = v.pos.x - ox, v.pos.y - oy
+        lines.append(f"fixed 2 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
     for s in board.segments:
         if s.net_id in ddr_set and (not exclude_net_ids or s.net_id not in exclude_net_ids):
             continue
         li = _LAYER_TO_IDX.get(s.layer, 3)
         lines.append(
-            f"fixed {li} -1 {s.start.x:.4f} {s.start.y:.4f} {s.end.x:.4f} {s.end.y:.4f} {s.width_mm * 0.5:.4f}"
+            f"fixed {li} -1 {s.start.x - ox:.4f} {s.start.y - oy:.4f} "
+            f"{s.end.x - ox:.4f} {s.end.y - oy:.4f} {s.width_mm * 0.5:.4f}"
         )
 
     # Continuous-mm locked net copper & explicit extra_fixed keepouts (zero grid quantization!)
     for v in list(locked_vias or ()) + list(extra_fixed_vias or ()):
-        lines.append(f"fixed 2 -1 {v.pos.x:.4f} {v.pos.y:.4f} {v.pos.x:.4f} {v.pos.y:.4f} {v.pad_mm * 0.5:.4f}")
+        vx_l, vy_l = v.pos.x - ox, v.pos.y - oy
+        lines.append(f"fixed 2 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
     for s in list(locked_segments or ()) + list(extra_fixed_segments or ()):
         li = _LAYER_TO_IDX.get(s.layer, 3)
         lines.append(
-            f"fixed {li} -1 {s.start.x:.4f} {s.start.y:.4f} {s.end.x:.4f} {s.end.y:.4f} {s.width_mm * 0.5:.4f}"
+            f"fixed {li} -1 {s.start.x - ox:.4f} {s.start.y - oy:.4f} "
+            f"{s.end.x - ox:.4f} {s.end.y - oy:.4f} {s.width_mm * 0.5:.4f}"
         )
 
     # Target nets (exclude locked nets already stamped as continuous-mm keepouts above)
@@ -510,11 +734,18 @@ def export_board_spec(
         if nid in locked_set:
             continue
         nname = board.nets[nid].name
-        pins = _order_net_pins(board, nid, topology_mode)
+        pins = _order_net_pins(
+            board,
+            nid,
+            topology_mode,
+            origin_xy=(ox, oy),
+            ctrl_ref=ctrl_ref,
+            dram_order=dram_order,
+        )
         if len(pins) < 2:
             continue
         is_pair = 1 if _is_pair_net(nname) else 0
-        is_data = 1 if _is_data_net(nname) or "DQS" in nname.upper() else 0
+        is_data = 1 if (_is_data_net(nname) or (_is_pair_net(nname) and "DQS" in nname.upper())) else 0
         pin_toks = " ".join(f"{x} {y} {z}" for x, y, z in pins)
         lines.append(f"net {nid} {nname} {is_pair} {is_data} {len(pins)} {pin_toks}")
 
@@ -531,6 +762,11 @@ def _write_locked_routes_txt(
     out_path: Path,
 ) -> int:
     """Serialize pre-locked octilinear segments/vias to ``native_octilinear`` format."""
+    ox, oy = (
+        (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
+        if board.outline is not None
+        else (0.0, 0.0)
+    )
     lines: List[str] = []
     for nid in sorted(locked_net_ids):
         if nid not in board.nets:
@@ -542,8 +778,10 @@ def _write_locked_routes_txt(
         # Emit each octilinear segment as a 2-point locked path section (zero topology risk)
         for s in nsegs:
             li = _LAYER_TO_IDX[s.layer]
-            ax, ay = int(round(s.start.x * 10.0)), int(round(s.start.y * 10.0))
-            bx, by = int(round(s.end.x * 10.0)), int(round(s.end.y * 10.0))
+            ax = int(round((s.start.x - ox) * 10.0))
+            ay = int(round((s.start.y - oy) * 10.0))
+            bx = int(round((s.end.x - ox) * 10.0))
+            by = int(round((s.end.y - oy) * 10.0))
             if (ax, ay) == (bx, by):
                 continue
             dx, dy = bx - ax, by - ay
@@ -557,7 +795,8 @@ def _write_locked_routes_txt(
                 lines.append(f"{nname} {ax} {ay} {li} {bx} {by} {li}")
         for v in vias:
             if v.net_id == nid:
-                vx, vy = int(round(v.pos.x * 10.0)), int(round(v.pos.y * 10.0))
+                vx = int(round((v.pos.x - ox) * 10.0))
+                vy = int(round((v.pos.y - oy) * 10.0))
                 lines.append(f"{nname} {vx} {vy} 0 {vx} {vy} 1")
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return len(lines)
@@ -570,16 +809,17 @@ def _split_segment_at_neck(
     p1: Point2D,
     is_diff: bool,
     neck_boxes: Dict[str, Tuple[float, float, float, float]],
-    u1_neck_w: float,
+    ctrl_ref: str,
+    ctrl_neck_w: float,
     dram_neck_w: float,
     se_w: float,
     diff_w: float,
 ) -> List[TraceSegment]:
     """Assign full impedance width outside BGA neckdown boxes and neckdown inside."""
     mx, my = 0.5 * (p0.x + p1.x), 0.5 * (p0.y + p1.y)
-    if _point_in_box(mx, my, neck_boxes.get("U1")):
-        w = u1_neck_w
-    elif any(_point_in_box(mx, my, b) for r, b in neck_boxes.items() if r != "U1"):
+    if _point_in_box(mx, my, neck_boxes.get(ctrl_ref)):
+        w = ctrl_neck_w
+    elif any(_point_in_box(mx, my, b) for r, b in neck_boxes.items() if r != ctrl_ref):
         w = dram_neck_w
     else:
         w = diff_w if is_diff else se_w
@@ -596,6 +836,12 @@ def _parse_routes_txt(
     locked_vias: Optional[Sequence[Via]] = None,
     locked_net_ids: Optional[Set[int]] = None,
 ) -> Tuple[List[TraceSegment], List[Via], Set[int]]:
+    ox, oy = (
+        (float(board.outline.bounds[0]), float(board.outline.bounds[1]))
+        if board.outline is not None
+        else (0.0, 0.0)
+    )
+    ctrl_ref = resolve_source_ref(board)
     locked_set = set(locked_net_ids or ())
     segs: List[TraceSegment] = list(locked_segments or ())
     vias: List[Via] = list(locked_vias or ())
@@ -604,13 +850,11 @@ def _parse_routes_txt(
     }
     routed: Set[int] = set(locked_set)
 
-    # Use 0.090 mm neckdown on dense U1 BGAs with >= 0.50 mm pads (e.g. FFG900 1.00 mm pitch)
-    # so 2 traces fit cleanly per 1.00 mm channel (0.090 trace + 0.090 space + 0.090 trace = exact);
-    # maximize_safe_trace_widths restores unobstructed runs to 0.100 / 0.140 mm afterward.
-    u1_pad_d = 0.0
-    if "U1" in board.footprints and board.footprints["U1"].pads:
-        u1_pad_d = board.footprints["U1"].pads[0].size_mm[0]
-    u1_neck_w = 0.090 if u1_pad_d >= 0.50 else getattr(xcfg, "u1_neck_width_mm", 0.100)
+    # Use 0.090 mm neckdown on dense controller BGAs with >= 0.50 mm pads (e.g. FFG900 1.00 mm pitch)
+    ctrl_pad_d = 0.0
+    if ctrl_ref in board.footprints and board.footprints[ctrl_ref].pads:
+        ctrl_pad_d = board.footprints[ctrl_ref].pads[0].size_mm[0]
+    ctrl_neck_w = 0.090 if ctrl_pad_d >= 0.50 else getattr(xcfg, "u1_neck_width_mm", 0.100)
     dram_neck_w = getattr(xcfg, "dram_neck_width_mm", 0.090)
     se_w = getattr(xcfg, "se_width_mm", 0.140)
     diff_w = getattr(xcfg, "diff_width_mm", 0.120)
@@ -627,7 +871,14 @@ def _parse_routes_txt(
         if nid is None or nid in locked_set:
             continue
         coords = list(map(int, toks[1:]))
-        pts = [(coords[k] / 10.0, coords[k + 1] / 10.0, coords[k + 2]) for k in range(0, len(coords) - 2, 3)]
+        pts = [
+            (
+                round(ox + coords[k] / 10.0, 6),
+                round(oy + coords[k + 1] / 10.0, 6),
+                coords[k + 2],
+            )
+            for k in range(0, len(coords) - 2, 3)
+        ]
         is_diff = _is_pair_net(nname)
         for (ax, ay, az), (bx, by, bz) in zip(pts[:-1], pts[1:]):
             if az != bz:
@@ -639,7 +890,7 @@ def _parse_routes_txt(
                 segs.extend(
                     _split_segment_at_neck(
                         nid, _LAYER_NAMES[az], Point2D(ax, ay), Point2D(bx, by),
-                        is_diff, neck_boxes, u1_neck_w, dram_neck_w, se_w, diff_w,
+                        is_diff, neck_boxes, ctrl_ref, ctrl_neck_w, dram_neck_w, se_w, diff_w,
                     )
                 )
         routed.add(nid)
@@ -678,6 +929,8 @@ def _compute_route_via_diagnostics(
     for s in segs:
         by_net_segs.setdefault(s.net_id, []).append(s)
 
+    ctrl_ref = resolve_source_ref(board)
+    dram_set = set(resolve_dram_order(board))
     data_via_counts: Dict[str, int] = {}
     bad_data_via_count = 0
     acc_max_path_vias = 0
@@ -687,18 +940,24 @@ def _compute_route_via_diagnostics(
             continue
         nname = board.nets[nid].name
         nv = len(by_net_vias.get(nid, ()))
-        if _is_data_net(nname) or "DQS" in nname.upper():
+        is_dqs = _is_pair_net(nname) and "DQS" in nname.upper()
+        if _is_data_net(nname) or is_dqs:
             if nid not in locked_set:
                 data_via_counts[nname] = nv
                 if exact_data_vias > 0 and nv != exact_data_vias:
                     bad_data_via_count += 1
             continue
 
-        # ACC / CK net: compute exact per-sink U1 -> DRAM path vias via 0-1 BFS
+        # ACC / CK net: compute exact per-sink ctrl -> DRAM path vias via 0-1 BFS
         pads = board.get_pads_by_net(nid)
-        u1_pads = [p for p in pads if p.footprint_ref == "U1"]
-        dram_pads = [p for p in pads if p.footprint_ref != "U1" and p.footprint_ref.startswith("U")]
-        if not u1_pads or not dram_pads:
+        ctrl_pads = [p for p in pads if p.footprint_ref == ctrl_ref]
+        dram_pads = [
+            p
+            for p in pads
+            if p.footprint_ref != ctrl_ref
+            and (p.footprint_ref in dram_set or p.footprint_ref in board.bgas)
+        ]
+        if not ctrl_pads or not dram_pads:
             continue
         adj: Dict[Tuple[int, int, str], List[Tuple[Tuple[int, int, str], int]]] = {}
         for s in by_net_segs.get(nid, ()):
@@ -741,8 +1000,8 @@ def _compute_route_via_diagnostics(
                     best_d, best_k = d, k
             return best_k if best_d <= 60 * 60 else None
 
-        u1_l = board.footprints["U1"].layer if "U1" in board.footprints else "F.Cu"
-        src = _snap(u1_pads[0].pos.x, u1_pads[0].pos.y, u1_l)
+        ctrl_l = board.footprints[ctrl_ref].layer if ctrl_ref in board.footprints else "F.Cu"
+        src = _snap(ctrl_pads[0].pos.x, ctrl_pads[0].pos.y, ctrl_l)
         if src is None:
             continue
         dist: Dict[Tuple[int, int, str], int] = {src: 0}
