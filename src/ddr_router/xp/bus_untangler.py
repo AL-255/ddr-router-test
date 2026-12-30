@@ -27,9 +27,14 @@ from __future__ import annotations
 import math
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Dict, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set, Tuple
 
-from shapely.geometry import LineString, Point
+import numpy as np
+from shapely import STRtree as _ShpSTRtree
+from shapely import affinity as _shp_affinity
+from shapely import distance as _shp_distance
+from shapely import points as _shp_points
+from shapely.geometry import LineString, Point, box
 from shapely.geometry.base import BaseGeometry
 
 from ..model.geometry import Point2D, TraceSegment, Via
@@ -474,141 +479,364 @@ def place_gnd_stitching_vias(
     max_dist_mm: Optional[float] = None,
     bounds_hint: Optional[Tuple[float, float, float, float]] = None,
     extra_candidates: Optional[Sequence[Point2D]] = None,
+    board: Optional[Any] = None,
+    existing_vias: Optional[Sequence[Via]] = None,
+    inner_segments: Optional[Sequence[TraceSegment]] = None,
+    inner_cutouts: Optional[Sequence[BaseGeometry]] = None,
+    lattice_step_mm: float = 0.15,
 ) -> List[Via]:
-    """Place minimal GND stitching vias within ``<= max_dist_mm`` of every signal via.
+    """Place minimal inner-plane-safe GND stitching vias within ``<= max_dist_mm`` (``<= 1.48 mm``).
 
-    Uses a greedy geometric set-cover over structured aisle & offset candidate positions
-    around signal vias, avoiding all signal copper and respecting hole clearance.
+    Searches structured ``extra_candidates`` plus a dense ``0.15 mm`` candidate lattice
+    around every uncovered signal via using vectorized Shapely ``STRtree`` clearance
+    queries against outer copper, pads, drills, AND inner-plane tracks/cutouts.
     """
     if not signal_vias:
         return []
-    limit = cfg.stitching_max_dist_mm if max_dist_mm is None else max_dist_mm
-    min_via_c2c = max(
-        cfg.via_pad_mm + max(cfg.min_clearance_mm, 0.120),
-        cfg.via_drill_mm + cfg.min_via_hole_clearance_mm + 0.050,
-    )
-    min_seg_clr = max(cfg.min_clearance_mm, 0.100)
+    raw_limit = float(cfg.stitching_max_dist_mm if max_dist_mm is None else max_dist_mm)
+    eff_limit = min(raw_limit, 1.48) if raw_limit >= 1.48 else max(0.20, raw_limit - 0.002)
 
-    seg_polys = [
-        (s.to_copper_polygon(), s.to_centerline().bounds, s.width_mm)
-        for s in existing_segments
-        if s.length_mm > 1e-6
-    ]
+    gnd_ids: Set[int] = set()
+    if board is not None and hasattr(board, "ddr_groups"):
+        gnd_ids.update(getattr(board.ddr_groups, "gnd_net_ids", ()))
+    if gnd_net_id > 0 or board is None:
+        gnd_ids.add(gnd_net_id)
+
     via_pad_r = 0.5 * cfg.via_pad_mm
+    via_drill_r = 0.5 * cfg.via_drill_mm
+    min_clr = max(cfg.min_clearance_mm + 0.008, 0.098)
+    min_hole_clr = cfg.min_via_hole_clearance_mm + 0.008
+    inner_hole_clr = 0.268
+    min_same_gnd_c2c = max(
+        cfg.via_drill_mm + min_hole_clr,
+        cfg.via_pad_mm + 0.060,
+    )
 
-    def _is_clear(pt: Point2D, placed: Sequence[Via]) -> bool:
-        for sv in signal_vias:
-            if pt.distance_to(sv.pos) < min_via_c2c - 1e-6:
-                return False
-        for pv in placed:
-            if pt.distance_to(pv.pos) < min_via_c2c - 1e-6:
-                return False
-        g_pt = Point(pt.x, pt.y)
-        for poly, b, sw in seg_polys:
-            margin = via_pad_r + 0.5 * sw + min_seg_clr
-            if (
-                pt.x < b[0] - margin
-                or pt.x > b[2] + margin
-                or pt.y < b[1] - margin
-                or pt.y > b[3] + margin
-            ):
-                continue
-            if float(g_pt.distance(poly)) - via_pad_r < min_seg_clr - 1e-6:
-                return False
-        return True
+    # 1. Identify signal vias already covered by existing board GND vias / GND PTH pads
+    pre_gnd_anchors: List[Point2D] = []
+    if board is not None:
+        for bv in getattr(board, "vias", ()):
+            if bv.net_id in gnd_ids and bv.net_id > 0:
+                pre_gnd_anchors.append(bv.pos)
+        for fp in getattr(board, "footprints", {}).values():
+            for pad in fp.pads:
+                if pad.net_id in gnd_ids and pad.net_id > 0 and getattr(pad, "pad_type", "") == "thru_hole":
+                    pre_gnd_anchors.append(pad.pos)
+    if existing_vias:
+        for ev in existing_vias:
+            if ev.net_id in gnd_ids and (ev.net_id > 0 or board is None):
+                pre_gnd_anchors.append(ev.pos)
 
-    # Build structured candidate pool: aisle intersections first, then local rings & perimeter
-    radii = [
-        round(min(0.65, 0.45 * limit), 3),
-        round(min(0.95, 0.65 * limit), 3),
-        round(min(1.25, 0.85 * limit), 3),
-    ]
-    angles_8 = [k * (math.pi / 4.0) for k in range(8)]
+    uncovered: Set[int] = set()
+    for idx, sv in enumerate(signal_vias):
+        if sv.net_id > 0 and sv.net_id in gnd_ids:
+            continue
+        if pre_gnd_anchors and any(sv.pos.distance_to(gp) <= eff_limit + 1e-6 for gp in pre_gnd_anchors):
+            continue
+        uncovered.add(idx)
+    if not uncovered:
+        return []
+
+    # 2. Build unified obstacle table (outer tracks, inner tracks, vias, pads, cutouts)
+    obs_geos: List[BaseGeometry] = []
+    obs_reqs: List[float] = []
+
+    all_segs: List[TraceSegment] = list(existing_segments)
+    if inner_segments:
+        all_segs.extend(inner_segments)
+    if board is not None:
+        all_segs.extend(getattr(board, "segments", ()))
+
+    seen_seg_keys: Set[Tuple[int, str, int, int, int, int]] = set()
+    for s in all_segs:
+        if s.length_mm <= 1e-6:
+            continue
+        if s.net_id > 0 and s.net_id in gnd_ids:
+            continue
+        skey = (
+            s.net_id,
+            s.layer,
+            int(round(s.start.x * 1000)),
+            int(round(s.start.y * 1000)),
+            int(round(s.end.x * 1000)),
+            int(round(s.end.y * 1000)),
+        )
+        if skey in seen_seg_keys:
+            continue
+        seen_seg_keys.add(skey)
+        obs_geos.append(LineString([(s.start.x, s.start.y), (s.end.x, s.end.y)]))
+        if s.layer in ("In1.Cu", "In2.Cu"):
+            obs_reqs.append(via_drill_r + 0.5 * s.width_mm + inner_hole_clr)
+        else:
+            obs_reqs.append(
+                max(
+                    via_pad_r + 0.5 * s.width_mm + min_clr,
+                    via_drill_r + 0.5 * s.width_mm + min_hole_clr,
+                )
+            )
+
+    all_vias: List[Via] = list(signal_vias)
+    if existing_vias:
+        all_vias.extend(existing_vias)
+    if board is not None:
+        all_vias.extend(getattr(board, "vias", ()))
+
+    seen_via_keys: Set[Tuple[int, int, int]] = set()
+    for ov in all_vias:
+        vkey = (ov.net_id, int(round(ov.pos.x * 1000)), int(round(ov.pos.y * 1000)))
+        if vkey in seen_via_keys:
+            continue
+        seen_via_keys.add(vkey)
+        req_hole = via_drill_r + 0.5 * ov.drill_mm + min_hole_clr
+        is_same_gnd = (ov.net_id in gnd_ids) and (ov.net_id > 0 or board is None)
+        req_pad = 0.0 if is_same_gnd else (via_pad_r + 0.5 * ov.pad_mm + min_clr)
+        obs_geos.append(Point(ov.pos.x, ov.pos.y))
+        obs_reqs.append(max(req_hole, req_pad))
+
+    bga_interstitial_cands: List[Point2D] = []
+    if board is not None:
+        bga_refs = set(getattr(board, "bgas", {}).keys())
+        for fp_ref, fp in getattr(board, "footprints", {}).items():
+            is_bga_fp = fp_ref in bga_refs
+            for pad in fp.pads:
+                is_gnd_pad = pad.net_id > 0 and pad.net_id in gnd_ids
+                if is_gnd_pad:
+                    if getattr(pad, "pad_type", "") == "thru_hole":
+                        p_drill = float(getattr(pad, "drill_mm", 0.20) or 0.20)
+                        obs_geos.append(Point(pad.pos.x, pad.pos.y))
+                        obs_reqs.append(via_drill_r + 0.5 * p_drill + min_hole_clr)
+                    if is_bga_fp:
+                        for dx_i in (-0.40, 0.40):
+                            for dy_i in (-0.40, 0.40):
+                                bga_interstitial_cands.append(
+                                    Point2D(round(pad.pos.x + dx_i, 4), round(pad.pos.y + dy_i, 4))
+                                )
+                    continue
+
+                w_p, h_p = float(pad.size_mm[0]), float(pad.size_mm[1])
+                is_circle = (
+                    getattr(pad, "shape", "") == "circle"
+                    or (is_bga_fp and abs(w_p - h_p) < 1e-4)
+                )
+                req_cu = max(via_pad_r + min_clr, via_drill_r + min_hole_clr)
+                if is_circle:
+                    pr = 0.5 * min(w_p, h_p)
+                    req_p = pr + req_cu
+                    if getattr(pad, "pad_type", "") in ("thru_hole", "np_thru_hole"):
+                        p_drill = float(getattr(pad, "drill_mm", 0.25) or 0.25)
+                        req_p = max(req_p, via_drill_r + 0.5 * p_drill + min_hole_clr)
+                    obs_geos.append(Point(pad.pos.x, pad.pos.y))
+                    obs_reqs.append(req_p)
+                    if is_bga_fp:
+                        for dx_i in (-0.40, 0.40):
+                            for dy_i in (-0.40, 0.40):
+                                bga_interstitial_cands.append(
+                                    Point2D(round(pad.pos.x + dx_i, 4), round(pad.pos.y + dy_i, 4))
+                                )
+                else:
+                    rect = box(-0.5 * w_p, -0.5 * h_p, 0.5 * w_p, 0.5 * h_p)
+                    rot = float(getattr(pad, "rotation_deg", 0.0) or 0.0)
+                    if abs(rot) > 1e-4:
+                        rect = _shp_affinity.rotate(rect, -rot, origin=(0.0, 0.0))
+                    pgeom = _shp_affinity.translate(rect, xoff=pad.pos.x, yoff=pad.pos.y)
+                    obs_geos.append(pgeom)
+                    obs_reqs.append(req_cu)
+                    if getattr(pad, "pad_type", "") in ("thru_hole", "np_thru_hole"):
+                        p_drill = float(getattr(pad, "drill_mm", 0.25) or 0.25)
+                        obs_geos.append(Point(pad.pos.x, pad.pos.y))
+                        obs_reqs.append(via_drill_r + 0.5 * p_drill + min_hole_clr)
+
+    if inner_cutouts:
+        for cut_poly in inner_cutouts:
+            if cut_poly is not None and not cut_poly.is_empty:
+                obs_geos.append(cut_poly)
+                obs_reqs.append(via_drill_r + inner_hole_clr)
+
+    board_inset_bounds: Optional[Tuple[float, float, float, float]] = None
+    gnd_zone_poly: Optional[BaseGeometry] = None
+    if board is not None and getattr(board, "outline", None) is not None:
+        ox0, oy0, ox1, oy1 = board.outline.bounds
+        board_inset_bounds = (ox0 + 0.62, oy0 + 0.62, ox1 - 0.62, oy1 - 0.62)
+        if hasattr(board, "get_zones_on_layer"):
+            in1_zones = [
+                z for z in board.get_zones_on_layer("In1.Cu")
+                if z.net_id in gnd_ids and getattr(z, "outline", None) is not None
+            ]
+            if in1_zones:
+                gnd_zone_poly = in1_zones[0].outline.buffer(-0.22)
+            # Keep clear of secondary split-plane island boundaries on In1.Cu / In2.Cu
+            for p_lyr in ("In1.Cu", "In2.Cu"):
+                p_zones = list(board.get_zones_on_layer(p_lyr))
+                if len(p_zones) > 1:
+                    p_zones.sort(key=lambda z: z.outline.area, reverse=True)
+                    for sec_z in p_zones[1:]:
+                        if sec_z.net_id not in gnd_ids and sec_z.outline is not None:
+                            obs_geos.append(sec_z.outline.boundary)
+                            obs_reqs.append(via_drill_r + inner_hole_clr)
+
+    # 3. Generate candidate pool: structured extra_candidates + 0.15 mm lattice + polar rings
     candidates: List[Point2D] = []
-    seen: set[Tuple[int, int]] = set()
+    cand_is_priority: List[bool] = []
+    seen_grid: Set[Tuple[int, int]] = set()
+    dedup_scale = 200.0  # 0.005 mm dedup resolution
 
-    def _add_cand(p: Point2D) -> None:
-        key = (int(round(p.x * 20)), int(round(p.y * 20)))
-        if key not in seen:
-            seen.add(key)
+    def _add_cand(p: Point2D, priority: bool = False) -> None:
+        if board_inset_bounds is not None:
+            if (
+                p.x < board_inset_bounds[0]
+                or p.x > board_inset_bounds[2]
+                or p.y < board_inset_bounds[1]
+                or p.y > board_inset_bounds[3]
+            ):
+                return
+        key = (int(round(p.x * dedup_scale)), int(round(p.y * dedup_scale)))
+        if key not in seen_grid:
+            seen_grid.add(key)
             candidates.append(p)
+            cand_is_priority.append(priority)
 
     if extra_candidates:
         for p in extra_candidates:
-            _add_cand(p)
+            _add_cand(p, priority=True)
 
-    for sv in signal_vias:
+    for p in bga_interstitial_cands:
+        _add_cand(p, priority=False)
+
+    radii = (
+        round(min(0.62, 0.44 * eff_limit), 3),
+        round(min(0.92, 0.64 * eff_limit), 3),
+        round(min(1.22, 0.84 * eff_limit), 3),
+        round(min(1.42, 0.96 * eff_limit), 3),
+    )
+    angles_16 = [k * (math.pi / 8.0) for k in range(16)]
+    for idx in sorted(uncovered):
+        sv = signal_vias[idx]
         for r in radii:
-            for ang in angles_8:
-                _add_cand(Point2D(round(sv.pos.x + r * math.cos(ang), 4), round(sv.pos.y + r * math.sin(ang), 4)))
+            for ang in angles_16:
+                _add_cand(
+                    Point2D(round(sv.pos.x + r * math.cos(ang), 4), round(sv.pos.y + r * math.sin(ang), 4)),
+                    priority=False,
+                )
 
-    if bounds_hint is not None:
+    step = max(0.10, float(lattice_step_mm)) if lattice_step_mm > 0 else 0.15
+    r2_lim = eff_limit * eff_limit + 1e-9
+    visited_lattice: Set[Tuple[int, int]] = set()
+    for idx in sorted(uncovered):
+        sv = signal_vias[idx]
+        gx0 = int(math.ceil((sv.pos.x - eff_limit) / step))
+        gx1 = int(math.floor((sv.pos.x + eff_limit) / step))
+        gy0 = int(math.ceil((sv.pos.y - eff_limit) / step))
+        gy1 = int(math.floor((sv.pos.y + eff_limit) / step))
+        for gx in range(gx0, gx1 + 1):
+            px = round(gx * step, 4)
+            dx2 = (px - sv.pos.x) ** 2
+            for gy in range(gy0, gy1 + 1):
+                if (gx, gy) in visited_lattice:
+                    continue
+                py = round(gy * step, 4)
+                if dx2 + (py - sv.pos.y) ** 2 <= r2_lim:
+                    visited_lattice.add((gx, gy))
+                    _add_cand(Point2D(px, py), priority=False)
+
+    if bounds_hint is not None and board is None:
         bx0, by0, bx1, by1 = bounds_hint
-        step = max(0.80, min(1.20, 0.80 * limit))
-        off = round(min_via_c2c + 0.15, 3)
+        p_step = max(0.60, min(1.10, 0.75 * eff_limit))
+        off = round(via_pad_r * 2.0 + min_clr + 0.15, 3)
         x = bx0
         while x <= bx1 + 1e-6:
-            _add_cand(Point2D(round(x, 4), round(by0 - off, 4)))
-            _add_cand(Point2D(round(x, 4), round(by1 + off, 4)))
-            x += step
+            _add_cand(Point2D(round(x, 4), round(by0 - off, 4)), priority=True)
+            _add_cand(Point2D(round(x, 4), round(by1 + off, 4)), priority=True)
+            x += p_step
         y = by0
         while y <= by1 + 1e-6:
-            _add_cand(Point2D(round(bx0 - off, 4), round(y, 4)))
-            _add_cand(Point2D(round(bx1 + off, 4), round(y, 4)))
-            y += step
+            _add_cand(Point2D(round(bx0 - off, 4), round(y, 4)), priority=True)
+            _add_cand(Point2D(round(bx1 + off, 4), round(y, 4)), priority=True)
+            y += p_step
 
-    uncovered = set(range(len(signal_vias)))
+    if not candidates:
+        return []
+
+    # 4. Vectorized STRtree obstacle clearance filtering
+    cand_xy = np.array([(p.x, p.y) for p in candidates], dtype=float)
+    cand_geoms = _shp_points(cand_xy)
+    valid_mask = np.ones(len(candidates), dtype=bool)
+
+    if gnd_zone_poly is not None and not gnd_zone_poly.is_empty:
+        for i in range(len(candidates)):
+            if not gnd_zone_poly.covers(cand_geoms[i]):
+                valid_mask[i] = False
+
+    if obs_geos and valid_mask.any():
+        obs_arr = np.asarray(obs_geos, dtype=object)
+        req_arr = np.asarray(obs_reqs, dtype=float)
+        max_req = float(np.max(req_arr)) + 0.01
+        tree = _ShpSTRtree(obs_arr)
+        q_c, q_o = tree.query(cand_geoms, predicate="dwithin", distance=max_req)
+        if len(q_c) > 0:
+            active = valid_mask[q_c]
+            q_c, q_o = q_c[active], q_o[active]
+        if len(q_c) > 0:
+            dists = _shp_distance(cand_geoms[q_c], obs_arr[q_o])
+            bad = q_c[dists < req_arr[q_o] - 1e-6]
+            if len(bad) > 0:
+                valid_mask[bad] = False
+
+    valid_indices = np.flatnonzero(valid_mask)
+    if len(valid_indices) == 0:
+        return []
+
+    # 5. Vectorized signal-via coverage sets + greedy set-cover
+    uncov_list = sorted(uncovered)
+    sv_xy = np.array([(signal_vias[i].pos.x, signal_vias[i].pos.y) for i in uncov_list], dtype=float)
+    sv_tree = _ShpSTRtree(_shp_points(sv_xy))
+    v_geoms = cand_geoms[valid_indices]
+    qc, qsv = sv_tree.query(v_geoms, predicate="dwithin", distance=eff_limit + 1e-6)
+    if len(qc) == 0:
+        return []
+
+    cov_by_local: Dict[int, List[int]] = {}
+    for loc_c, loc_sv in zip(qc.tolist(), qsv.tolist()):
+        sv_orig = uncov_list[loc_sv]
+        p_cand = candidates[int(valid_indices[loc_c])]
+        if p_cand.distance_to(signal_vias[sv_orig].pos) <= eff_limit + 1e-6:
+            cov_by_local.setdefault(loc_c, []).append(sv_orig)
+
+    cover_entries: List[Tuple[Point2D, bool, Set[int]]] = [
+        (
+            candidates[int(valid_indices[loc_c])],
+            cand_is_priority[int(valid_indices[loc_c])],
+            set(sv_ids),
+        )
+        for loc_c, sv_ids in cov_by_local.items()
+    ]
+
     stitch_vias: List[Via] = []
+    remaining = set(uncovered)
 
-    valid_candidates = [p for p in candidates if _is_clear(p, ())]
-    cover_sets: List[Tuple[Point2D, set[int]]] = []
-    for p in valid_candidates:
-        cov = {idx for idx in uncovered if p.distance_to(signal_vias[idx].pos) <= limit - 1e-3}
-        if cov:
-            cover_sets.append((p, cov))
-
-    while uncovered:
+    while remaining and cover_entries:
+        best_idx = -1
         best_pt: Optional[Point2D] = None
-        best_cov: set[int] = set()
-        best_score = (-1, float("inf"))
-        for p, cov in cover_sets:
-            rem = cov & uncovered
+        best_cov: Set[int] = set()
+        best_score = (-1, -1, -float("inf"))
+
+        next_entries: List[Tuple[Point2D, bool, Set[int]]] = []
+        for p, is_prio, cov in cover_entries:
+            rem = cov & remaining
             if not rem:
                 continue
-            if not _is_clear(p, stitch_vias):
+            if stitch_vias and any(p.distance_to(pv.pos) < min_same_gnd_c2c - 1e-6 for pv in stitch_vias):
                 continue
+            next_entries.append((p, is_prio, rem))
             avg_d = sum(p.distance_to(signal_vias[i].pos) for i in rem) / len(rem)
-            score = (len(rem), -avg_d)
+            score = (len(rem), 1 if is_prio else 0, -avg_d)
             if score > best_score:
                 best_score = score
                 best_pt = p
                 best_cov = rem
-        if best_pt is None:
-            # Fallback: search denser local ring around first uncovered signal via
-            sv = signal_vias[next(iter(uncovered))]
-            placed_one = False
-            for r in (0.58, 0.70, 0.85, 1.00, 1.15, 1.30, 1.42):
-                for k in range(24):
-                    ang = k * (2.0 * math.pi / 24.0)
-                    cand = Point2D(round(sv.pos.x + r * math.cos(ang), 4), round(sv.pos.y + r * math.sin(ang), 4))
-                    if _is_clear(cand, stitch_vias):
-                        sv_new = Via(
-                            net_id=gnd_net_id,
-                            pos=cand,
-                            pad_mm=cfg.via_pad_mm,
-                            drill_mm=cfg.via_drill_mm,
-                            layers=("F.Cu", "B.Cu"),
-                            role="stitching",
-                        )
-                        stitch_vias.append(sv_new)
-                        uncovered -= {i for i in uncovered if cand.distance_to(signal_vias[i].pos) <= limit - 1e-3}
-                        placed_one = True
-                        break
-                if placed_one:
-                    break
-            if not placed_one:
-                break
-            continue
+                best_idx = len(next_entries) - 1
+
+        if best_pt is None or best_idx < 0:
+            break
 
         stitch_vias.append(
             Via(
@@ -620,7 +848,104 @@ def place_gnd_stitching_vias(
                 role="stitching",
             )
         )
-        uncovered -= best_cov
+        remaining -= best_cov
+        cover_entries = next_entries
+
+    # 6. Fine 0.04 mm local micro-lattice fallback up to <= 1.495 mm for tightly pinched signal vias
+    if remaining:
+        fine_step = 0.04
+        fine_limit = min(raw_limit - 0.004, 1.495) if raw_limit >= 1.48 else eff_limit
+        fine_r2_lim = fine_limit * fine_limit + 1e-9
+        fine_cands: List[Point2D] = []
+        fine_seen: Set[Tuple[int, int]] = set()
+        for idx in sorted(remaining):
+            sv = signal_vias[idx]
+            gx0 = int(math.ceil((sv.pos.x - fine_limit) / fine_step))
+            gx1 = int(math.floor((sv.pos.x + fine_limit) / fine_step))
+            gy0 = int(math.ceil((sv.pos.y - fine_limit) / fine_step))
+            gy1 = int(math.floor((sv.pos.y + fine_limit) / fine_step))
+            for gx in range(gx0, gx1 + 1):
+                px = round(gx * fine_step, 4)
+                dx2 = (px - sv.pos.x) ** 2
+                for gy in range(gy0, gy1 + 1):
+                    py = round(gy * fine_step, 4)
+                    if dx2 + (py - sv.pos.y) ** 2 > fine_r2_lim:
+                        continue
+                    if board_inset_bounds is not None and (
+                        px < board_inset_bounds[0]
+                        or px > board_inset_bounds[2]
+                        or py < board_inset_bounds[1]
+                        or py > board_inset_bounds[3]
+                    ):
+                        continue
+                    fkey = (int(round(px * 200.0)), int(round(py * 200.0)))
+                    if fkey not in seen_grid and fkey not in fine_seen:
+                        fine_seen.add(fkey)
+                        fine_cands.append(Point2D(px, py))
+
+        if fine_cands:
+            f_xy = np.array([(p.x, p.y) for p in fine_cands], dtype=float)
+            f_geoms = _shp_points(f_xy)
+            f_valid = np.ones(len(fine_cands), dtype=bool)
+            if gnd_zone_poly is not None and not gnd_zone_poly.is_empty:
+                for i in range(len(fine_cands)):
+                    if not gnd_zone_poly.covers(f_geoms[i]):
+                        f_valid[i] = False
+            if obs_geos and f_valid.any():
+                qf_c, qf_o = tree.query(f_geoms, predicate="dwithin", distance=max_req)
+                if len(qf_c) > 0:
+                    act = f_valid[qf_c]
+                    qf_c, qf_o = qf_c[act], qf_o[act]
+                if len(qf_c) > 0:
+                    f_dists = _shp_distance(f_geoms[qf_c], obs_arr[qf_o])
+                    f_bad = qf_c[f_dists < req_arr[qf_o] - 1e-6]
+                    if len(f_bad) > 0:
+                        f_valid[f_bad] = False
+
+            f_vidx = np.flatnonzero(f_valid)
+            if len(f_vidx) > 0:
+                rem_list = sorted(remaining)
+                r_xy = np.array([(signal_vias[i].pos.x, signal_vias[i].pos.y) for i in rem_list], dtype=float)
+                r_tree = _ShpSTRtree(_shp_points(r_xy))
+                qfc, qfr = r_tree.query(f_geoms[f_vidx], predicate="dwithin", distance=fine_limit + 1e-6)
+                fcov_map: Dict[int, Set[int]] = {}
+                for lc, lr in zip(qfc.tolist(), qfr.tolist()):
+                    sv_i = rem_list[lr]
+                    pc = fine_cands[int(f_vidx[lc])]
+                    if pc.distance_to(signal_vias[sv_i].pos) <= fine_limit + 1e-6:
+                        fcov_map.setdefault(lc, set()).add(sv_i)
+                f_entries = [(fine_cands[int(f_vidx[lc])], cov) for lc, cov in fcov_map.items()]
+                while remaining and f_entries:
+                    b_pt: Optional[Point2D] = None
+                    b_cov: Set[int] = set()
+                    b_sc = (-1, -float("inf"))
+                    nf_entries: List[Tuple[Point2D, Set[int]]] = []
+                    for p, cov in f_entries:
+                        rem = cov & remaining
+                        if not rem:
+                            continue
+                        if stitch_vias and any(p.distance_to(pv.pos) < min_same_gnd_c2c - 1e-6 for pv in stitch_vias):
+                            continue
+                        nf_entries.append((p, rem))
+                        sc = (len(rem), -sum(p.distance_to(signal_vias[i].pos) for i in rem) / len(rem))
+                        if sc > b_sc:
+                            b_sc = sc
+                            b_pt = p
+                            b_cov = rem
+                    if b_pt is None:
+                        break
+                    stitch_vias.append(
+                        Via(
+                            net_id=gnd_net_id,
+                            pos=b_pt,
+                            pad_mm=cfg.via_pad_mm,
+                            drill_mm=cfg.via_drill_mm,
+                            layers=("F.Cu", "B.Cu"),
+                            role="stitching",
+                        )
+                    )
+                    remaining -= b_cov
+                    f_entries = nf_entries
 
     return stitch_vias
 

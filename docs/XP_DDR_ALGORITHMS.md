@@ -174,3 +174,40 @@ flowchart TD
     S45 --> S5["Stage 5: accordion_tuner.py (Coupled DQS/CK Target Raising -> Shared-Branch 45-deg Accordions -> GND Stitch <= 1.50 mm)"]
     S5 --> S6["Stage 6: KiCad 10 Write + save_filled_planes + Dual DRC (As-Saved & Refilled) + G0..G6 Gate + Dual/Split-Layer Renders"]
 ```
+
+---
+
+## 5. Five-Pillar Elastic Routing & Optimization Engine (Zynq-7020 Pareto Push)
+
+To push high-speed DDR3L layout quality simultaneously across **2D-EM impedance, multi-aggressor crosstalk, differential symmetry, via parity, and placement compactness**, the hybrid engine adds a **Five-Pillar Elastic Routing & Optimization** architecture:
+
+1. **Continuous-mm Coupled Diff-Pair Backbone (`src/ddr_router/xp/diff_pair_backbone.py`):**
+   - Synthesizes all `5` differential pairs (`CK_P/N`, `DQS0..3_P/N`) first in exact floating-point millimeters (`offset_polyline_mitered`, zero `0.10 mm` rounding) at `0.120/0.180 mm` (`JLC04161H-3313`, `Zdiff = 99.12 Ω`) or `0.200/0.180 mm` / in-place `0.160/0.140 mm` (`JLC04161H-7628`, `Zdiff = 100.77 Ω`).
+   - Enforces paired symmetric dogbone vias (`Δvias(P, N) == 0`, `max 2` path vias) and localized `45°` coupled phase trim closing **`SPEC-1 = 0.0000 mm / 0v` (`6/6`)** across all 11 upgraded Zynq-7020 boards.
+   - Exposes paired parallel vertex correspondence so elastic passes can shift each pair laterally as a rigid unit (`Δx_P == Δx_N`) instead of an immovable barrier.
+2. **Native C++17 Elastic Search, Exact Byte-Lane Via Parity & Soft Forward Chaining (`native_octilinear.cpp`, `native_router.py`):**
+   - Parameterized `--exact-data-vias 2` guarantees `36/36` `DQ/DM` nets traverse exact `2` vias (`Δvias(DQ, DQS) == 0`, `max_byte_vias = 2`).
+   - Hard per-sink `max_acc_vias <= 4`, smooth radial elastic corridor springs, soft forward `U1 -> U2 -> U3 -> R_VTT` fly-by/daisy preference (`0/25` `U3`-before-`U2` reversals), `--open-r2 16` wide-pitch stamping for `7628`, and `In2.Cu` macro-void avoidance.
+3. **Sequential Sparse HiGHS Elastic Spring LPs (`src/ddr_router/xp/elastic_optimizer.py`):**
+   - **`elastic_tauten_and_open_channels(...)`:** Multi-joint `45°` hinge subdivision (`L >= 3.0 mm`), hard octilinear & `>= 0.308 mm` via-hole exclusion invariants, rigid coupled-unit shift (`Δx_P == Δx_N`), outward impedance-channel inflation springs, pre-target tautening (`k_taut > 0`), and optional elastic via micro-sliding (`±0.10..0.60 mm`).
+   - **`elastic_length_breathe_and_plow_accordions(...)`:** First absorbs skew via `45°` elastic dogleg breathing (zero extra folds), then injects neighbor-plow bay-inflation constraints (`weight = 500`, DRC hard) pushing parallel neighbor traces into adjacent slack to open clean `>= 3.5W` accordion bays (`< 1.5 ps` self-coupling push-out).
+   - **`elastic_isometric_crosstalk_spread(...)`:** Multi-tier `<2W/3W/4W/5W/7W` overlap-weighted crosstalk repulsion with a **hard linear isometric length-conservation band (`|ΔL_net| <= 0.05 mm`)**, slashing 2D-EM `multi_agg_next_pct` down to **`5.005%`** (`t_topology`).
+4. **Fine `0.005 mm` Impedance-Ladder Restoration & `0.15 mm` GND Return Stitching (`post_optimize.py`, `bus_untangler.py`):**
+   - Subdivides `0.26 mm` necked transitions and steps down a fine `0.005 mm` width ladder (`SE ±10% = 93.54–97.30%`, `Diff ±10% = 94.29–97.68%` across all 10 upgraded `3313` boards!).
+   - Dense `0.15 mm` candidate lattice (+ `0.04 mm` fine fallback up to `1.495 mm`) with drill-to-pad `hole_clearance` checking lifts GND return-path coverage up to **`96.63%`** (`multidrop`).
+5. **Channel-Vacancy-Guided 3-Cluster Lossless Compaction & Perpendicular `3W` Gap-Capacity Calipers (`placement_compactor.py`, `channel_heatmap.py`):**
+   - Translates `{U1}`, `{U2}`, and `{U3+VTT}` clusters preserving `55/55` footprints, `155/155` vias, `0.0000 mm²` overlap, and `0` seed DRC errors (`125` opens), shrinking board area **-59.9%** (`72×64 mm -> 43×43 mm`, `16.17% -> 40.29%` density, `PD = 35.788 -> 54.161`).
+   - `channel_heatmap.py` computes discrete **perpendicular (`⊥`) `3W` gap-capacity caliper rungs (`GapRung` & `CorridorGaugeRung`)** via Delaunay antiparallel wall-normal matching (`0` rungs inside full `3W`-pitched buses) and predicts `recommended_dram_push_closer_mm = 5.90 mm` (`C2C = 20.10 mm`) on `72×64 mm` `fly_by`, validated empirically by native C++17 saturation below `C2C = 20.00 mm` (`43×43 mm`!).
+
+### Verified 46-Board Evaluation Highlights (`benchmarks/EVALUATION_REPORT.md`)
+
+| Metric | Pre-Push Best (`72×64 mm`) | Upgraded Zynq-7020 Suite (`10` `3313` + `1` `7628`) |
+| :--- | :--- | :--- |
+| **Composite Score (Top / Range)** | `70.930` (`zynq_codex_flyby_tuned`) | **`78.225`** (`46×45 t_topology`), `71.754–78.225` (`3313`), `64.376` (`7628`, `+11.798`) |
+| **Dual KiCad 10 DRC / Paths / Stubs** | `0/0`, `125/125`, `0` | **`11/11` at `0/0` dual DRC, `125/125`, `0` stubs** |
+| **`SPEC-1` Diff Pair (`ΔL / Δv`)** | `0.20–15.03 mm / 0–4v` | **`0.0000 mm / 0v` (`6/6`, `max 2v`) on `11/11` boards** |
+| **Byte-Lane & ACC Via Caps** | `max 4v` byte / `6–8v` ACC | **`36/36` `Δvias = 0` (`max 2v` byte), `max 4v` ACC on `11/11` boards** |
+| **2D-EM Impedance `±10%` (`3313`)** | `SE 77.8–79.9%` / `Diff 8.1–63.5%` | **`SE 93.54–97.30%` / `Diff 94.29–97.68%`** (`7628`: `SE 74.32%`, `Diff 63.36%`) |
+| **2D-EM Multi-Aggressor `NEXT` (`3313`)** | `9.75–17.61%` | **Down to `5.005%`** (`t_topology`), `6.00–6.79%` on compact boards |
+| **GND Return-Path Coverage** | `31.73–66.97%` | **Up to `96.63%`** (`multidrop`), `79.15–96.63%` across `3313` |
+| **Zynq-7020 Area / Placement Density** | `4608 mm²` (`16.17%`, `PD 35.788`) | **`1849 mm²` (`40.29%`, `PD 54.161` at `43×43 mm`, `-59.9%` area)** |

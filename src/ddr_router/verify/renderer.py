@@ -885,6 +885,760 @@ def render_pcb_split_layers_by_group(
     return _rasterize_svg_str("\n".join(parts), png_path)
 
 
+def _gap_rung_tier_style(fit_3w: int) -> Tuple[str, float]:
+    """Return ``(hex_color, linewidth_pt)`` for discrete 3W wire-capacity caliper tiers."""
+    if fit_3w <= 1:
+        return "#38bdf8", 1.10  # 1x3W: Sky Cyan
+    if fit_3w <= 3:
+        return "#2dd4bf", 1.35  # 2-3x3W: Teal Emerald
+    if fit_3w <= 5:
+        return "#3fb950", 1.65  # 4-5x3W: Bright Green
+    return "#fbbf24", 1.95  # 6+x3W: Warm Gold
+
+
+def render_pcb_channel_heatmap(
+    pcb_path: Union[str, Path],
+    png_path: Union[str, Path],
+    *,
+    stackup: str = "JLC04161H-3313",
+    title: Optional[str] = None,
+    dpi: int = 220,
+) -> Path:
+    """Render a crisp 3-panel dark-theme CAD vector Perpendicular (⊥) 3W Channel Capacity PNG.
+
+    Replaces blurred 2D pixel fog with discrete CAD-crisp perpendicular ``├── N×3W ──┤``
+    wire-fit calipers across facing walls inside the active routing envelope:
+      1. ``1. F.Cu Routing Channels — Perpendicular 3W Gap Gauges``
+      2. ``2. B.Cu Routing Channels — Perpendicular 3W Gap Gauges``
+      3. ``3. Inter-Chip Corridor Capacity Ladders — Used vs. Free 3W Wires``
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.patheffects as pe
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.collections import LineCollection
+    from matplotlib.gridspec import GridSpec
+    from matplotlib.patches import Circle, Polygon as MplPolygon, Rectangle
+
+    from ..config.presets import build_preset_config
+    from ..eval.channel_heatmap import (
+        VERDICT_BALANCED,
+        VERDICT_CONGESTED,
+        VERDICT_HIGH_VACANCY,
+        VERDICT_MODERATE_SLACK,
+        _classify_signal_and_diff_nets,
+        _footprint_courtyard_polygon,
+        _pad_polygon,
+        analyze_board_channel_heatmap,
+    )
+
+    pcb = Path(pcb_path)
+    out = Path(png_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+
+    canon_stackup = "JLC04161H-7628" if "7628" in str(stackup) else "JLC04161H-3313"
+    cfg = build_preset_config(canon_stackup, "50_100", "fly_by")  # type: ignore[arg-type]
+    board = read_kicad_pcb(pcb, cfg)
+    hm = analyze_board_channel_heatmap(board, stackup=canon_stackup)
+    hs_net_ids, _diff_net_ids = _classify_signal_and_diff_nets(board)
+
+    min_x, min_y, max_x, max_y = hm.bounds_mm
+    bw = max(max_x - min_x, 1.0)
+    bh = max(max_y - min_y, 1.0)
+
+    # Tight zoom window around active_hull_bounds_mm (eliminating empty outer PCB border ocean)
+    hx0, hy0, hx1, hy1 = hm.active_hull_bounds_mm
+    if hx1 <= hx0 + 1.0 or hy1 <= hy0 + 1.0:
+        hx0, hy0, hx1, hy1 = min_x, min_y, max_x, max_y
+    hull_w = max(hx1 - hx0, 4.0)
+    hull_h = max(hy1 - hy0, 4.0)
+    pad_zoom = max(2.6, 0.065 * max(hull_w, hull_h))
+    vx0 = max(min_x - 1.2, hx0 - pad_zoom)
+    vy0 = max(min_y - 1.2, hy0 - pad_zoom)
+    vx1 = min(max_x + 1.2, hx1 + pad_zoom)
+    vy1 = min(max_y + 1.2, hy1 + pad_zoom)
+    view_span = max(vx1 - vx0, vy1 - vy0, 8.0)
+
+    # Dark CAD theme palette (zero pixel fog, zero exterior cyan ocean)
+    fig_bg = "#0d1117"
+    panel_bg = "#0f151d"
+    board_fill = "#131a24"
+    obs_fill = "#1c2533"
+    obs_edge = "#475569"
+    pad_fill = "#263346"
+    trace_col = "#64748b"
+    border_col = "#2b3442"
+    txt_pri = "#e6edf3"
+    txt_mut = "#94a3b8"
+
+    verdict_colors = {
+        VERDICT_HIGH_VACANCY: "#3fb950",
+        VERDICT_MODERATE_SLACK: "#2dd4bf",
+        VERDICT_BALANCED: "#fbbf24",
+        VERDICT_CONGESTED: "#ff7b72",
+    }
+
+    fig = plt.figure(figsize=(19.8, 9.4), dpi=dpi, facecolor=fig_bg)
+    gs = GridSpec(
+        2,
+        3,
+        figure=fig,
+        height_ratios=[4.45, 1.25],
+        hspace=0.17,
+        wspace=0.105,
+        left=0.032,
+        right=0.976,
+        top=0.865,
+        bottom=0.042,
+    )
+
+    stem = title or f"{pcb.stem} — Perpendicular (⊥) 3W Routing-Channel Wire-Capacity Analysis"
+    v_col_hdr = verdict_colors.get(hm.verdict, "#58a6ff")
+    fig.suptitle(
+        stem,
+        fontsize=14.0,
+        fontweight="bold",
+        color=txt_pri,
+        y=0.964,
+    )
+    subtitle = (
+        f"Board: {hm.board_width_mm:.1f} × {hm.board_height_mm:.1f} mm  |  "
+        f"Stackup: {hm.stackup} (W_SE={hm.w_se_mm:.3f} mm, 3W Pitch={hm.pitch_3w_mm:.3f} mm)  |  "
+        f"Max Mid-Gap: F.Cu {hm.max_middle_gap_3w_fcu}×3W, B.Cu {hm.max_middle_gap_3w_bcu}×3W  |  "
+        f"Corridor P15 Spare: +{hm.p15_corridor_free_3w_wires}×3W  |  "
+        f"DRAM Push-Closer: −{hm.recommended_dram_push_closer_mm:.2f} mm ({hm.verdict})"
+    )
+    fig.text(0.5, 0.922, subtitle, ha="center", va="center", fontsize=9.3, color=v_col_hdr, fontweight="bold")
+
+    # Estimate pt-per-mm scale so copper traces render at true physical millimeter thickness
+    panel_w_in = 19.8 * (0.976 - 0.032) / 3.22
+    pt_per_mm = (panel_w_in * 72.0) / view_span
+
+    def _layer_trace_segments_and_widths(lyr: str) -> Tuple[List[List[Tuple[float, float]]], List[float]]:
+        lines: List[List[Tuple[float, float]]] = []
+        lws: List[float] = []
+        for s in board.segments:
+            if s.layer == lyr and s.length_mm > 1e-4:
+                lines.append([(s.start.x, s.start.y), (s.end.x, s.end.y)])
+                lws.append(max(0.70, float(s.width_mm) * pt_per_mm))
+        for arc in board.arcs:
+            if arc.layer == lyr:
+                pts = list(arc.to_centerline(num_steps=10).coords)
+                for p0, p1 in zip(pts[:-1], pts[1:]):
+                    lines.append([(float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1]))])
+                    lws.append(max(0.70, float(arc.width_mm) * pt_per_mm))
+        return lines, lws
+
+    segs_f, lws_f = _layer_trace_segments_and_widths("F.Cu")
+    segs_b, lws_b = _layer_trace_segments_and_widths("B.Cu")
+
+    ic_refs = set(board.bgas.keys()) | {
+        r for r, fp in board.footprints.items() if r.upper().startswith("U") and len(fp.pads) >= 16
+    }
+    ic_centers: List[Tuple[float, float]] = []
+    for ref in sorted(ic_refs):
+        fp = board.footprints[ref]
+        cpoly = _footprint_courtyard_polygon(fp)
+        bx0, by0, bx1, by1 = (
+            cpoly.bounds if cpoly is not None else (fp.pos.x - 2.0, fp.pos.y - 2.0, fp.pos.x + 2.0, fp.pos.y + 2.0)
+        )
+        ic_centers.append((0.5 * (bx0 + bx1), 0.5 * (by0 + by1)))
+
+    hs_vias = [v for v in board.vias if v.net_id in hs_net_ids]
+
+    panel_configs = [
+        (
+            "F.Cu Routing Channels — Perpendicular 3W Gap Gauges",
+            f"Gauges: {len(hm.display_rungs_fcu)} calipers  |  Max Mid-Channel Gap: {hm.max_middle_gap_3w_fcu}×3W  |  Vacancy: {hm.middle_channel_fcu_vacancy_pct:.1f}%",
+            "F.Cu",
+            hm.display_rungs_fcu,
+            hm.channel_spines_fcu,
+        ),
+        (
+            "B.Cu Routing Channels — Perpendicular 3W Gap Gauges",
+            f"Gauges: {len(hm.display_rungs_bcu)} calipers  |  Max Mid-Channel Gap: {hm.max_middle_gap_3w_bcu}×3W  |  Vacancy: {hm.middle_channel_bcu_vacancy_pct:.1f}%",
+            "B.Cu",
+            hm.display_rungs_bcu,
+            hm.channel_spines_bcu,
+        ),
+        (
+            "Inter-Chip Corridor Capacity Ladders — Used vs. Free 3W Wires",
+            f"P15 Corridor Spare: +{hm.p15_corridor_free_3w_wires}×3W  |  DRAM Squeeze: −{hm.recommended_dram_push_closer_mm:.2f} mm  |  Ctrl ΔY: −{hm.recommended_ctrl_push_closer_mm:.2f} mm",
+            "BOTH",
+            (),
+            (),
+        ),
+    ]
+
+    for p_idx, (p_title, p_sub, face_mode, disp_rungs, spines) in enumerate(panel_configs):
+        ax = fig.add_subplot(gs[0, p_idx], facecolor=panel_bg)
+        ax.set_aspect("equal", adjustable="box")
+        ax.grid(True, linestyle=":", linewidth=0.55, color="#1e293b", alpha=0.65, zorder=1)
+
+        # Board Edge.Cuts silhouette + crisp Edge.Cuts outline
+        if board.outline is not None and not board.outline.is_empty:
+            ox, oy = board.outline.exterior.xy
+            ax.fill(ox, oy, facecolor=board_fill, edgecolor="#64748b", linewidth=1.35, zorder=2)
+        else:
+            ax.add_patch(
+                Rectangle(
+                    (min_x, min_y),
+                    bw,
+                    bh,
+                    facecolor=board_fill,
+                    edgecolor="#64748b",
+                    linewidth=1.35,
+                    zorder=2,
+                )
+            )
+
+        # Subtle active routing envelope boundary
+        if len(hm.active_hull_xy) >= 3:
+            ah_xs = [pt[0] for pt in hm.active_hull_xy]
+            ah_ys = [pt[1] for pt in hm.active_hull_xy]
+            ax.plot(ah_xs, ah_ys, color="#334155", linewidth=0.85, linestyle="--", alpha=0.80, zorder=2.5)
+
+        # Component courtyards + SMD pads
+        for ref, fp in sorted(board.footprints.items()):
+            is_ic = ref in ic_refs
+            if not is_ic and face_mode in ("F.Cu", "B.Cu") and fp.layer != face_mode:
+                continue
+            cpoly = _footprint_courtyard_polygon(fp)
+            if cpoly is not None and not cpoly.is_empty:
+                ax.add_patch(
+                    MplPolygon(
+                        list(cpoly.exterior.coords),
+                        closed=True,
+                        facecolor=obs_fill if is_ic else "#17202c",
+                        edgecolor="#94a3b8" if is_ic else obs_edge,
+                        linewidth=1.15 if is_ic else 0.65,
+                        linestyle="-" if is_ic else "--",
+                        alpha=0.94 if is_ic else 0.80,
+                        zorder=3,
+                    )
+                )
+            if face_mode in ("F.Cu", "B.Cu"):
+                for pad in fp.pads:
+                    if face_mode in pad.layers or "*.Cu" in pad.layers:
+                        ppoly = _pad_polygon(pad, quad_segs=4)
+                        if isinstance(ppoly, type(board.outline)) and not ppoly.is_empty:
+                            ax.add_patch(
+                                MplPolygon(
+                                    list(ppoly.exterior.coords),
+                                    closed=True,
+                                    facecolor=pad_fill,
+                                    edgecolor="#3b495e",
+                                    linewidth=0.30,
+                                    alpha=0.85,
+                                    zorder=3.4,
+                                )
+                            )
+
+        # Crisp true-width copper traces
+        if face_mode == "F.Cu" and segs_f:
+            ax.add_collection(
+                LineCollection(segs_f, colors=trace_col, linewidths=lws_f, capstyle="round", alpha=0.74, zorder=4)
+            )
+        elif face_mode == "B.Cu" and segs_b:
+            ax.add_collection(
+                LineCollection(segs_b, colors=trace_col, linewidths=lws_b, capstyle="round", alpha=0.74, zorder=4)
+            )
+        elif face_mode == "BOTH":
+            if segs_f:
+                ax.add_collection(
+                    LineCollection(segs_f, colors="#64748b", linewidths=lws_f, capstyle="round", alpha=0.28, zorder=3.8)
+                )
+            if segs_b:
+                ax.add_collection(
+                    LineCollection(segs_b, colors="#475569", linewidths=lws_b, capstyle="round", alpha=0.26, zorder=3.7)
+                )
+
+        # HS signal vias as crisp CAD rings
+        if hs_vias:
+            v_alpha = 0.72 if face_mode in ("F.Cu", "B.Cu") else 0.30
+            for v in hs_vias:
+                ax.add_patch(
+                    Circle(
+                        (v.pos.x, v.pos.y),
+                        radius=0.5 * v.pad_mm,
+                        facecolor="#0d1117",
+                        edgecolor="#94a3b8",
+                        linewidth=0.55,
+                        alpha=v_alpha,
+                        zorder=4.4,
+                    )
+                )
+
+        # IC reference labels
+        for ref in sorted(ic_refs):
+            fp = board.footprints[ref]
+            cpoly = _footprint_courtyard_polygon(fp)
+            bx0, by0, bx1, by1 = (
+                cpoly.bounds if cpoly is not None else (fp.pos.x - 2.0, fp.pos.y - 2.0, fp.pos.x + 2.0, fp.pos.y + 2.0)
+            )
+            txt = ax.text(
+                0.5 * (bx0 + bx1),
+                0.5 * (by0 + by1),
+                ref,
+                color=txt_pri,
+                fontsize=9.2 if (bx1 - bx0) >= 12.0 else 8.3,
+                fontweight="bold",
+                ha="center",
+                va="center",
+                zorder=8.5,
+                bbox=dict(boxstyle="round,pad=0.20", facecolor="#0b1017", edgecolor="#64748b", alpha=0.90, lw=0.85),
+            )
+            txt.set_path_effects([pe.withStroke(linewidth=1.4, foreground="#0b1017")])
+
+        # -------------------------------------------------------------------
+        # Panels 1 & 2: Medial-Axis Spines + Perpendicular ├── N×3W ──┤ Calipers
+        # -------------------------------------------------------------------
+        if p_idx in (0, 1):
+            if spines:
+                ax.add_collection(
+                    LineCollection(
+                        spines,
+                        colors="#38bdf8",
+                        linewidths=0.75,
+                        linestyles=":",
+                        alpha=0.34,
+                        zorder=4.6,
+                    )
+                )
+
+            # Group caliper segments + end-ticks + 3W pitch notches by discrete tier for fast vector draw
+            tier_lines: Dict[Tuple[str, float], List[List[Tuple[float, float]]]] = {}
+            for r in disp_rungs:
+                col_r, lw_r = _gap_rung_tier_style(r.fit_3w_wires)
+                bucket = tier_lines.setdefault((col_r, lw_r), [])
+                x0, y0 = r.p0_mm
+                x1, y1 = r.p1_mm
+                dx_r = x1 - x0
+                dy_r = y1 - y0
+                L_r = math.hypot(dx_r, dy_r)
+                if L_r < 1e-4:
+                    continue
+                ux_r = dx_r / L_r
+                uy_r = dy_r / L_r
+                tx_r = -uy_r
+                ty_r = ux_r
+
+                # Main perpendicular shaft
+                bucket.append([(x0, y0), (x1, y1)])
+                # Caliper end-ticks ├ and ┤ flush against facing walls
+                th = min(0.40, max(0.16, 0.17 * L_r))
+                bucket.append([(x0 - th * tx_r, y0 - th * ty_r), (x0 + th * tx_r, y0 + th * ty_r)])
+                bucket.append([(x1 - th * tx_r, y1 - th * ty_r), (x1 + th * tx_r, y1 + th * ty_r)])
+
+                # Individual 3W wire-lane subdivision notches along the caliper shaft (for 2..8 x 3W)
+                if 2 <= r.fit_3w_wires <= 8:
+                    sub_th = 0.45 * th
+                    for slot_i in range(1, r.fit_3w_wires):
+                        frac_s = slot_i / float(r.fit_3w_wires)
+                        sx = x0 + frac_s * dx_r
+                        sy = y0 + frac_s * dy_r
+                        bucket.append(
+                            [(sx - sub_th * tx_r, sy - sub_th * ty_r), (sx + sub_th * tx_r, sy + sub_th * ty_r)]
+                        )
+
+            for (col_r, lw_r), seg_list in tier_lines.items():
+                ax.add_collection(
+                    LineCollection(
+                        seg_list,
+                        colors=col_r,
+                        linewidths=lw_r,
+                        capstyle="round",
+                        alpha=0.92,
+                        zorder=6.0 + 0.2 * lw_r,
+                    )
+                )
+
+            # Non-overlapping "N×3W" badges on top interior rungs (fit >= 3)
+            placed_pts: List[Tuple[float, float]] = list(ic_centers)
+            min_sep = max(4.2, 0.082 * view_span)
+            badge_cands = sorted(
+                [r for r in disp_rungs if r.fit_3w_wires >= 3],
+                key=lambda r: (r.in_middle_corridor, r.fit_3w_wires, r.gap_mm),
+                reverse=True,
+            )
+            shown_b = 0
+            for r in badge_cands:
+                if shown_b >= 9:
+                    break
+                mx_r, my_r = r.midpoint_mm
+                if any(math.hypot(mx_r - px_o, my_r - py_o) < min_sep for px_o, py_o in placed_pts):
+                    continue
+                col_r, _ = _gap_rung_tier_style(r.fit_3w_wires)
+                ax.text(
+                    mx_r,
+                    my_r,
+                    f"{r.fit_3w_wires}×3W",
+                    color=col_r,
+                    fontsize=6.8,
+                    fontweight="bold",
+                    ha="center",
+                    va="center",
+                    zorder=10,
+                    bbox=dict(
+                        boxstyle="round,pad=0.17",
+                        facecolor="#091019",
+                        edgecolor=col_r,
+                        alpha=0.92,
+                        lw=0.85,
+                    ),
+                )
+                placed_pts.append((mx_r, my_r))
+                shown_b += 1
+
+        # -------------------------------------------------------------------
+        # Panel 3: Macro Inter-Chip Corridor Capacity Ladders (Used vs +Free 3W)
+        # -------------------------------------------------------------------
+        if p_idx == 2:
+            placed_p3: List[Tuple[float, float, float, float]] = []
+            for cx_i, cy_i in ic_centers:
+                placed_p3.append((cx_i - 2.6, cy_i - 1.6, cx_i + 2.6, cy_i + 1.6))
+
+            def _box_free_mm(b_cand: Tuple[float, float, float, float]) -> bool:
+                for ox0, oy0, ox1, oy1 in placed_p3:
+                    if not (b_cand[2] < ox0 or ox1 < b_cand[0] or b_cand[3] < oy0 or oy1 < b_cand[1]):
+                        return False
+                return True
+
+            for g in hm.corridor_gauge_rungs:
+                s0 = g.span_start_mm
+                s1 = g.span_end_mm
+                span_g = s1 - s0
+                if span_g <= 0.40 or g.cap_total_3w <= 0:
+                    continue
+                frac_u = min(1.0, max(0.0, g.used_total_3w / float(max(g.cap_total_3w, 1))))
+                s_split = s0 + frac_u * span_g
+                free_col = "#3fb950" if g.free_total_3w >= 16 else ("#2dd4bf" if g.free_total_3w >= 6 else "#fbbf24")
+                used_col = "#f59e0b"
+                tick_h = 0.48
+
+                if g.orientation == "H":
+                    yk = g.station_mm
+                    if s_split > s0 + 0.05:
+                        ax.plot([s0, s_split], [yk, yk], color=used_col, linewidth=3.0, solid_capstyle="butt", zorder=6.5)
+                    if s1 > s_split + 0.05:
+                        ax.plot([s_split, s1], [yk, yk], color=free_col, linewidth=3.0, solid_capstyle="butt", zorder=6.6)
+                    # End-cap caliper ticks ├ ┼ ┤
+                    ax.plot([s0, s0], [yk - tick_h, yk + tick_h], color=used_col if frac_u > 0 else free_col, linewidth=1.6, zorder=7)
+                    ax.plot([s1, s1], [yk - tick_h, yk + tick_h], color=free_col, linewidth=1.6, zorder=7)
+                    if 0.04 < frac_u < 0.96:
+                        ax.plot([s_split, s_split], [yk - 0.34, yk + 0.34], color="#f8fafc", linewidth=1.1, zorder=7.1)
+
+                    mid_gx = 0.5 * (s0 + s1)
+                    lbl_box = (mid_gx - 3.6, yk - 0.95, mid_gx + 3.6, yk + 0.95)
+                    if _box_free_mm(lbl_box):
+                        ax.text(
+                            mid_gx,
+                            yk,
+                            f"+{g.free_total_3w} free / {g.cap_total_3w}×3W",
+                            color=free_col,
+                            fontsize=6.5,
+                            fontweight="bold",
+                            ha="center",
+                            va="center",
+                            zorder=9.5,
+                            bbox=dict(
+                                boxstyle="round,pad=0.15",
+                                facecolor="#091019",
+                                edgecolor=free_col,
+                                alpha=0.92,
+                                lw=0.75,
+                            ),
+                        )
+                        placed_p3.append(lbl_box)
+                else:
+                    xk = g.station_mm
+                    if s_split > s0 + 0.05:
+                        ax.plot([xk, xk], [s0, s_split], color=used_col, linewidth=2.8, solid_capstyle="butt", zorder=6.5)
+                    if s1 > s_split + 0.05:
+                        ax.plot([xk, xk], [s_split, s1], color=free_col, linewidth=2.8, solid_capstyle="butt", zorder=6.6)
+                    ax.plot([xk - tick_h, xk + tick_h], [s0, s0], color=used_col if frac_u > 0 else free_col, linewidth=1.5, zorder=7)
+                    ax.plot([xk - tick_h, xk + tick_h], [s1, s1], color=free_col, linewidth=1.5, zorder=7)
+                    if 0.04 < frac_u < 0.96:
+                        ax.plot([xk - 0.34, xk + 0.34], [s_split, s_split], color="#f8fafc", linewidth=1.05, zorder=7.1)
+
+                    mid_gy = 0.5 * (s0 + s1)
+                    lbl_box_v = (xk - 1.05, mid_gy - 3.6, xk + 1.05, mid_gy + 3.6)
+                    if _box_free_mm(lbl_box_v):
+                        ax.text(
+                            xk,
+                            mid_gy,
+                            f"+{g.free_total_3w} free / {g.cap_total_3w}×3W",
+                            color=free_col,
+                            fontsize=6.2,
+                            fontweight="bold",
+                            rotation=90,
+                            ha="center",
+                            va="center",
+                            zorder=9.5,
+                            bbox=dict(
+                                boxstyle="round,pad=0.14",
+                                facecolor="#091019",
+                                edgecolor=free_col,
+                                alpha=0.91,
+                                lw=0.70,
+                            ),
+                        )
+                        placed_p3.append(lbl_box_v)
+
+            # Corridor squeeze summary badges placed cleanly outside ladder rungs
+            for corr in hm.inter_dram_corridors:
+                cx0, cy0, cx1, cy1 = corr.bbox_mm
+                cmid_x = 0.5 * (cx0 + cx1)
+                c_col = verdict_colors.get(corr.verdict, "#38bdf8")
+                badge_y = max(vy0 + 2.2, cy0 - 2.3)
+                if corr.recommended_push_closer_mm > 0.05:
+                    arr_y = cy0 - 0.65
+                    span_h = min(4.2, 0.45 * (cx1 - cx0))
+                    ax.annotate(
+                        "",
+                        xy=(cmid_x - 0.55, arr_y),
+                        xytext=(cmid_x - span_h - 0.9, arr_y),
+                        arrowprops=dict(arrowstyle="-|>", lw=1.9, color="#38bdf8", mutation_scale=12),
+                        zorder=9.6,
+                    )
+                    ax.annotate(
+                        "",
+                        xy=(cmid_x + 0.55, arr_y),
+                        xytext=(cmid_x + span_h + 0.9, arr_y),
+                        arrowprops=dict(arrowstyle="-|>", lw=1.9, color="#38bdf8", mutation_scale=12),
+                        zorder=9.6,
+                    )
+                    lbl_s = (
+                        f"{corr.left_or_top_ref} ──▶ ◀── {corr.right_or_bottom_ref}  "
+                        f"Push closer: −{corr.recommended_push_closer_mm:.2f} mm"
+                    )
+                else:
+                    lbl_s = f"{corr.left_or_top_ref}↔{corr.right_or_bottom_ref}: Saturated (0.00 mm)"
+                ax.text(
+                    cmid_x,
+                    badge_y,
+                    lbl_s,
+                    color="#38bdf8" if corr.recommended_push_closer_mm > 0.05 else c_col,
+                    fontsize=7.1,
+                    fontweight="bold",
+                    ha="center",
+                    va="center",
+                    zorder=10,
+                    bbox=dict(
+                        boxstyle="round,pad=0.22",
+                        facecolor="#091019",
+                        edgecolor="#38bdf8" if corr.recommended_push_closer_mm > 0.05 else c_col,
+                        alpha=0.94,
+                        lw=0.95,
+                    ),
+                )
+
+            ctrl_c = hm.ctrl_to_dram_corridor
+            if ctrl_c is not None and ctrl_c.recommended_push_closer_mm > 0.15:
+                vx_c0, vy_c0, _vx_c1, vy_c1 = ctrl_c.bbox_mm
+                vmid_y = 0.5 * (vy_c0 + vy_c1)
+                lbl_x = max(vx0 + 3.4, vx_c0 + 2.8)
+                ax.text(
+                    lbl_x,
+                    vmid_y,
+                    f"Ctrl↔DRAM\nΔY: −{ctrl_c.recommended_push_closer_mm:.2f} mm",
+                    color="#3fb950",
+                    fontsize=6.8,
+                    fontweight="bold",
+                    ha="center",
+                    va="center",
+                    zorder=10,
+                    bbox=dict(
+                        boxstyle="round,pad=0.20",
+                        facecolor="#091019",
+                        edgecolor="#3fb950",
+                        alpha=0.92,
+                        lw=0.85,
+                    ),
+                )
+
+        ax.set_xlim(vx0, vx1)
+        ax.set_ylim(vy1, vy0)
+        ax.set_title(f"{p_idx + 1}. {p_title}\n{p_sub}", fontsize=9.4, fontweight="bold", color=txt_pri, pad=7)
+        ax.tick_params(colors=txt_mut, labelsize=7.5)
+        ax.set_xlabel("X (mm)", fontsize=8.0, color=txt_mut)
+        if p_idx == 0:
+            ax.set_ylabel("Y (mm)", fontsize=8.0, color=txt_mut)
+        for spine in ax.spines.values():
+            spine.set_edgecolor(border_col)
+            spine.set_linewidth(1.1)
+
+    # -----------------------------------------------------------------------
+    # Bottom-Left (cols 0..1): Corridor Capacity & Push-Closer Summary Table
+    # -----------------------------------------------------------------------
+    ax_tbl = fig.add_subplot(gs[1, 0:2], facecolor=panel_bg)
+    ax_tbl.axis("off")
+    corridors_all = list(hm.inter_dram_corridors) + (
+        [hm.ctrl_to_dram_corridor] if hm.ctrl_to_dram_corridor is not None else []
+    )
+    gauges_by_cid: Dict[str, List[Any]] = {}
+    for g in hm.corridor_gauge_rungs:
+        gauges_by_cid.setdefault(g.corridor_id, []).append(g)
+
+    col_labels = [
+        "Corridor",
+        "Gap (mm)",
+        "Cap (3W)",
+        "F.Cu Free",
+        "B.Cu Free",
+        "P15 Spare",
+        "Push Closer",
+    ]
+    rows: List[List[str]] = []
+    row_verdicts: List[str] = []
+    for c in corridors_all[:5]:
+        cg = gauges_by_cid.get(c.corridor_id, [])
+        if cg:
+            med_cap_f = int(round(float(np.median([g.cap_fcu_3w for g in cg]))))
+            med_cap_b = int(round(float(np.median([g.cap_bcu_3w for g in cg]))))
+            med_cap_tot = med_cap_f + med_cap_b
+            med_free_f = int(round(float(np.median([g.free_fcu_3w for g in cg]))))
+            med_free_b = int(round(float(np.median([g.free_bcu_3w for g in cg]))))
+            p15_tot = int(math.floor(float(np.percentile([g.free_total_3w for g in cg], 15))))
+            p15_lyr = int(math.floor(0.5 * p15_tot))
+            cap_str = f"{med_cap_tot}×3W ({med_cap_f}F+{med_cap_b}B)"
+            f_str = f"+{med_free_f}×3W"
+            b_str = f"+{med_free_b}×3W"
+            p15_str = f"+{p15_tot}×3W ({p15_lyr}/lyr)"
+        else:
+            est_cap = int(math.floor(c.cluster_gap_mm / max(hm.pitch_3w_mm, 1e-4)))
+            est_free = int(math.floor(c.p15_dual_cutline_slack_mm / max(hm.pitch_3w_mm, 1e-4)))
+            cap_str = f"{2 * est_cap}×3W ({est_cap}/lyr)"
+            f_str = f"+{est_free}×3W"
+            b_str = f"+{est_free}×3W"
+            p15_str = f"+{2 * est_free}×3W ({est_free}/lyr)"
+
+        rows.append(
+            [
+                c.corridor_id,
+                f"{c.cluster_gap_mm:.2f} / {c.ic_only_gap_mm:.2f}",
+                cap_str,
+                f_str,
+                b_str,
+                p15_str,
+                f"−{c.recommended_push_closer_mm:.2f} mm",
+            ]
+        )
+        row_verdicts.append(c.verdict)
+
+    if not rows:
+        rows.append(
+            [
+                "ACTIVE_CORE",
+                f"{hm.board_width_mm:.1f}×{hm.board_height_mm:.1f}",
+                "—",
+                f"max {hm.max_middle_gap_3w_fcu}×3W",
+                f"max {hm.max_middle_gap_3w_bcu}×3W",
+                "—",
+                "0.00 mm",
+            ]
+        )
+        row_verdicts.append(hm.verdict)
+
+    tbl = ax_tbl.table(
+        cellText=rows,
+        colLabels=col_labels,
+        loc="center",
+        cellLoc="center",
+        bbox=[0.0, 0.04, 1.0, 0.90],
+    )
+    tbl.auto_set_font_size(False)
+    tbl.set_fontsize(8.1)
+    col_widths = [0.15, 0.14, 0.19, 0.12, 0.12, 0.16, 0.12]
+    for (r_i, c_i), cell in tbl.get_celld().items():
+        cell.set_width(col_widths[c_i])
+        cell.set_edgecolor(border_col)
+        cell.set_linewidth(0.8)
+        if r_i == 0:
+            cell.set_facecolor("#1e2633")
+            cell.get_text().set_color(txt_pri)
+            cell.get_text().set_fontweight("bold")
+        else:
+            cell.set_facecolor("#111722" if r_i % 2 == 1 else "#161e2b")
+            v_str = row_verdicts[r_i - 1]
+            if c_i in (5, 6):
+                cell.get_text().set_color(verdict_colors.get(v_str, txt_pri))
+                cell.get_text().set_fontweight("bold")
+            else:
+                cell.get_text().set_color(txt_pri)
+
+    # -----------------------------------------------------------------------
+    # Bottom-Right (col 2): Discrete Perpendicular 3W Caliper Legend Card
+    # -----------------------------------------------------------------------
+    ax_leg = fig.add_subplot(gs[1, 2], facecolor=panel_bg)
+    ax_leg.set_xlim(0.0, 10.0)
+    ax_leg.set_ylim(0.0, 3.2)
+    ax_leg.set_xticks([])
+    ax_leg.set_yticks([])
+    for spine in ax_leg.spines.values():
+        spine.set_edgecolor(border_col)
+        spine.set_linewidth(1.0)
+
+    ax_leg.text(
+        5.0,
+        2.82,
+        "Perpendicular (⊥) 3W Wire-Capacity Caliper Key  (0 rungs inside full 3W buses)",
+        ha="center",
+        va="center",
+        fontsize=8.0,
+        fontweight="bold",
+        color=txt_pri,
+    )
+
+    legend_tiers = [
+        (0.45, 2.15, "#38bdf8", 1.25, "1×3W"),
+        (2.85, 4.55, "#2dd4bf", 1.45, "2–3×3W"),
+        (5.25, 6.95, "#3fb950", 1.70, "4–5×3W"),
+        (7.65, 9.55, "#fbbf24", 1.95, "6+×3W"),
+    ]
+    y_cal = 1.95
+    for x_a, x_b, col_t, lw_t, lbl_t in legend_tiers:
+        ax_leg.plot([x_a, x_b], [y_cal, y_cal], color=col_t, linewidth=lw_t + 0.4, zorder=3)
+        ax_leg.plot([x_a, x_a], [y_cal - 0.18, y_cal + 0.18], color=col_t, linewidth=lw_t + 0.3, zorder=3)
+        ax_leg.plot([x_b, x_b], [y_cal - 0.18, y_cal + 0.18], color=col_t, linewidth=lw_t + 0.3, zorder=3)
+        ax_leg.text(
+            0.5 * (x_a + x_b),
+            y_cal - 0.38,
+            lbl_t,
+            ha="center",
+            va="center",
+            fontsize=7.6,
+            fontweight="bold",
+            color=col_t,
+        )
+
+    # Panel 3 two-tone corridor ladder legend bar
+    y_lad = 0.85
+    ax_leg.plot([0.55, 2.35], [y_lad, y_lad], color="#f59e0b", linewidth=3.2, solid_capstyle="butt")
+    ax_leg.plot([2.35, 4.55], [y_lad, y_lad], color="#3fb950", linewidth=3.2, solid_capstyle="butt")
+    ax_leg.plot([0.55, 0.55], [y_lad - 0.18, y_lad + 0.18], color="#f59e0b", linewidth=1.6)
+    ax_leg.plot([4.55, 4.55], [y_lad - 0.18, y_lad + 0.18], color="#3fb950", linewidth=1.6)
+    ax_leg.plot([2.35, 2.35], [y_lad - 0.14, y_lad + 0.14], color="#f8fafc", linewidth=1.2)
+    ax_leg.text(
+        4.85,
+        y_lad,
+        "Corridor Ladder: Amber = Used 3W  |  Emerald = +Free 3W",
+        ha="left",
+        va="center",
+        fontsize=7.3,
+        color=txt_mut,
+        fontweight="bold",
+    )
+
+    try:
+        fig.savefig(out, dpi=dpi, facecolor=fig_bg)
+    finally:
+        plt.close(fig)
+    return out
+
+
 def render_board_views(
     pcb_path: Union[str, Path],
     output_dir: Union[str, Path],
@@ -893,7 +1647,7 @@ def render_board_views(
     zoom: float = 4.0,
     kicad_cli: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Path]:
-    """Export and rasterize composite, L1 (F.Cu), L4 (B.Cu), plus dual-mode by-layer & by-group PNGs."""
+    """Export and rasterize composite, L1 (F.Cu), L4 (B.Cu), dual-mode by-layer/by-group, and channel heatmap PNGs."""
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -914,4 +1668,7 @@ def render_board_views(
     split_png = out_dir / f"{prefix}_fcu_bcu_by_group.png"
     render_pcb_split_layers_by_group(pcb_path, split_png)
     outputs["fcu_bcu_by_group"] = split_png
+    heatmap_png = out_dir / f"{prefix}_channel_heatmap.png"
+    render_pcb_channel_heatmap(pcb_path, heatmap_png)
+    outputs["channel_heatmap"] = heatmap_png
     return outputs

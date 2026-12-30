@@ -166,8 +166,18 @@ def _is_data_net(name: str) -> bool:
     return ("DQ" in u) or ("DM" in u)
 
 
-def _compute_bga_neck_boxes(board: BoardModel) -> Dict[str, Tuple[float, float, float, float]]:
-    """Compute per-BGA neckdown bounding boxes (mm) from pad extents."""
+def _compute_bga_neck_boxes(
+    board: BoardModel,
+    *,
+    open_r2: int = 6,
+) -> Dict[str, Tuple[float, float, float, float]]:
+    """Compute per-BGA neckdown bounding boxes (mm) from pad extents.
+
+    When wide-pitch open-board stamping is requested (``open_r2 > 6``, e.g. ``16``
+    for JLC04161H-7628), add a small fanout transition collar so dense BGA escapes
+    can spread cleanly from ``0.20 mm`` pitch to ``0.40 mm`` C2C without jamming.
+    """
+    collar = 0.0 if open_r2 <= 6 else min(1.2, 0.10 * (open_r2 - 6))
     boxes: Dict[str, Tuple[float, float, float, float]] = {}
     for ref, fp in board.footprints.items():
         if ref not in board.bgas and not (ref.startswith("U") and len(fp.pads) >= 48):
@@ -176,7 +186,7 @@ def _compute_bga_neck_boxes(board: BoardModel) -> Dict[str, Tuple[float, float, 
         ys = [p.pos.y for p in fp.pads]
         if not xs:
             continue
-        pad_margin = 1.15 if ref == "U1" else 0.90
+        pad_margin = (1.15 if ref == "U1" else 0.90) + (collar if ref == "U1" else 0.75 * collar)
         boxes[ref] = (
             min(xs) - pad_margin,
             min(ys) - pad_margin,
@@ -260,8 +270,8 @@ def _extract_sketch_guidance(
             if jp is not None and branch_role != "vtt_tail":
                 sketch_hub_pts.append((int(round(jp.x * 10.0)), int(round(jp.y * 10.0)), max(0, lpref)))
 
-    # Extract Steiner hubs for t_topology (M0, M_L, M_R) or star (H)
-    if topology_mode in ("t_topology", "star"):
+    # Extract Steiner hubs for t_topology (M0, M_L, M_R), star (H), or multidrop (CK x-zone spine)
+    if topology_mode in ("t_topology", "star", "multidrop"):
         hub_pts: List[Tuple[int, int, int]] = []
         seen_h: Set[Tuple[int, int]] = set()
         for hx, hy, hz in sketch_hub_pts:
@@ -290,6 +300,21 @@ def _extract_sketch_guidance(
                 u1_y = board.footprints["U1"].pos.y if "U1" in board.footprints else dram_y + 30.0
                 y_h = 0.5 * (dram_y + u1_y) - 4.0
                 hub_pts.append((int(round(x_mid * 10.0)), int(round(y_h * 10.0)), 1))
+            elif topology_mode == "multidrop" and len(dram_xs) >= 2:
+                ck_xs: List[float] = []
+                for ck_name in ("DDR_CK_P", "DDR_CK_N"):
+                    ck_nid = board.net_name_to_id.get(ck_name)
+                    if ck_nid is None:
+                        continue
+                    for p in board.get_pads_by_net(ck_nid):
+                        if p.footprint_ref == "U1":
+                            ck_xs.append(p.pos.x)
+                x_ck = (sum(ck_xs) / len(ck_xs)) if ck_xs else 0.5 * (dram_xs[0] + dram_xs[-1])
+                # Clamp CK x-zone within the DRAM horizontal span
+                x_ck = max(dram_xs[0], min(dram_xs[-1], x_ck))
+                u1_y = board.footprints["U1"].pos.y if "U1" in board.footprints else dram_y + 25.0
+                y_spine = 0.65 * dram_y + 0.35 * u1_y
+                hub_pts.append((int(round(x_ck * 10.0)), int(round(y_spine * 10.0)), 1))
 
         acc_nids = [
             nid for nid in ddr_net_ids
@@ -308,6 +333,72 @@ def _extract_sketch_guidance(
     return corridors, hubs
 
 
+def _extract_plane_void_penalties(
+    board: BoardModel,
+    *,
+    penalty: int = 40,
+    seg_clearance_mm: float = 0.30,
+) -> Tuple[
+    List[Tuple[int, int, int, int, int, int]],
+    List[Tuple[int, float, float, float, float, float, int]],
+    List[Tuple[int, int, List[Tuple[float, float]]]],
+]:
+    """Extract soft outer-layer penalties mirroring In2.Cu (and In1.Cu) macro-voids.
+
+    Returns ``(void_rects, void_segs, void_polys)`` where layer index is
+    ``0`` (F.Cu, over In1.Cu voids) or ``1`` (B.Cu, over In2.Cu voids).
+    """
+    from shapely.geometry import Polygon
+
+    void_rects: List[Tuple[int, int, int, int, int, int]] = []
+    void_segs: List[Tuple[int, float, float, float, float, float, int]] = []
+    void_polys: List[Tuple[int, int, List[Tuple[float, float]]]] = []
+
+    ref_to_sig = (("In1.Cu", 0), ("In2.Cu", 1))
+    for ref_lyr, sig_idx in ref_to_sig:
+        zones = board.get_zones_on_layer(ref_lyr)
+        prim_net_ids: Set[int] = set()
+        if zones:
+            ranked = sorted(
+                zones,
+                key=lambda z: sum(p.area for p in z.active_polygons),
+                reverse=True,
+            )
+            prim_net = ranked[0].net_name
+            same_net_zones = [z for z in zones if z.net_name == prim_net]
+            prim_net_ids = {z.net_id for z in same_net_zones}
+            # Macro interior holes (>= 1.0 mm^2) in primary reference plane
+            for z in same_net_zones:
+                for p in z.active_polygons:
+                    for ring in p.interiors:
+                        hole = Polygon(ring)
+                        if hole.area >= 1.0:
+                            coords = list(hole.exterior.coords)[:-1]
+                            if len(coords) >= 3:
+                                void_polys.append((sig_idx, penalty, [(float(x), float(y)) for x, y in coords]))
+            # Secondary split-plane islands (>= 1.0 mm^2)
+            for z in zones:
+                if z.net_name == prim_net:
+                    continue
+                for p in z.active_polygons:
+                    if p.area >= 1.0:
+                        coords = list(p.exterior.coords)[:-1]
+                        if len(coords) >= 3:
+                            void_polys.append((sig_idx, penalty, [(float(x), float(y)) for x, y in coords]))
+
+        # Non-primary-plane copper tracks on In2.Cu / In1.Cu carve void slots when KiCad fills zones
+        for seg in board.segments:
+            if seg.layer != ref_lyr:
+                continue
+            if prim_net_ids and seg.net_id in prim_net_ids:
+                continue
+            r_mm = 0.5 * seg.width_mm + seg_clearance_mm
+            void_segs.append(
+                (sig_idx, seg.start.x, seg.start.y, seg.end.x, seg.end.y, r_mm, penalty)
+            )
+    return void_rects, void_segs, void_polys
+
+
 def export_board_spec(
     board: BoardModel,
     out_path: Path,
@@ -317,6 +408,14 @@ def export_board_spec(
     margin_mm: float = 1.2,
     max_data_vias: int = 2,
     max_acc_vias: int = 4,
+    exact_data_vias: int = 0,
+    open_r2: int = 6,
+    avoid_in2_voids: bool = True,
+    in2_void_penalty: int = 12,
+    extra_soft_penalties: Optional[Sequence[Tuple[int, float, float, float, float, int]]] = None,
+    locked_net_ids: Optional[Set[int]] = None,
+    locked_segments: Optional[Sequence[TraceSegment]] = None,
+    locked_vias: Optional[Sequence[Via]] = None,
     extra_fixed_segments: Optional[Sequence[TraceSegment]] = None,
     extra_fixed_vias: Optional[Sequence[Via]] = None,
     exclude_net_ids: Optional[Set[int]] = None,
@@ -329,7 +428,8 @@ def export_board_spec(
 
     ddr_net_ids = _discover_ddr_net_ids(board)
     ddr_set = set(ddr_net_ids)
-    neck_boxes = _compute_bga_neck_boxes(board)
+    locked_set = set(locked_net_ids or ())
+    neck_boxes = _compute_bga_neck_boxes(board, open_r2=open_r2)
 
     # Global soft routing box spanning DRAMs + U1 active shoreline
     dram_xs = [board.footprints[r].pos.x for r in board.footprints if r.startswith("U") and r != "U1"]
@@ -345,6 +445,8 @@ def export_board_spec(
     lines: List[str] = [
         f"board {w_g} {h_g} {m_g}",
         f"via_caps {max_data_vias} {max_acc_vias}",
+        f"exact_data_vias {exact_data_vias}",
+        f"open_r2 {open_r2}",
         f"softbox {int(round(sb_x0*10))} {int(round(sb_y0*10))} {int(round(sb_x1*10))} {int(round(sb_y1*10))} 8",
     ]
     for _ref, (x0, y0, x1, y1) in sorted(neck_boxes.items()):
@@ -354,23 +456,39 @@ def export_board_spec(
     for nname, hx, hy, hz in hubs:
         lines.append(f"hub {nname} {hx} {hy} {hz}")
 
-    # Fixed footprint pads
+    # Soft reference-plane macro-void avoidance penalties (e.g., In2.Cu voids -> B.Cu penalty)
+    if avoid_in2_voids:
+        v_rects, v_segs, v_polys = _extract_plane_void_penalties(board, penalty=in2_void_penalty)
+        for li, x0g, y0g, x1g, y1g, pen in v_rects:
+            lines.append(f"void_rect {li} {x0g} {y0g} {x1g} {y1g} {pen}")
+        for li, ax, ay, bx, by, r_mm, pen in v_segs:
+            lines.append(f"void_seg {li} {ax:.4f} {ay:.4f} {bx:.4f} {by:.4f} {r_mm:.4f} {pen}")
+        for li, pen, pts in v_polys:
+            pts_toks = " ".join(f"{px:.3f} {py:.3f}" for px, py in pts)
+            lines.append(f"void_poly {li} {pen} {len(pts)} {pts_toks}")
+    if extra_soft_penalties:
+        for li, x0_mm, y0_mm, x1_mm, y1_mm, pen in extra_soft_penalties:
+            x0g, y0g = int(round(x0_mm * 10.0)), int(round(y0_mm * 10.0))
+            x1g, y1g = int(round(x1_mm * 10.0)), int(round(y1_mm * 10.0))
+            lines.append(f"void_rect {li} {x0g} {y0g} {x1g} {y1g} {pen}")
+
+    # Fixed footprint pads (locked nets become permanent owner=-1 keepouts)
     for fp in board.footprints.values():
         fp_layer = _LAYER_TO_IDX.get(fp.layer, 0)
         is_bga = fp.reference in board.bgas or (fp.reference.startswith("U") and len(fp.pads) >= 48)
         for p in fp.pads:
-            owner = p.net_id if p.net_id in ddr_set else -1
+            owner = p.net_id if (p.net_id in ddr_set and p.net_id not in locked_set) else -1
             r = (p.size_mm[0] * 0.5) if is_bga else 0.41
             lines.append(
                 f"fixed {fp_layer} {owner} {p.pos.x:.4f} {p.pos.y:.4f} {p.pos.x:.4f} {p.pos.y:.4f} {r:.4f}"
             )
 
-    # Fixed pre-routed support vias and segments
-    for v in list(board.vias) + list(extra_fixed_vias or ()):
+    # Fixed pre-routed support vias and segments from board
+    for v in board.vias:
         if exclude_net_ids and v.net_id in exclude_net_ids:
             continue
         lines.append(f"fixed 2 -1 {v.pos.x:.4f} {v.pos.y:.4f} {v.pos.x:.4f} {v.pos.y:.4f} {v.pad_mm * 0.5:.4f}")
-    for s in list(board.segments) + list(extra_fixed_segments or ()):
+    for s in board.segments:
         if s.net_id in ddr_set and (not exclude_net_ids or s.net_id not in exclude_net_ids):
             continue
         li = _LAYER_TO_IDX.get(s.layer, 3)
@@ -378,8 +496,19 @@ def export_board_spec(
             f"fixed {li} -1 {s.start.x:.4f} {s.start.y:.4f} {s.end.x:.4f} {s.end.y:.4f} {s.width_mm * 0.5:.4f}"
         )
 
-    # Target nets
+    # Continuous-mm locked net copper & explicit extra_fixed keepouts (zero grid quantization!)
+    for v in list(locked_vias or ()) + list(extra_fixed_vias or ()):
+        lines.append(f"fixed 2 -1 {v.pos.x:.4f} {v.pos.y:.4f} {v.pos.x:.4f} {v.pos.y:.4f} {v.pad_mm * 0.5:.4f}")
+    for s in list(locked_segments or ()) + list(extra_fixed_segments or ()):
+        li = _LAYER_TO_IDX.get(s.layer, 3)
+        lines.append(
+            f"fixed {li} -1 {s.start.x:.4f} {s.start.y:.4f} {s.end.x:.4f} {s.end.y:.4f} {s.width_mm * 0.5:.4f}"
+        )
+
+    # Target nets (exclude locked nets already stamped as continuous-mm keepouts above)
     for nid in ddr_net_ids:
+        if nid in locked_set:
+            continue
         nname = board.nets[nid].name
         pins = _order_net_pins(board, nid, topology_mode)
         if len(pins) < 2:
@@ -530,6 +659,118 @@ def _parse_stderr_conflict_count(stderr_text: str) -> int:
     return last_conflict
 
 
+def _compute_route_via_diagnostics(
+    board: BoardModel,
+    segs: Sequence[TraceSegment],
+    vias: Sequence[Via],
+    routed_ids: Set[int],
+    locked_set: Set[int],
+    exact_data_vias: int,
+) -> Dict[str, object]:
+    """Summarize exact via counts for unlocked 2-pin data nets & ACC max path vias."""
+    from collections import deque
+
+    by_net_vias: Dict[int, List[Via]] = {}
+    for v in vias:
+        by_net_vias.setdefault(v.net_id, []).append(v)
+
+    by_net_segs: Dict[int, List[TraceSegment]] = {}
+    for s in segs:
+        by_net_segs.setdefault(s.net_id, []).append(s)
+
+    data_via_counts: Dict[str, int] = {}
+    bad_data_via_count = 0
+    acc_max_path_vias = 0
+
+    for nid in sorted(routed_ids):
+        if nid not in board.nets:
+            continue
+        nname = board.nets[nid].name
+        nv = len(by_net_vias.get(nid, ()))
+        if _is_data_net(nname) or "DQS" in nname.upper():
+            if nid not in locked_set:
+                data_via_counts[nname] = nv
+                if exact_data_vias > 0 and nv != exact_data_vias:
+                    bad_data_via_count += 1
+            continue
+
+        # ACC / CK net: compute exact per-sink U1 -> DRAM path vias via 0-1 BFS
+        pads = board.get_pads_by_net(nid)
+        u1_pads = [p for p in pads if p.footprint_ref == "U1"]
+        dram_pads = [p for p in pads if p.footprint_ref != "U1" and p.footprint_ref.startswith("U")]
+        if not u1_pads or not dram_pads:
+            continue
+        adj: Dict[Tuple[int, int, str], List[Tuple[Tuple[int, int, str], int]]] = {}
+        for s in by_net_segs.get(nid, ()):
+            ax, ay = int(round(s.start.x * 100)), int(round(s.start.y * 100))
+            bx, by = int(round(s.end.x * 100)), int(round(s.end.y * 100))
+            dx, dy = bx - ax, by - ay
+            # Subdivide octilinear 0.10 mm grid steps so interior T-junctions connect accurately
+            if (dx == 0 or dy == 0 or abs(dx) == abs(dy)) and (dx % 10 == 0 and dy % 10 == 0) and (dx != 0 or dy != 0):
+                steps = max(abs(dx), abs(dy)) // 10
+                sx, sy = dx // steps, dy // steps
+                prev_node = (ax, ay, s.layer)
+                for k_step in range(1, steps + 1):
+                    cur_node = (ax + k_step * sx, ay + k_step * sy, s.layer)
+                    adj.setdefault(prev_node, []).append((cur_node, 0))
+                    adj.setdefault(cur_node, []).append((prev_node, 0))
+                    prev_node = cur_node
+            else:
+                a = (ax, ay, s.layer)
+                b = (bx, by, s.layer)
+                adj.setdefault(a, []).append((b, 0))
+                adj.setdefault(b, []).append((a, 0))
+        for v in by_net_vias.get(nid, ()):
+            vx, vy = int(round(v.pos.x * 100)), int(round(v.pos.y * 100))
+            a = (vx, vy, "F.Cu")
+            b = (vx, vy, "B.Cu")
+            adj.setdefault(a, []).append((b, 1))
+            adj.setdefault(b, []).append((a, 1))
+
+        def _snap(p_x: float, p_y: float, lyr: str) -> Optional[Tuple[int, int, str]]:
+            key = (int(round(p_x * 100)), int(round(p_y * 100)), lyr)
+            if key in adj:
+                return key
+            best_k, best_d = None, 1e18
+            px, py = key[0], key[1]
+            for k in adj:
+                if k[2] != lyr:
+                    continue
+                d = (k[0] - px) ** 2 + (k[1] - py) ** 2
+                if d < best_d:
+                    best_d, best_k = d, k
+            return best_k if best_d <= 60 * 60 else None
+
+        u1_l = board.footprints["U1"].layer if "U1" in board.footprints else "F.Cu"
+        src = _snap(u1_pads[0].pos.x, u1_pads[0].pos.y, u1_l)
+        if src is None:
+            continue
+        dist: Dict[Tuple[int, int, str], int] = {src: 0}
+        dq: deque[Tuple[int, int, str]] = deque([src])
+        while dq:
+            u = dq.popleft()
+            du = dist[u]
+            for nxt, w in adj.get(u, ()):
+                nd = du + w
+                if nxt not in dist or nd < dist[nxt]:
+                    dist[nxt] = nd
+                    if w == 0:
+                        dq.appendleft(nxt)
+                    else:
+                        dq.append(nxt)
+        for dp in dram_pads:
+            dl = board.footprints[dp.footprint_ref].layer if dp.footprint_ref in board.footprints else "F.Cu"
+            tgt = _snap(dp.pos.x, dp.pos.y, dl)
+            if tgt is not None and tgt in dist:
+                acc_max_path_vias = max(acc_max_path_vias, dist[tgt])
+
+    return {
+        "data_via_counts": data_via_counts,
+        "bad_data_via_count": bad_data_via_count,
+        "acc_max_path_vias": acc_max_path_vias,
+    }
+
+
 def route_with_native_octilinear(
     board: BoardModel,
     *,
@@ -539,6 +780,9 @@ def route_with_native_octilinear(
     locked_segments: Optional[Sequence[TraceSegment]] = None,
     locked_vias: Optional[Sequence[Via]] = None,
     locked_net_ids: Optional[Set[int]] = None,
+    extra_fixed_segments: Optional[Sequence[TraceSegment]] = None,
+    extra_fixed_vias: Optional[Sequence[Via]] = None,
+    exclude_net_ids: Optional[Set[int]] = None,
     topology_mode: str = "fly_by",
     style: str = "compact",
     seed: int = 1,
@@ -548,6 +792,11 @@ def route_with_native_octilinear(
     refine_rounds: int = 4,
     max_data_vias: int = 2,
     max_acc_vias: int = 4,
+    exact_data_vias: int = 0,
+    open_r2: int = 6,
+    avoid_in2_voids: bool = True,
+    in2_void_penalty: int = 12,
+    extra_soft_penalties: Optional[Sequence[Tuple[int, float, float, float, float, int]]] = None,
     timeout_sec: float = 180.0,
     work_dir: Optional[Path] = None,
 ) -> NativeRouteResult:
@@ -570,7 +819,20 @@ def route_with_native_octilinear(
             topology_mode=topology_mode,
             max_data_vias=max_data_vias,
             max_acc_vias=max_acc_vias,
+            exact_data_vias=exact_data_vias,
+            open_r2=open_r2,
+            avoid_in2_voids=avoid_in2_voids,
+            in2_void_penalty=in2_void_penalty,
+            extra_soft_penalties=extra_soft_penalties,
+            locked_net_ids=locked_set,
+            locked_segments=locked_segments,
+            locked_vias=locked_vias,
+            extra_fixed_segments=extra_fixed_segments,
+            extra_fixed_vias=extra_fixed_vias,
+            exclude_net_ids=exclude_net_ids,
         )
+        btxt_lines = board_txt.read_text(encoding="utf-8").splitlines()
+        void_penalty_count = sum(1 for ln in btxt_lines if ln.startswith(("void_rect ", "void_seg ", "void_poly ")))
 
         cmd = [
             str(exe),
@@ -583,12 +845,11 @@ def route_with_native_octilinear(
             "--refine-rounds", str(refine_rounds),
             "--mode", topology_mode,
             "--style", style,
+            "--exact-data-vias", str(exact_data_vias),
+            "--open-r2", str(open_r2),
+            "--max-data-vias", str(max_data_vias),
+            "--max-acc-vias", str(max_acc_vias),
         ]
-        if locked_set and locked_segments:
-            locked_txt = wdir / "locked.txt"
-            n_locked = _write_locked_routes_txt(board, locked_segments, locked_vias or (), locked_set, locked_txt)
-            if n_locked > 0:
-                cmd.extend(["--locked", str(locked_txt)])
 
         proc = subprocess.run(
             cmd,
@@ -615,6 +876,7 @@ def route_with_native_octilinear(
             bad_bends, total_bends = int(bend_res[0]), int(bend_res[1])
         else:
             bad_bends, total_bends = int(bend_res), 0
+        via_diag = _compute_route_via_diagnostics(board, segs, vias, routed, locked_set, exact_data_vias)
         return NativeRouteResult(
             success=(proc.returncode == 0 and not unrouted),
             topology_mode=topology_mode,
@@ -637,6 +899,11 @@ def route_with_native_octilinear(
                 "segment_count": len(segs),
                 "via_count": len(vias),
                 "neck_boxes": neck_boxes,
+                "exact_data_vias": exact_data_vias,
+                "open_r2": open_r2,
+                "avoid_in2_voids": avoid_in2_voids,
+                "void_penalty_count": void_penalty_count,
+                **via_diag,
             },
         )
     finally:

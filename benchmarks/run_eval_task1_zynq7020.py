@@ -1,7 +1,7 @@
-"""Parallel batch evaluation runner for Task 1 (Zynq-7020 2x DDR3L, 20 routed boards).
+"""Parallel batch evaluation runner for Task 1 (Zynq-7020 2x DDR3L, 25 routed boards).
 
 Uses ``ddr_router.eval.catalog.list_boards(task="zynq7020")`` and
-``ddr_router.eval.evaluator.evaluate_boards(...)`` to evaluate all 20 Task 1
+``ddr_router.eval.evaluator.evaluate_boards(...)`` to evaluate all 25 Task 1
 boards in parallel with full KiCad 10 DRC (via read-only ``%TEMP%`` SHA-256
 cache) and full 2D inhomogeneous Laplace EM + MTL modal crosstalk simulation.
 
@@ -41,7 +41,7 @@ from ddr_router.eval.types import BoardEvaluationResult
 DEFAULT_OUT_JSON = REPO_ROOT / "benchmarks" / "eval_task1_zynq7020.json"
 DEFAULT_OUT_CSV = REPO_ROOT / "benchmarks" / "eval_task1_zynq7020.csv"
 BASELINE_CODEX_DIR = REPO_ROOT / "baseline_codex" / "results"
-EXPECTED_BOARD_COUNT = 20
+EXPECTED_BOARD_COUNT = 25
 
 
 def _snapshot_dir(directory: Path) -> Dict[str, Dict[str, Any]]:
@@ -208,7 +208,7 @@ def _default_workers() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Run comprehensive DDR evaluation across all 20 Task 1 (Zynq-7020) boards."
+        description="Run comprehensive DDR evaluation across all 25 Task 1 (Zynq-7020) boards."
     )
     parser.add_argument(
         "--workers",
@@ -290,7 +290,7 @@ def main() -> int:
         return 1
 
     pareto_ids = [r.spec.board_id for r in results if r.pareto_optimal]
-    print(f"\nValidation: ALL CHECKS PASSED (20/20 records, 0 non-finite, 0 errors).")
+    print(f"\nValidation: ALL CHECKS PASSED ({EXPECTED_BOARD_COUNT}/{EXPECTED_BOARD_COUNT} records, 0 non-finite, 0 errors).")
     print(f"Pareto-optimal ({len(pareto_ids)}): {', '.join(pareto_ids)}")
     return 0
 

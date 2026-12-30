@@ -1,4 +1,4 @@
-# XP DDR3L Benchmark Scorecard (6-Tier Comparison)
+# XP DDR3L Benchmark Scorecard (7-Tier Comparison)
 
 ## Summary Matrix
 
@@ -18,12 +18,17 @@
 | `baseline_codex` | `codex_flyby_tuned` | `zynq7020_2x` | `fly_by` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 208 / 10 / 44/44 | 97.0% (OK) | 95.0% | 70.6% | 0.424mm (FAIL) | 0 (0.0mm) | FAIL (6) |
 | `baseline_codex` | `codex_multidrop_routed` | `zynq7020_2x` | `multidrop` | `JLC04161H-3313` | `0/0` | 2/0 (99.88%) | 206 / 8 / 44/44 | 97.0% (OK) | 93.0% | 52.1% | 0.441mm (FAIL) | 0 (0.0mm) | FAIL (11) |
 | `baseline_codex` | `codex_multidrop_tuned` | `zynq7020_2x` | `multidrop` | `JLC04161H-3313` | `0/0` | 2/0 (99.91%) | 206 / 8 / 44/44 | 97.1% (OK) | 95.4% | 72.3% | 0.400mm (FAIL) | 0 (0.0mm) | FAIL (5) |
-| `zynq7020_xp` | `daisy_chain` | `zynq7020_2x` | `daisy_chain` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 216 / 9 / 42/44 | 3.2% (MISMATCH) | 82.3% | 80.1% | 0.400mm (FAIL) | 0 (0.0mm) | FAIL (10) |
-| `zynq7020_xp` | `flyby` | `zynq7020_2x` | `fly_by` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 200 / 9 / 41/44 | 0.0% (MISMATCH) | 83.6% | 75.9% | 0.300mm (FAIL) | 0 (0.0mm) | FAIL (10) |
-| `zynq7020_xp` | `flyby_7628` | `zynq7020_2x` | `fly_by` | `JLC04161H-7628` | `0/0` | 0/0 (100.00%) | 217 / 9 / 42/44 | 0.3% (MISMATCH) | 46.9% | 49.0% | 0.200mm (FAIL) | 0 (0.0mm) | FAIL (11) |
-| `zynq7020_xp` | `multidrop` | `zynq7020_2x` | `multidrop` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 202 / 9 / 42/44 | 0.0% (MISMATCH) | 82.0% | 81.3% | 0.302mm (FAIL) | 0 (0.0mm) | FAIL (10) |
-| `zynq7020_xp` | `star` | `zynq7020_2x` | `star` | `JLC04161H-3313` | `0/0` | 2/0 (99.83%) | 221 / 8 / 38/44 | 0.0% (MISMATCH) | 83.2% | 77.4% | 0.341mm (FAIL) | 0 (0.0mm) | FAIL (11) |
-| `zynq7020_xp` | `t_topology` | `zynq7020_2x` | `t_topology` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 217 / 9 / 42/44 | 0.0% (MISMATCH) | 83.3% | 81.6% | 0.386mm (FAIL) | 0 (0.0mm) | FAIL (12) |
+| `zynq7020_xp` | `daisy_chain` | `zynq7020_2x` | `daisy_chain` | `JLC04161H-3313` | `0/0` | 1/0 (99.98%) | 206 / 6 / 44/44 | 99.5% (OK) | 99.2% | 83.4% | 0.424mm (FAIL) | 0 (0.0mm) | FAIL (8) |
+| `zynq7020_xp` | `flyby` | `zynq7020_2x` | `fly_by` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 212 / 7 / 44/44 | 99.6% (OK) | 99.4% | 78.6% | 0.424mm (FAIL) | 0 (0.0mm) | FAIL (8) |
+| `zynq7020_xp` | `flyby_7628` | `zynq7020_2x` | `fly_by` | `JLC04161H-7628` | `0/0` | 1/0 (99.98%) | 212 / 7 / 44/44 | 99.6% (OK) | 77.9% | 60.7% | 0.593mm (FAIL) | 0 (0.0mm) | FAIL (8) |
+| `zynq7020_xp` | `multidrop` | `zynq7020_2x` | `multidrop` | `JLC04161H-3313` | `0/0` | 1/0 (99.97%) | 208 / 7 / 44/44 | 99.2% (OK) | 98.7% | 81.9% | 0.424mm (FAIL) | 0 (0.0mm) | FAIL (8) |
+| `zynq7020_xp` | `star` | `zynq7020_2x` | `star` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 210 / 8 / 44/44 | 98.7% (OK) | 99.5% | 81.5% | 0.641mm (FAIL) | 0 (0.0mm) | FAIL (7) |
+| `zynq7020_xp` | `t_topology` | `zynq7020_2x` | `t_topology` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 199 / 6 / 44/44 | 99.1% (OK) | 99.9% | 84.0% | 0.424mm (FAIL) | 0 (0.0mm) | FAIL (8) |
+| `xp_compact` | `compact_43x43_flyby` | `zynq7020_2x` | `fly_by` | `JLC04161H-3313` | `0/0` | 9/0 (99.72%) | 211 / 6 / 44/44 | 97.8% (OK) | 98.5% | 81.8% | 0.449mm (FAIL) | 0 (0.0mm) | FAIL (7) |
+| `xp_compact` | `compact_45x43_flyby` | `zynq7020_2x` | `fly_by` | `JLC04161H-3313` | `0/0` | 20/0 (99.28%) | 205 / 6 / 44/44 | 98.0% (OK) | 99.2% | 78.1% | 0.470mm (FAIL) | 0 (0.0mm) | FAIL (6) |
+| `xp_compact` | `compact_46x45_flyby` | `zynq7020_2x` | `fly_by` | `JLC04161H-3313` | `0/0` | 1/0 (99.97%) | 204 / 6 / 44/44 | 99.9% (OK) | 99.6% | 81.9% | 0.471mm (FAIL) | 0 (0.0mm) | FAIL (6) |
+| `xp_compact` | `compact_46x45_t_topology` | `zynq7020_2x` | `t_topology` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 204 / 7 / 44/44 | 97.4% (OK) | 99.2% | 75.2% | 0.424mm (FAIL) | 0 (0.0mm) | FAIL (6) |
+| `xp_compact` | `compact_52x50_flyby` | `zynq7020_2x` | `fly_by` | `JLC04161H-3313` | `0/0` | 2/1 (99.91%) | 201 / 6 / 44/44 | 99.6% (OK) | 98.3% | 79.7% | 0.457mm (FAIL) | 0 (0.0mm) | FAIL (7) |
 | `kintex7_xp` | `k7_daisy_chain` | `kintex7_4x` | `daisy_chain` | `JLC04161H-3313` | `0/0` | 1/0 (99.97%) | 480 / 16 / 69/88 | 0.0% (MISMATCH) | 79.2% | 79.6% | 0.960mm (FAIL) | 0 (0.0mm) | FAIL (27) |
 | `kintex7_xp` | `k7_flyby` | `kintex7_4x` | `fly_by` | `JLC04161H-3313` | `0/0` | 2/0 (99.92%) | 461 / 15 / 75/88 | 1.5% (MISMATCH) | 81.3% | 76.0% | 0.566mm (FAIL) | 0 (0.0mm) | FAIL (24) |
 | `kintex7_xp` | `k7_multidrop` | `kintex7_4x` | `multidrop` | `JLC04161H-3313` | `0/0` | 0/0 (100.00%) | 477 / 16 / 66/88 | 0.6% (MISMATCH) | 81.8% | 76.6% | 0.702mm (FAIL) | 0 (0.0mm) | FAIL (23) |
@@ -48,12 +53,17 @@
 | `codex_flyby_tuned` | 1.15 (PASS) | 79.31 (FAIL) | 214.33 (FAIL) | 87.00 (PASS) | 47.89 (PASS) | 210.40 (PASS) | 690.99 (PASS) | — |
 | `codex_multidrop_routed` | 9.49 (FAIL) | 58.21 (FAIL) | 504.89 (FAIL) | 5.01 (PASS) | 60.38 (PASS) | 198.09 (PASS) | 707.92 (PASS) | — |
 | `codex_multidrop_tuned` | 1.15 (PASS) | 36.60 (FAIL) | 408.64 (FAIL) | 99.04 (PASS) | 33.28 (PASS) | 198.09 (PASS) | 705.70 (PASS) | — |
-| `daisy_chain` | 109.68 (FAIL) | 70.77 (FAIL) | 228.19 (FAIL) | 8.63 (PASS) | 75.13 (PASS) | 267.34 (PASS) | 620.71 (PASS) | — |
-| `flyby` | 75.83 (FAIL) | 54.89 (FAIL) | 212.71 (FAIL) | 18.61 (PASS) | 36.27 (PASS) | 231.88 (PASS) | 598.58 (PASS) | — |
-| `flyby_7628` | 91.27 (FAIL) | 98.87 (FAIL) | 198.85 (FAIL) | 26.58 (PASS) | 46.00 (PASS) | 263.00 (PASS) | 612.68 (PASS) | — |
-| `multidrop` | 31.32 (FAIL) | 78.65 (FAIL) | 312.11 (FAIL) | 35.46 (PASS) | 95.50 (PASS) | 234.97 (PASS) | 568.65 (PASS) | — |
-| `star` | 36.65 (FAIL) | 66.03 (FAIL) | 361.83 (FAIL) | 56.28 (PASS) | 48.59 (PASS) | 219.36 (PASS) | 598.05 (PASS) | — |
-| `t_topology` | 43.33 (FAIL) | 74.73 (FAIL) | 349.42 (FAIL) | 54.88 (PASS) | 57.58 (PASS) | 218.78 (PASS) | 592.59 (PASS) | — |
+| `daisy_chain` | 3.07 (FAIL) | 76.30 (FAIL) | 268.64 (FAIL) | 44.30 (PASS) | 48.01 (PASS) | 237.48 (PASS) | 733.38 (PASS) | — |
+| `flyby` | 3.07 (FAIL) | 67.75 (FAIL) | 295.36 (FAIL) | 36.38 (PASS) | 53.38 (PASS) | 228.62 (PASS) | 739.03 (PASS) | — |
+| `flyby_7628` | 3.14 (FAIL) | 85.82 (FAIL) | 344.95 (FAIL) | 41.96 (PASS) | 58.71 (PASS) | 241.62 (PASS) | 797.01 (PASS) | — |
+| `multidrop` | 3.07 (FAIL) | 59.68 (FAIL) | 361.30 (FAIL) | 41.85 (PASS) | 49.29 (PASS) | 238.35 (PASS) | 626.14 (PASS) | — |
+| `star` | 3.07 (FAIL) | 101.18 (FAIL) | 387.99 (FAIL) | 29.76 (PASS) | 52.34 (PASS) | 260.92 (PASS) | 636.09 (PASS) | — |
+| `t_topology` | 3.07 (FAIL) | 50.97 (FAIL) | 395.88 (FAIL) | 47.80 (PASS) | 52.40 (PASS) | 226.05 (PASS) | 669.63 (PASS) | — |
+| `compact_43x43_flyby` | 3.07 (FAIL) | 66.64 (FAIL) | 443.12 (FAIL) | 50.39 (PASS) | 56.43 (PASS) | 208.41 (PASS) | 653.18 (PASS) | — |
+| `compact_45x43_flyby` | 0.14 (PASS) | 62.13 (FAIL) | 265.84 (FAIL) | 46.55 (PASS) | 60.34 (PASS) | 186.74 (PASS) | 611.65 (PASS) | — |
+| `compact_46x45_flyby` | 0.14 (PASS) | 48.22 (FAIL) | 271.63 (FAIL) | 52.25 (PASS) | 51.30 (PASS) | 187.67 (PASS) | 661.46 (PASS) | — |
+| `compact_46x45_t_topology` | 0.14 (PASS) | 57.31 (FAIL) | 294.45 (FAIL) | 36.88 (PASS) | 54.37 (PASS) | 175.63 (PASS) | 538.87 (PASS) | — |
+| `compact_52x50_flyby` | 3.07 (FAIL) | 65.73 (FAIL) | 274.72 (FAIL) | 36.02 (PASS) | 51.80 (PASS) | 195.41 (PASS) | 589.75 (PASS) | — |
 | `k7_daisy_chain` | 117.99 (FAIL) | 135.10 (FAIL) | 234.70 (FAIL) | 118.45 (FAIL) | 113.45 (PASS) | 341.39 (PASS) | 1249.16 (FAIL) | — |
 | `k7_flyby` | 38.49 (FAIL) | 78.88 (FAIL) | 397.91 (FAIL) | 31.36 (FAIL) | 108.21 (PASS) | 311.35 (PASS) | 1262.82 (FAIL) | — |
 | `k7_multidrop` | 27.61 (FAIL) | 137.15 (FAIL) | 340.69 (FAIL) | 76.74 (PASS) | 116.18 (PASS) | 344.63 (PASS) | 1114.83 (PASS) | — |
@@ -134,36 +144,61 @@
 | `codex_multidrop_tuned` | `DQS1` | 2/2 | OK | 14.70 | 100.0% | 100.0% |
 | `codex_multidrop_tuned` | `DQS2` | 2/2 | OK | 14.88 | 100.0% | 100.0% |
 | `codex_multidrop_tuned` | `DQS3` | 2/2 | OK | 19.46 | 100.0% | 100.0% |
-| `daisy_chain` | `CK` | 6/4 | FAIL | 39.73 | 16.0% | 100.0% |
-| `daisy_chain` | `DQS0` | 4/2 | FAIL | 24.28 | 0.0% | 100.0% |
-| `daisy_chain` | `DQS1` | 2/2 | OK | 16.29 | 0.0% | 100.0% |
-| `daisy_chain` | `DQS2` | 2/2 | OK | 15.29 | 0.0% | 100.0% |
-| `daisy_chain` | `DQS3` | 2/2 | OK | 18.60 | 0.0% | 100.0% |
-| `flyby` | `CK` | 3/5 | FAIL | 42.15 | 0.0% | 100.0% |
-| `flyby` | `DQS0` | 4/2 | FAIL | 14.72 | 0.0% | 71.2% |
-| `flyby` | `DQS1` | 2/0 | FAIL | 16.49 | 0.0% | 100.0% |
-| `flyby` | `DQS2` | 2/2 | OK | 18.27 | 0.0% | 100.0% |
-| `flyby` | `DQS3` | 2/0 | FAIL | 18.63 | 0.0% | 40.8% |
-| `flyby_7628` | `CK` | 7/5 | FAIL | 49.94 | 1.6% | 66.4% |
-| `flyby_7628` | `DQS0` | 2/2 | OK | 14.93 | 0.0% | 100.0% |
-| `flyby_7628` | `DQS1` | 2/2 | OK | 16.37 | 0.0% | 100.0% |
-| `flyby_7628` | `DQS2` | 2/2 | OK | 16.20 | 0.0% | 78.2% |
-| `flyby_7628` | `DQS3` | 2/0 | FAIL | 21.71 | 0.0% | 88.3% |
-| `multidrop` | `CK` | 7/4 | FAIL | 41.00 | 0.0% | 93.8% |
-| `multidrop` | `DQS0` | 2/2 | OK | 16.63 | 0.0% | 61.7% |
-| `multidrop` | `DQS1` | 2/0 | FAIL | 14.54 | 0.0% | 0.0% |
-| `multidrop` | `DQS2` | 2/2 | OK | 19.21 | 0.0% | 15.5% |
-| `multidrop` | `DQS3` | 4/0 | FAIL | 22.02 | 0.0% | 100.0% |
-| `star` | `CK` | 6/7 | FAIL | 41.84 | 0.0% | 92.9% |
-| `star` | `DQS0` | 2/2 | OK | 18.63 | 0.0% | 100.0% |
-| `star` | `DQS1` | 2/0 | FAIL | 15.76 | 0.0% | 38.1% |
-| `star` | `DQS2` | 2/4 | FAIL | 15.34 | 0.0% | 86.2% |
-| `star` | `DQS3` | 2/2 | OK | 22.55 | 0.0% | 26.8% |
-| `t_topology` | `CK` | 4/7 | FAIL | 39.42 | 0.0% | 92.1% |
-| `t_topology` | `DQS0` | 4/2 | FAIL | 21.35 | 0.0% | 100.0% |
-| `t_topology` | `DQS1` | 2/0 | FAIL | 16.23 | 0.0% | 100.0% |
-| `t_topology` | `DQS2` | 2/2 | OK | 18.27 | 0.0% | 29.6% |
-| `t_topology` | `DQS3` | 2/2 | OK | 20.33 | 0.0% | 100.0% |
+| `daisy_chain` | `CK` | 3/3 | OK | 52.36 | 99.6% | 100.0% |
+| `daisy_chain` | `DQS0` | 2/2 | OK | 18.61 | 100.0% | 100.0% |
+| `daisy_chain` | `DQS1` | 2/2 | OK | 17.00 | 100.0% | 100.0% |
+| `daisy_chain` | `DQS2` | 2/2 | OK | 16.19 | 100.0% | 100.0% |
+| `daisy_chain` | `DQS3` | 2/2 | OK | 20.72 | 98.1% | 100.0% |
+| `flyby` | `CK` | 3/3 | OK | 53.60 | 99.6% | 100.0% |
+| `flyby` | `DQS0` | 2/2 | OK | 18.20 | 100.0% | 100.0% |
+| `flyby` | `DQS1` | 2/2 | OK | 18.26 | 100.0% | 100.0% |
+| `flyby` | `DQS2` | 2/2 | OK | 16.16 | 100.0% | 100.0% |
+| `flyby` | `DQS3` | 2/2 | OK | 14.52 | 98.6% | 100.0% |
+| `flyby_7628` | `CK` | 3/3 | OK | 53.97 | 99.6% | 0.0% |
+| `flyby_7628` | `DQS0` | 2/2 | OK | 19.01 | 100.0% | 0.0% |
+| `flyby_7628` | `DQS1` | 2/2 | OK | 16.88 | 100.0% | 0.0% |
+| `flyby_7628` | `DQS2` | 2/2 | OK | 15.94 | 100.0% | 0.0% |
+| `flyby_7628` | `DQS3` | 2/2 | OK | 13.92 | 98.6% | 0.0% |
+| `multidrop` | `CK` | 3/3 | OK | 44.87 | 97.9% | 100.0% |
+| `multidrop` | `DQS0` | 2/2 | OK | 20.51 | 100.0% | 100.0% |
+| `multidrop` | `DQS1` | 2/2 | OK | 18.84 | 100.0% | 100.0% |
+| `multidrop` | `DQS2` | 2/2 | OK | 15.49 | 100.0% | 100.0% |
+| `multidrop` | `DQS3` | 2/2 | OK | 20.67 | 98.1% | 100.0% |
+| `star` | `CK` | 3/3 | OK | 39.18 | 95.6% | 100.0% |
+| `star` | `DQS0` | 2/2 | OK | 17.50 | 100.0% | 100.0% |
+| `star` | `DQS1` | 2/2 | OK | 18.07 | 100.0% | 100.0% |
+| `star` | `DQS2` | 2/2 | OK | 15.17 | 100.0% | 100.0% |
+| `star` | `DQS3` | 2/2 | OK | 20.47 | 98.0% | 100.0% |
+| `t_topology` | `CK` | 3/3 | OK | 43.31 | 97.4% | 100.0% |
+| `t_topology` | `DQS0` | 2/2 | OK | 20.87 | 100.0% | 100.0% |
+| `t_topology` | `DQS1` | 2/2 | OK | 19.59 | 100.0% | 100.0% |
+| `t_topology` | `DQS2` | 2/2 | OK | 15.53 | 100.0% | 100.0% |
+| `t_topology` | `DQS3` | 2/2 | OK | 20.67 | 98.1% | 100.0% |
+| `compact_43x43_flyby` | `CK` | 3/3 | OK | 32.01 | 100.0% | 100.0% |
+| `compact_43x43_flyby` | `DQS0` | 2/2 | OK | 6.16 | 100.0% | 100.0% |
+| `compact_43x43_flyby` | `DQS1` | 2/2 | OK | 2.36 | 100.0% | 100.0% |
+| `compact_43x43_flyby` | `DQS2` | 2/2 | OK | 2.02 | 100.0% | 100.0% |
+| `compact_43x43_flyby` | `DQS3` | 2/2 | OK | 3.56 | 88.8% | 100.0% |
+| `compact_45x43_flyby` | `CK` | 3/3 | OK | 29.89 | 99.0% | 100.0% |
+| `compact_45x43_flyby` | `DQS0` | 2/2 | OK | 5.94 | 100.0% | 100.0% |
+| `compact_45x43_flyby` | `DQS1` | 2/2 | OK | 1.71 | 100.0% | 100.0% |
+| `compact_45x43_flyby` | `DQS2` | 2/2 | OK | 5.87 | 100.0% | 100.0% |
+| `compact_45x43_flyby` | `DQS3` | 2/2 | OK | 2.27 | 91.2% | 100.0% |
+| `compact_46x45_flyby` | `CK` | 3/3 | OK | 34.39 | 99.4% | 100.0% |
+| `compact_46x45_flyby` | `DQS0` | 2/2 | OK | 8.75 | 100.0% | 100.0% |
+| `compact_46x45_flyby` | `DQS1` | 2/2 | OK | 5.24 | 100.0% | 100.0% |
+| `compact_46x45_flyby` | `DQS2` | 2/2 | OK | 5.69 | 100.0% | 100.0% |
+| `compact_46x45_flyby` | `DQS3` | 2/2 | OK | 4.80 | 100.0% | 100.0% |
+| `compact_46x45_t_topology` | `CK` | 3/3 | OK | 28.22 | 96.0% | 100.0% |
+| `compact_46x45_t_topology` | `DQS0` | 2/2 | OK | 10.64 | 100.0% | 100.0% |
+| `compact_46x45_t_topology` | `DQS1` | 2/2 | OK | 5.62 | 100.0% | 100.0% |
+| `compact_46x45_t_topology` | `DQS2` | 2/2 | OK | 7.37 | 100.0% | 100.0% |
+| `compact_46x45_t_topology` | `DQS3` | 2/2 | OK | 4.30 | 91.2% | 100.0% |
+| `compact_52x50_flyby` | `CK` | 3/3 | OK | 37.60 | 99.5% | 100.0% |
+| `compact_52x50_flyby` | `DQS0` | 2/2 | OK | 15.66 | 100.0% | 100.0% |
+| `compact_52x50_flyby` | `DQS1` | 2/2 | OK | 13.94 | 100.0% | 100.0% |
+| `compact_52x50_flyby` | `DQS2` | 2/2 | OK | 13.45 | 100.0% | 100.0% |
+| `compact_52x50_flyby` | `DQS3` | 2/2 | OK | 15.33 | 98.7% | 100.0% |
 | `k7_daisy_chain` | `CK` | 9/12 | FAIL | 109.65 | 0.0% | 68.1% |
 | `k7_daisy_chain` | `DQS0` | 4/4 | OK | 26.25 | 0.0% | 52.6% |
 | `k7_daisy_chain` | `DQS1` | 2/2 | OK | 34.39 | 0.0% | 90.7% |

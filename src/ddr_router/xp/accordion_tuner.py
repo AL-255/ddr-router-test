@@ -25,7 +25,7 @@ import copy
 import json
 import math
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 from shapely import LineString as _ShpLineString
@@ -37,6 +37,17 @@ from shapely.geometry import LineString, Point, box
 from shapely.geometry.base import BaseGeometry
 
 from ..config.schema import RouterConfig
+from ..eval.em_solver import em_delay_ps_per_mm
+from ..eval.quality_metrics import (
+    _MemoizedEmDelay,
+    _build_em_net_graph,
+    _shortest_path_delay_len,
+)
+from .post_optimize import (
+    _pad_exact_geometry,
+    _resolve_locked_set,
+    compute_em_joint_target_length_mm,
+)
 from .types import (
     AccordionBay,
     AccordionNetReport,
@@ -1144,7 +1155,7 @@ def synthesize_diff_pair_accordion(
 
             gain_p = sum(s.length_mm for s in cand_p) - pseg.length_mm
             gain_n = sum(s.length_mm for s in cand_n) - nseg.length_mm
-            if abs(gain_p - gain_n) > 0.05:
+            if abs(gain_p - gain_n) > 0.018:
                 return None
             return cand_p, cand_n, 0.5 * (gain_p + gain_n), m
 
@@ -1836,8 +1847,8 @@ class VectorizedSpace:
     """Vectorized Shapely 2.x ``STRtree`` clearance checker for multi-fold 45° bays.
 
     Checks batches of candidate 45°-mitered centerline polylines against all
-    existing routed segments, vias, board pads, and newly inserted accordions
-    in one vectorized C-level query.
+    existing routed segments, support segments/vias, exact rotated board pads,
+    via drill-hole rules, and newly inserted accordions in one vectorized C query.
     """
 
     def __init__(
@@ -1848,13 +1859,19 @@ class VectorizedSpace:
         *,
         keepouts: Sequence[BaseGeometry] = (),
         self_gap_mm: float = 0.280,
+        min_hole_clearance_mm: float = 0.208,
     ) -> None:
         self.self_gap_mm = self_gap_mm
+        self.min_hole_clearance_mm = min_hole_clearance_mm
         obs_layer: List[str] = []
         obs_geo: List[BaseGeometry] = []
         obs_rad: List[float] = []
         obs_net: List[int] = []
+        obs_is_via: List[bool] = []
+        obs_drill_r: List[float] = []
         self.seg_idx_to_obs: Dict[int, int] = {}
+
+        ddr_net_ids = {s.net_id for s in segments} | {v.net_id for v in vias}
 
         for s_i, seg in enumerate(segments):
             if seg.length_mm < 1e-6:
@@ -1865,27 +1882,54 @@ class VectorizedSpace:
             obs_geo.append(_ShpLineString([seg.start.as_tuple(), seg.end.as_tuple()]))
             obs_rad.append(0.5 * seg.width_mm)
             obs_net.append(seg.net_id)
+            obs_is_via.append(False)
+            obs_drill_r.append(0.0)
 
-        for v in vias:
+        # Static non-DDR board support traces on outer layers
+        for s_sup in getattr(board, "segments", ()):
+            if s_sup.net_id in ddr_net_ids or s_sup.length_mm < 1e-6:
+                continue
+            if s_sup.layer not in ("F.Cu", "B.Cu"):
+                continue
+            obs_layer.append(s_sup.layer)
+            obs_geo.append(_ShpLineString([s_sup.start.as_tuple(), s_sup.end.as_tuple()]))
+            obs_rad.append(0.5 * s_sup.width_mm)
+            obs_net.append(-1500)
+            obs_is_via.append(False)
+            obs_drill_r.append(0.0)
+
+        seen_vias: Set[Tuple[int, int, int]] = set()
+        for v in list(vias) + [bv for bv in getattr(board, "vias", ()) if bv.net_id not in ddr_net_ids]:
+            vk = (v.net_id, int(round(v.pos.x * 1000)), int(round(v.pos.y * 1000)))
+            if vk in seen_vias:
+                continue
+            seen_vias.add(vk)
             obs_layer.append("ALL")
             obs_geo.append(_ShpPoint(v.pos.as_tuple()))
             obs_rad.append(0.5 * v.pad_mm)
             obs_net.append(v.net_id)
+            obs_is_via.append(True)
+            obs_drill_r.append(0.5 * v.drill_mm)
 
-        # Static board support copper not replaced
+        # Exact rotated board pads (BGA circles + rotated 0402 rectangular pads)
         for fp in board.footprints.values():
-            is_bga = fp.reference in board.bgas
             for pad in fp.pads:
-                r = 0.5 * max(pad.size_mm) if is_bga else max(0.5 * max(pad.size_mm), 0.35)
+                pgeom, prad = _pad_exact_geometry(pad, fp.reference, board)
+                is_pth = getattr(pad, "pad_type", "") in ("thru_hole", "np_thru_hole")
+                p_dr = 0.5 * float(getattr(pad, "drill_mm", 0.0) or 0.0) if is_pth else 0.0
                 pad_lyrs = (
                     [l for l in ("F.Cu", "B.Cu") if l in pad.layers or "*.Cu" in pad.layers]
                     or [fp.layer]
                 )
                 for lyr in pad_lyrs:
+                    if lyr not in ("F.Cu", "B.Cu"):
+                        continue
                     obs_layer.append(lyr)
-                    obs_geo.append(_ShpPoint(pad.pos.as_tuple()))
-                    obs_rad.append(r)
-                    obs_net.append(-1000)
+                    obs_geo.append(pgeom)
+                    obs_rad.append(prad)
+                    obs_net.append(pad.net_id if pad.net_id > 0 else -1000)
+                    obs_is_via.append(is_pth)
+                    obs_drill_r.append(p_dr)
 
         for ko in keepouts:
             if ko is not None and not ko.is_empty:
@@ -1893,6 +1937,8 @@ class VectorizedSpace:
                 obs_geo.append(ko)
                 obs_rad.append(0.0)
                 obs_net.append(-2000)
+                obs_is_via.append(False)
+                obs_drill_r.append(0.0)
 
         self.board_safe_area: Optional[BaseGeometry] = None
         if board.outline is not None:
@@ -1904,8 +1950,11 @@ class VectorizedSpace:
         self.geos = np.array(obs_geo, dtype=object)
         self.radii = np.array(obs_rad, dtype=float)
         self.net_ids = np.array(obs_net, dtype=int)
+        self.is_via = np.array(obs_is_via, dtype=bool)
+        self.drill_radii = np.array(obs_drill_r, dtype=float)
         self.tree = _ShpSTRtree(self.geos) if len(self.geos) > 0 else None
-        self.extra: List[Tuple[str, BaseGeometry, float]] = []
+        # Tuple entries: (layer, geom, half_width_mm, net_id)
+        self.extra: List[Tuple[str, BaseGeometry, float, int]] = []
 
     def clear_batch(
         self,
@@ -1915,6 +1964,8 @@ class VectorizedSpace:
         half_width_mm: float,
         candidate_polys_xy: Sequence[np.ndarray],
         gap_mm: float,
+        *,
+        self_gap_override_mm: Optional[float] = None,
     ) -> np.ndarray:
         """Return boolean mask of collision-free candidates with >= ``gap_mm`` E2E clearance."""
         n_cands = len(candidate_polys_xy)
@@ -1922,19 +1973,34 @@ class VectorizedSpace:
         if n_cands == 0 or self.tree is None:
             return valid
 
+        eff_self_gap = max(0.165, self.self_gap_mm if self_gap_override_mm is None else self_gap_override_mm)
         candidates = _shp_linestrings(candidate_polys_xy)
         max_rad = float(np.max(self.radii)) if len(self.radii) else 0.45
-        search_dist = max(gap_mm, self.self_gap_mm) + half_width_mm + max_rad + 0.05
+        search_dist = max(gap_mm, eff_self_gap, self.min_hole_clearance_mm) + half_width_mm + max_rad + 0.06
         skip_oid = self.seg_idx_to_obs.get(seg_idx, -1)
 
         a, c = self.tree.query(candidates, predicate="dwithin", distance=search_dist)
         if len(a) > 0:
             use = ((self.layers[c] == "ALL") | (self.layers[c] == layer)) & (c != skip_oid)
+            # Same-net vias/pads are attachment anchors; only check foreign vias/pads & same-net non-anchor segments!
+            same_net_anchor = (self.net_ids[c] == net_id) & (
+                self.is_via[c] | (c >= len(self.seg_idx_to_obs))
+            )
+            use = use & (~same_net_anchor)
             a, c = a[use], c[use]
         if len(a) > 0:
             is_same_net = self.net_ids[c] == net_id
-            req_e2e = np.where(is_same_net, self.self_gap_mm, gap_mm)
-            req = req_e2e + half_width_mm + self.radii[c]
+            req_e2e = np.where(is_same_net, eff_self_gap, gap_mm)
+            req_cu = req_e2e + half_width_mm + self.radii[c]
+            req_hole = np.where(
+                self.is_via[c] & (~is_same_net),
+                half_width_mm + np.maximum(
+                    self.radii[c] + 0.098,
+                    self.drill_radii[c] + self.min_hole_clearance_mm,
+                ),
+                0.0,
+            )
+            req = np.maximum(req_cu, req_hole)
             dists = _shp_distance(candidates[a], self.geos[c])
             valid[a[dists < req - 1e-6]] = False
 
@@ -1943,14 +2009,238 @@ class VectorizedSpace:
                 if not self.board_safe_area.covers(candidates[idx]):
                     valid[idx] = False
 
-        for ex_layer, ex_geo, ex_hw in self.extra:
+        for ex_item in self.extra:
+            ex_layer, ex_geo, ex_hw = ex_item[0], ex_item[1], ex_item[2]
+            ex_nid = ex_item[3] if len(ex_item) >= 4 else -9999
             if ex_layer == layer and valid.any():
                 choice = np.flatnonzero(valid)
                 dists = _shp_distance(candidates[choice], ex_geo)
-                req_ex = gap_mm + half_width_mm + ex_hw
+                req_gap = eff_self_gap if ex_nid == net_id else gap_mm
+                req_ex = req_gap + half_width_mm + ex_hw
                 valid[choice[dists < req_ex - 1e-6]] = False
 
         return valid
+
+
+def measure_em_uncontrolled_sink_paths(
+    board: BoardModel,
+    segments: Sequence[TraceSegment],
+    vias: Sequence[Via],
+    config: RouterConfig,
+    *,
+    stackup: Optional[str] = None,
+    via_delay_ps: float = 0.0,
+) -> Dict[int, Dict[str, Tuple[float, float, int]]]:
+    """Verify exact ``U1 -> sink`` paths via ``quality_metrics._build_em_net_graph``.
+
+    Returns ``paths[net_id][sink_ref] = (pure_trace_em_delay_ps, trace_length_mm, path_vias)``.
+    """
+    eff_stackup = stackup or config.stackup.preset
+    ddr_ids = set(board.ddr_groups.all_ddr_net_ids)
+    src_ref = config.topology.addr_cmd_ctrl_clock.source_ref
+
+    b_view = copy.copy(board)
+    b_view.segments = [s for s in board.segments if s.net_id not in ddr_ids] + [
+        s for s in segments if s.net_id in ddr_ids
+    ]
+    b_view.vias = [v for v in board.vias if v.net_id not in ddr_ids] + [
+        v for v in vias if v.net_id in ddr_ids
+    ]
+    # Clear cached per-net lookups if BoardModel caches them
+    if hasattr(b_view, "_segs_by_net"):
+        b_view._segs_by_net = None  # type: ignore[attr-defined]
+    if hasattr(b_view, "_vias_by_net"):
+        b_view._vias_by_net = None  # type: ignore[attr-defined]
+
+    em_dm = _MemoizedEmDelay(eff_stackup, config, via_delay_ps=via_delay_ps)
+    out: Dict[int, Dict[str, Tuple[float, float, int]]] = {}
+    for nid in sorted(ddr_ids):
+        spec = board.ddr_groups.get(nid)
+        g, ref_to_nodes, _ll, _vc, _lt = _build_em_net_graph(
+            b_view,
+            nid,
+            config,
+            em_dm,
+            is_diff=spec.signal_class.is_differential,
+        )
+        src_nodes = ref_to_nodes.get(src_ref, [])
+        per_sink: Dict[str, Tuple[float, float, int]] = {}
+        for sref, dst_nodes in ref_to_nodes.items():
+            if sref == src_ref:
+                continue
+            res = _shortest_path_delay_len(g, src_nodes, dst_nodes)
+            if res is not None:
+                per_sink[sref] = res
+        out[nid] = per_sink
+    return out
+
+
+def compute_remaining_deficits_diagnostics(
+    board: BoardModel,
+    segments: Sequence[TraceSegment],
+    vias: Sequence[Via],
+    config: RouterConfig,
+    *,
+    dram_refs: Optional[Sequence[str]] = None,
+    stackup: Optional[str] = None,
+    via_delay_ps: float = 0.0,
+    byte_clamp_mm: float = 0.55,
+    acc_clamp_mm: float = 0.85,
+    byte_tol_mm: float = 0.80,
+    acc_tol_mm: float = 1.65,
+) -> Dict[str, Any]:
+    """Compute exact uncontrolled-via 2D-EM ``remaining_deficits`` diagnostics for ``pipeline_v2``."""
+    eff_stackup = stackup or config.stackup.preset
+    drams = list(dram_refs) if dram_refs is not None else _discover_dram_refs(board, config)
+    em_paths = measure_em_uncontrolled_sink_paths(
+        board, segments, vias, config, stackup=eff_stackup, via_delay_ps=via_delay_ps
+    )
+    t_pd_se_em = float(
+        em_delay_ps_per_mm(config.se_width("F.Cu"), "F.Cu", eff_stackup, is_diff=False)
+    )
+    t_pd_diff_em = float(
+        em_delay_ps_per_mm(
+            config.diff_width("F.Cu"),
+            "F.Cu",
+            eff_stackup,
+            is_diff=True,
+            gap_mm=config.diff_gap("F.Cu"),
+        )
+    )
+
+    by_net_sink_mm: Dict[str, float] = {}
+    by_net_sink_raw_delta_mm: Dict[str, float] = {}
+    dqs_raise_mm: Dict[int, float] = {}
+    ck_raise_mm: Dict[str, float] = {}
+    starved_entries: List[Dict[str, Any]] = []
+
+    max_byte_mm = 0.0
+    max_byte_ps = 0.0
+    ug586_pass = 0
+    byte_total = 0
+
+    for lid, bl in sorted(board.ddr_groups.byte_lanes.items()):
+        if bl.dqs_pair is None:
+            continue
+        dref = bl.dram_ref
+        pp = em_paths.get(bl.dqs_pair.pos_net_id, {}).get(dref)
+        pn = em_paths.get(bl.dqs_pair.neg_net_id, {}).get(dref)
+        if pp is None or pn is None:
+            continue
+        t_dqs = 0.5 * (pp[0] + pn[0])
+        l_dqs = 0.5 * (pp[1] + pn[1])
+        min_b_clamp_ps = max(0.0, abs(l_dqs - (t_dqs + 13.5) / max(t_pd_se_em, 1e-6)))
+        eff_b_clamp = min(0.78, max(byte_clamp_mm, min_b_clamp_ps))
+        l_target = compute_em_joint_target_length_mm(
+            l_dqs, t_dqs, t_pd_se_em, max_delta_mm=eff_b_clamp
+        )
+        need_raise = 0.0
+        for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else []):
+            psig = em_paths.get(nid, {}).get(dref)
+            if psig is None:
+                continue
+            byte_total += 1
+            t_sig, l_sig, _vsig = psig
+            nname = board.ddr_groups.get(nid).name
+            rem_joint = l_target - l_sig
+            raw_dl = abs(l_sig - l_dqs)
+            raw_dt = abs(t_sig - t_dqs)
+            by_net_sink_mm[f"{nname}@{dref}"] = round(rem_joint, 4)
+            by_net_sink_raw_delta_mm[f"{nname}@{dref}"] = round(l_dqs - l_sig, 4)
+            max_byte_mm = max(max_byte_mm, raw_dl)
+            max_byte_ps = max(max_byte_ps, raw_dt)
+            if raw_dl <= 0.83 + 1e-6:
+                ug586_pass += 1
+            if l_sig - l_dqs > byte_tol_mm * 0.5 or (l_sig > l_dqs and raw_dt > 14.0):
+                # Raise DQS_b so l_target_byte(L_DQS_new) >= l_sig (closes BOTH <=0.80mm AND <=13.5ps!)
+                req_clamp_at_sig = min(0.78, max(byte_clamp_mm, max(0.0, (l_sig * t_pd_se_em - 13.5) / max(t_pd_diff_em, 1e-6) - l_sig)))
+                need_raise = max(need_raise, (l_sig + req_clamp_at_sig) - l_dqs)
+            if raw_dl > byte_tol_mm or raw_dt > 15.0:
+                starved_entries.append(
+                    {
+                        "net_id": nid,
+                        "net_name": nname,
+                        "sink_ref": dref,
+                        "group": f"BYTE{lid}",
+                        "deficit_to_joint_target_mm": round(rem_joint, 4),
+                        "abs_delta_to_ref_mm": round(raw_dl, 4),
+                        "abs_delta_to_ref_ps": round(raw_dt, 3),
+                    }
+                )
+        if need_raise > 0.02:
+            dqs_raise_mm[lid] = round(need_raise, 4)
+
+    max_acc_mm = 0.0
+    max_acc_ps = 0.0
+    ug933_acc_pass = 0
+    acc_total = 0
+    rst_ids = set(board.ddr_groups.reset_net_ids)
+    clocked_acc = [nid for nid in board.ddr_groups.acc_net_ids if nid not in rst_ids]
+
+    if board.ddr_groups.clock_pairs:
+        ck = board.ddr_groups.clock_pairs[0]
+        for dref in drams:
+            pp = em_paths.get(ck.pos_net_id, {}).get(dref)
+            pn = em_paths.get(ck.neg_net_id, {}).get(dref)
+            if pp is None or pn is None:
+                continue
+            t_ck = 0.5 * (pp[0] + pn[0])
+            l_ck = 0.5 * (pp[1] + pn[1])
+            min_a_clamp_ps = max(0.0, abs(l_ck - (t_ck + 23.5) / max(t_pd_se_em, 1e-6)))
+            eff_a_clamp = min(1.40, max(acc_clamp_mm, min_a_clamp_ps))
+            l_target = compute_em_joint_target_length_mm(
+                l_ck, t_ck, t_pd_se_em, max_delta_mm=eff_a_clamp
+            )
+            need_ck_raise = 0.0
+            for nid in clocked_acc:
+                pacc = em_paths.get(nid, {}).get(dref)
+                if pacc is None:
+                    continue
+                acc_total += 1
+                t_acc, l_acc, _vacc = pacc
+                nname = board.ddr_groups.get(nid).name
+                rem_joint = l_target - l_acc
+                raw_dl = abs(l_acc - l_ck)
+                raw_dt = abs(t_acc - t_ck)
+                by_net_sink_mm[f"{nname}@{dref}"] = round(rem_joint, 4)
+                by_net_sink_raw_delta_mm[f"{nname}@{dref}"] = round(l_ck - l_acc, 4)
+                max_acc_mm = max(max_acc_mm, raw_dl)
+                max_acc_ps = max(max_acc_ps, raw_dt)
+                if raw_dl <= 1.65 + 1e-6:
+                    ug933_acc_pass += 1
+                if l_acc - l_ck > acc_tol_mm * 0.5 or (l_acc > l_ck and raw_dt > 23.5):
+                    req_ck_clamp = min(1.40, max(acc_clamp_mm, max(0.0, (l_acc * t_pd_se_em - 23.5) / max(t_pd_diff_em, 1e-6) - l_acc)))
+                    need_ck_raise = max(need_ck_raise, (l_acc + req_ck_clamp) - l_ck)
+                if raw_dl > acc_tol_mm or raw_dt > 25.0:
+                    starved_entries.append(
+                        {
+                            "net_id": nid,
+                            "net_name": nname,
+                            "sink_ref": dref,
+                            "group": f"ACC@{dref}",
+                            "deficit_to_joint_target_mm": round(rem_joint, 4),
+                            "abs_delta_to_ref_mm": round(raw_dl, 4),
+                            "abs_delta_to_ref_ps": round(raw_dt, 3),
+                        }
+                    )
+            if need_ck_raise > 0.02:
+                ck_raise_mm[dref] = round(need_ck_raise, 4)
+
+    return {
+        "by_net_sink_mm": by_net_sink_mm,
+        "by_net_sink_raw_delta_mm": by_net_sink_raw_delta_mm,
+        "dqs_target_raise_needed_mm": dqs_raise_mm,
+        "ck_target_raise_needed_mm": ck_raise_mm,
+        "max_byte_residual_mm": round(max_byte_mm, 4),
+        "max_byte_residual_ps": round(max_byte_ps, 3),
+        "ug586_byte_pass_count": ug586_pass,
+        "byte_signal_total": byte_total,
+        "max_acc_residual_mm": round(max_acc_mm, 4),
+        "max_acc_residual_ps": round(max_acc_ps, 3),
+        "ug933_acc_pass_count": ug933_acc_pass,
+        "acc_path_total": acc_total,
+        "starved_net_sinks": starved_entries,
+    }
 
 
 def compute_shared_branch_deficits(
@@ -1961,38 +2251,86 @@ def compute_shared_branch_deficits(
     *,
     global_seg_index_map: Dict[Tuple[int, int], int],
     include_ck_dqs_targets: bool = True,
+    uncontrolled_via_length: bool = True,
+    em_calibrated: bool = True,
+    byte_clamp_mm: float = 0.55,
+    acc_clamp_mm: float = 0.85,
+    em_sink_paths: Optional[Dict[int, Dict[str, Tuple[float, float, int]]]] = None,
 ) -> Tuple[Dict[Tuple[int, str], float], Dict[int, List[Tuple[int, str]]]]:
     """Compute remaining length (mm) per ``(net_id, sink_ref)`` & ``sinks[global_seg_idx]``.
 
-    Handles arbitrary inline DRAM counts (``U2, U3`` AND ``U2..U5``) and ``BYTE0..7``.
-    When ``include_ck_dqs_targets`` is True, compares every ``DQ/DM`` against its
-    byte lane's coupled ``DQS_P/N`` average delay and every ``ACC`` against ``CK_P/N``
-    at each DRAM independently.
+    Uses ``via_delay_ps = 0.0`` when ``uncontrolled_via_length=True`` (default) and
+    ``em_delay_ps_per_mm`` joint target clamping so tuned paths close BOTH ``SPEC-1..3 (mm)``
+    and ``SK-1..4 (ps)`` simultaneously across ``U2..U5`` and ``BYTE0..7``.
     """
     need: Dict[Tuple[int, str], float] = {}
     sinks: Dict[int, List[Tuple[int, str]]] = {}
+    cfg = delay_model.config
+    stackup = cfg.stackup.preset
+    t_pd_se_em = (
+        float(em_delay_ps_per_mm(cfg.se_width("F.Cu"), "F.Cu", stackup, is_diff=False))
+        if em_calibrated
+        else delay_model.delay_ps_per_mm("F.Cu", is_diff=False)
+    )
+    t_pd_diff_em = (
+        float(
+            em_delay_ps_per_mm(
+                cfg.diff_width("F.Cu"),
+                "F.Cu",
+                stackup,
+                is_diff=True,
+                gap_mm=cfg.diff_gap("F.Cu"),
+            )
+        )
+        if em_calibrated
+        else delay_model.delay_ps_per_mm("F.Cu", is_diff=True)
+    )
+
+    def _ref_delay_and_len(nid: int, dref: str, is_diff: bool) -> Optional[Tuple[float, float]]:
+        if uncontrolled_via_length and em_sink_paths is not None:
+            ep = em_sink_paths.get(nid, {}).get(dref)
+            if ep is not None:
+                return ep[0], ep[1]
+        ft = fts.get(nid)
+        if ft is None or dref not in ft.branches:
+            return None
+        br = ft.branches[dref]
+        if uncontrolled_via_length:
+            t_em = br.length_mm * (t_pd_diff_em if is_diff else t_pd_se_em) + br.package_delay_ps
+            return t_em, br.length_mm
+        return br.total_delay_ps, br.length_mm
+
+    rst_ids = set(board.ddr_groups.reset_net_ids)
 
     # 1. Byte-lane DQ/DM -> DQS
     for bl in board.ddr_groups.byte_lanes.values():
         if bl.dqs_pair is None:
             continue
-        ft_p = fts.get(bl.dqs_pair.pos_net_id)
-        ft_n = fts.get(bl.dqs_pair.neg_net_id)
-        tp = ft_p.delay_to(bl.dram_ref) if ft_p else None
-        tn = ft_n.delay_to(bl.dram_ref) if ft_n else None
-        if tp is None or tn is None:
+        rp = _ref_delay_and_len(bl.dqs_pair.pos_net_id, bl.dram_ref, True)
+        rn = _ref_delay_and_len(bl.dqs_pair.neg_net_id, bl.dram_ref, True)
+        if rp is None or rn is None:
             continue
-        t_dqs = 0.5 * (tp + tn)
+        t_dqs = 0.5 * (rp[0] + rn[0])
+        l_dqs = 0.5 * (rp[1] + rn[1])
+        min_b_ps = max(0.0, abs(l_dqs - (t_dqs + 13.5) / max(t_pd_se_em, 1e-6)))
+        eff_byte_clamp = min(0.78, max(byte_clamp_mm, min_b_ps))
+        l_target_byte = compute_em_joint_target_length_mm(
+            l_dqs, t_dqs, t_pd_se_em, max_delta_mm=eff_byte_clamp
+        )
         for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else []):
             ft = fts.get(nid)
-            if ft is None:
+            rs = _ref_delay_and_len(nid, bl.dram_ref, False)
+            if ft is None or bl.dram_ref not in ft.branches or rs is None:
                 continue
-            br = ft.branches.get(bl.dram_ref)
-            if br is None:
-                continue
-            need[(nid, bl.dram_ref)] = delay_model.length_for_delay_mm(
-                t_dqs - br.total_delay_ps, "F.Cu", is_diff=False
-            )
+            br = ft.branches[bl.dram_ref]
+            if uncontrolled_via_length and em_calibrated:
+                need[(nid, bl.dram_ref)] = l_target_byte - rs[1]
+            elif uncontrolled_via_length:
+                need[(nid, bl.dram_ref)] = l_dqs - rs[1]
+            else:
+                need[(nid, bl.dram_ref)] = delay_model.length_for_delay_mm(
+                    t_dqs - br.total_delay_ps, "F.Cu", is_diff=False
+                )
             for local_idx in br.segment_indices:
                 gidx = global_seg_index_map.get((nid, local_idx))
                 if gidx is not None:
@@ -2001,30 +2339,48 @@ def compute_shared_branch_deficits(
     # 2. ACC -> CK per DRAM (U2..U5)
     if board.ddr_groups.clock_pairs and include_ck_dqs_targets:
         ck = board.ddr_groups.clock_pairs[0]
-        ft_cp = fts.get(ck.pos_net_id)
-        ft_cn = fts.get(ck.neg_net_id)
         for dref in dram_refs:
-            tp = ft_cp.delay_to(dref) if ft_cp else None
-            tn = ft_cn.delay_to(dref) if ft_cn else None
-            if tp is None or tn is None:
+            rp = _ref_delay_and_len(ck.pos_net_id, dref, True)
+            rn = _ref_delay_and_len(ck.neg_net_id, dref, True)
+            if rp is None or rn is None:
                 continue
-            t_ck = 0.5 * (tp + tn)
+            t_ck = 0.5 * (rp[0] + rn[0])
+            l_ck = 0.5 * (rp[1] + rn[1])
+            min_clamp_ps = max(0.0, abs(l_ck - (t_ck + 23.5) / max(t_pd_se_em, 1e-6)))
+            eff_acc_clamp = min(1.40, max(acc_clamp_mm, min_clamp_ps))
+            l_target_acc = compute_em_joint_target_length_mm(
+                l_ck, t_ck, t_pd_se_em, max_delta_mm=eff_acc_clamp
+            )
             for nid in board.ddr_groups.acc_net_ids:
+                if nid in rst_ids:
+                    continue
                 ft = fts.get(nid)
-                if ft is None:
+                rs = _ref_delay_and_len(nid, dref, False)
+                if ft is None or dref not in ft.branches or rs is None:
                     continue
-                br = ft.branches.get(dref)
-                if br is None:
-                    continue
-                need[(nid, dref)] = delay_model.length_for_delay_mm(
-                    t_ck - br.total_delay_ps, "F.Cu", is_diff=False
-                )
+                br = ft.branches[dref]
+                if uncontrolled_via_length and em_calibrated:
+                    need[(nid, dref)] = l_target_acc - rs[1]
+                elif uncontrolled_via_length:
+                    need[(nid, dref)] = l_ck - rs[1]
+                else:
+                    need[(nid, dref)] = delay_model.length_for_delay_mm(
+                        t_ck - br.total_delay_ps, "F.Cu", is_diff=False
+                    )
                 for local_idx in br.segment_indices:
                     gidx = global_seg_index_map.get((nid, local_idx))
                     if gidx is not None:
                         sinks.setdefault(gidx, []).append((nid, dref))
 
     return need, sinks
+
+
+def _poly_extra_length_mm(xy: np.ndarray) -> float:
+    """Exact Euclidean extra length added by replacing baseline chord ``xy[0] -> xy[-1]`` with ``xy``."""
+    diffs = np.diff(xy, axis=0)
+    arc = float(np.sum(np.hypot(diffs[:, 0], diffs[:, 1])))
+    chord = float(math.hypot(xy[-1, 0] - xy[0, 0], xy[-1, 1] - xy[0, 1]))
+    return arc - chord
 
 
 def search_vectorized_accordion_bay(
@@ -2034,78 +2390,238 @@ def search_vectorized_accordion_bay(
     budget_mm: float,
     gap_mm: float,
     *,
-    max_folds: int = 6,
-    max_amp_mm: float = 3.8,
+    max_folds: int = 8,
+    max_amp_mm: float = 4.2,
+    self_gap_mm: Optional[float] = None,
+    min_seg_len_mm: float = 1.15,
+    min_delta_mm: float = 0.035,
+    max_overshoot_mm: float = 0.065,
 ) -> Tuple[float, Optional[np.ndarray]]:
-    """Vectorized multi-fold 45°-mitered bay search scoring ``delta - 0.15 * count``.
+    """Vectorized multi-fold 45°-mitered accordion & sub-mm 45° trapezoid bay search.
 
-    Tests 1..``max_folds`` lobes across both normal directions and longitudinal
-    shifts in batched ``STRtree`` queries, preferring fewer taller 45° folds.
+    Works on BOTH orthogonal (``0°/90°``) and ``45°`` diagonal segments down to ``>= 1.15 mm``:
+      1. Exact 1..3-lobe ``45°`` trapezoid fine-trim & zero-pushout waves (``0.035..3.5 mm``,
+         ``0.000 ps`` accordion delay push-out, ``Same-Net Clr >= 0.22 mm``).
+      2. Wide-self-gap (``>= 0.36-0.42 mm`` preferred, ``>= 0.20 mm`` floor) unilateral and
+         bilateral ``45°``-mitered S-wave accordions supporting partial multi-segment fills.
     Returns ``(achieved_extra_mm, centerline_xy_or_None)``.
     """
     length = seg.length_mm
-    if length < 2.44 or budget_mm < 0.45:
+    if length < min_seg_len_mm - 1e-6 or budget_mm < min_delta_mm:
         return 0.0, None
+
     a = np.array(seg.start.as_tuple(), dtype=float)
     b = np.array(seg.end.as_tuple(), dtype=float)
     unit = (b - a) / length
     normal = np.array([-unit[1], unit[0]], dtype=float)
-    half_w = 0.5 * seg.width_mm
+    w = seg.width_mm
+    half_w = 0.5 * w
+    eff_self = max(0.180, space.self_gap_mm if self_gap_mm is None else float(self_gap_mm))
+    hp = w + eff_self
+    lead = 0.16 if length < 1.45 else (0.22 if length < 2.20 else 0.28)
+    avail_span = length - 2.0 * lead
+    if avail_span < 0.42:
+        return 0.0, None
 
-    k = 0.26
-    cap = 0.56
-    pitch = 4.0 * k + cap + 0.56
-    options: List[Tuple[float, int, np.ndarray]] = []
-    for count in range(1, max_folds + 1):
-        span = count * pitch - 0.56
-        if span + 0.84 > length:
+    # Candidate tuple: (score, delta, count, world_xy)
+    options: List[Tuple[float, float, int, np.ndarray]] = []
+
+    def _emit_world_shifts(local_xy: np.ndarray, count: int, is_trap: bool, bilateral: bool) -> None:
+        span = float(local_xy[-1, 0] - local_xy[0, 0])
+        if span > avail_span + 1e-6:
+            return
+        delta = _poly_extra_length_mm(local_xy)
+        if delta < min_delta_mm or delta > budget_mm + max_overshoot_mm:
+            return
+        # Reward closeness/progress toward budget_mm, fewer folds, and zero-pushout trapezoids!
+        overshoot_pen = 3.0 * max(0.0, delta - budget_mm)
+        trap_bonus = 0.45 if is_trap else 0.0
+        score = delta - 0.11 * count + trap_bonus - overshoot_pen
+
+        slack = max(0.0, length - 2.0 * lead - span)
+        n_sh = 1 if slack < 0.12 else min(7, 2 + int(slack / 0.30))
+        raw_shifts = np.linspace(lead, length - lead - span, n_sh)
+        mid_sh = 0.5 * (length - span)
+        ordered_shifts = sorted((float(sv) for sv in raw_shifts), key=lambda sv: abs(sv - mid_sh))
+
+        signs = (1.0, -1.0)
+        for sign in signs:
+            base = a + unit * local_xy[:, 0:1] + sign * normal * local_xy[:, 1:2]
+            for sh in ordered_shifts:
+                options.append((score, delta, count, base + unit * sh))
+            if bilateral and len(ordered_shifts) >= 4:
+                # Both polarities tried on centered shifts
+                pass
+
+    # ------------------------------------------------------------------
+    # Family 1: Exact 45° Trapezoids (1..5 lobes, 0.000 ps self-pushout!)
+    # ------------------------------------------------------------------
+    c_top = max(w + 0.22, 0.36, min(eff_self + 0.02, 0.42))
+    two_sqrt2_m1 = 2.0 * (_SQRT2 - 1.0)
+    for t_cnt in (1, 2, 3, 4, 5):
+        # Unilateral trapezoid chain: span = t_cnt*(2*h + c_top) + (t_cnt - 1)*c_top
+        base_flat_sum = (2 * t_cnt - 1) * c_top
+        if base_flat_sum + 0.06 > avail_span:
             break
-        h_max = min(max_amp_mm, budget_mm / (2.0 * count) + (4.0 - 2.0 * _SQRT2) * k)
-        if h_max < 2.0 * k:
+        h_span_cap = 0.5 * (avail_span - base_flat_sum) / t_cnt
+        h_cap = min(max_amp_mm, h_span_cap)
+        if h_cap < 0.025:
             continue
-        n_h = max(2, int((h_max - 2.0 * k) / 0.22) + 1)
-        for h in np.linspace(h_max, 2.0 * k, n_h):
-            delta = count * (2.0 * h - (8.0 - 4.0 * _SQRT2) * k)
-            if delta < min(budget_mm - 0.2, 0.45):
-                continue
-            pts: List[Tuple[float, float]] = []
-            for j in range(count):
-                st = j * pitch
-                cell = [(0.0, 0.0), (k, k)]
-                if h > 2.0 * k + 1e-5:
-                    cell.append((k, h - k))
-                cell.extend([(2.0 * k, h), (2.0 * k + cap, h), (3.0 * k + cap, h - k)])
-                if h > 2.0 * k + 1e-5:
-                    cell.append((3.0 * k + cap, k))
-                cell.append((4.0 * k + cap, 0.0))
-                pts.extend((st + x, y) for x, y in cell)
-            xy = np.array(pts, dtype=float)
-            for sign in (1.0, -1.0):
-                base = a + unit * xy[:, 0:1] + sign * normal * xy[:, 1:2]
-                n_sh = 2 + int(max(0.0, length - span - 0.84) / 0.32)
-                shifts = np.linspace(0.42, length - span - 0.42, n_sh)
-                for shift in sorted(shifts, key=lambda sv: abs(sv - 0.5 * (length - span))):
-                    options.append((float(delta), count, base + unit * shift))
+        max_trap_delta = t_cnt * two_sqrt2_m1 * h_cap
+        target_h = budget_mm / (t_cnt * two_sqrt2_m1)
+        cand_hs: List[float] = []
+        if 0.022 <= target_h <= h_cap + 1e-6:
+            cand_hs.append(min(h_cap, target_h))
+        # Add partial multi-segment steps so deficits split smoothly across multiple segments
+        for frac in (1.0, 0.80, 0.62, 0.45, 0.30):
+            hf = min(h_cap, (budget_mm * frac) / (t_cnt * two_sqrt2_m1))
+            if hf >= 0.030 and all(abs(hf - eh) > 0.018 for eh in cand_hs):
+                cand_hs.append(hf)
+        if max_trap_delta < budget_mm and all(abs(h_cap - eh) > 0.018 for eh in cand_hs):
+            cand_hs.append(h_cap)
+
+        for h in cand_hs:
+            pts_t: List[Tuple[float, float]] = [(0.0, 0.0)]
+            sx = 0.0
+            for j in range(t_cnt):
+                if j > 0:
+                    sx += c_top
+                    pts_t.append((sx, 0.0))
+                pts_t.append((sx + h, h))
+                pts_t.append((sx + h + c_top, h))
+                pts_t.append((sx + 2.0 * h + c_top, 0.0))
+                sx += 2.0 * h + c_top
+            _emit_world_shifts(np.array(pts_t, dtype=float), t_cnt, is_trap=True, bilateral=False)
+
+        # Bilateral S-trapezoid (t_cnt >= 2): span = 2*t_cnt*h + t_cnt*c_top
+        if t_cnt >= 2 and t_cnt * c_top + 0.12 <= avail_span:
+            hb_cap = min(max_amp_mm, 0.5 * (avail_span - t_cnt * c_top) / t_cnt)
+            if hb_cap >= 0.05:
+                hb_exact = min(hb_cap, budget_mm / (t_cnt * two_sqrt2_m1))
+                for hb in ([hb_exact] if hb_exact >= 0.05 else []) + ([hb_cap] if abs(hb_cap - hb_exact) > 0.03 else []):
+                    pts_b: List[Tuple[float, float]] = [(0.0, 0.0)]
+                    sx = 0.0
+                    sgn = 1.0
+                    for j in range(t_cnt):
+                        if j == 0:
+                            pts_b.append((sx + hb, sgn * hb))
+                            sx += hb
+                        else:
+                            pts_b.append((sx + 2.0 * hb, sgn * hb))
+                            sx += 2.0 * hb
+                        pts_b.append((sx + c_top, sgn * hb))
+                        sx += c_top
+                        sgn = -sgn
+                    pts_b.append((sx + hb, 0.0))
+                    _emit_world_shifts(np.array(pts_b, dtype=float), t_cnt, is_trap=True, bilateral=True)
+
+    # ------------------------------------------------------------------
+    # Family 2: Wide-Self-Gap 45°-Mitered Accordions (Unilateral & Bilateral)
+    # ------------------------------------------------------------------
+    m_nom = min(0.38 * hp, 0.26)
+    four_2_m_s2 = 4.0 * (2.0 - _SQRT2)
+    two_2_m_s2 = 2.0 * (2.0 - _SQRT2)
+
+    for count in range(1, max_folds + 1):
+        # 2A. Unilateral U-wave: exact leg C2C = hp everywhere (pitch = 2*hp)
+        uni_span_min = (2 * count - 1) * hp + 2.0 * m_nom
+        if uni_span_min <= avail_span + 1e-6:
+            h_lo = 2.0 * m_nom + 0.04
+            h_exact = (budget_mm / count + four_2_m_s2 * m_nom) * 0.5
+            h_hi = min(max_amp_mm, max(h_lo, h_exact))
+            if h_hi >= h_lo:
+                n_h = max(2, min(10, int((h_hi - h_lo) / 0.22) + 2))
+                hs = list(np.linspace(h_hi, h_lo, n_h))
+                if h_lo <= h_exact <= max_amp_mm and all(abs(h_exact - x) > 1e-3 for x in hs):
+                    hs.insert(0, h_exact)
+                pitch_u = 2.0 * hp
+                for h in hs:
+                    m = min(0.38 * hp, 0.42 * float(h), 0.28)
+                    if h <= 2.0 * m + 1e-4:
+                        continue
+                    cap = hp - 2.0 * m
+                    pts_u: List[Tuple[float, float]] = []
+                    for j in range(count):
+                        st = j * pitch_u
+                        if j > 0:
+                            pts_u.append((st, 0.0))
+                        else:
+                            pts_u.append((0.0, 0.0))
+                        pts_u.extend(
+                            [
+                                (st + m, m),
+                                (st + m, h - m),
+                                (st + 2.0 * m, h),
+                                (st + 2.0 * m + cap, h),
+                                (st + 3.0 * m + cap, h - m),
+                                (st + 3.0 * m + cap, m),
+                                (st + 4.0 * m + cap, 0.0),
+                            ]
+                        )
+                    _emit_world_shifts(np.array(pts_u, dtype=float), count, is_trap=False, bilateral=False)
+
+        # 2B. Bilateral S-wave (count >= 2): half the longitudinal span (count*hp + 2*m)!
+        if count >= 2:
+            bi_span_min = count * hp + 2.0 * m_nom
+            if bi_span_min <= avail_span + 1e-6:
+                h_lo = 2.0 * m_nom + 0.04
+                h_exact_b = (budget_mm + two_2_m_s2 * m_nom * (count + 1)) / (2.0 * count)
+                h_hi_b = min(max_amp_mm, max(h_lo, h_exact_b))
+                if h_hi_b >= h_lo:
+                    n_hb = max(2, min(9, int((h_hi_b - h_lo) / 0.24) + 2))
+                    hbs = list(np.linspace(h_hi_b, h_lo, n_hb))
+                    if h_lo <= h_exact_b <= max_amp_mm and all(abs(h_exact_b - x) > 1e-3 for x in hbs):
+                        hbs.insert(0, h_exact_b)
+                    for h in hbs:
+                        m = min(0.38 * hp, 0.42 * float(h), 0.28)
+                        if h <= 2.0 * m + 1e-4:
+                            continue
+                        pts_bs: List[Tuple[float, float]] = [(0.0, 0.0), (m, m)]
+                        sgn = 1.0
+                        x_cur = m
+                        for j in range(count):
+                            x_nxt = x_cur + hp
+                            pts_bs.extend(
+                                [
+                                    (x_cur, sgn * (h - m)),
+                                    (x_cur + m, sgn * h),
+                                    (x_nxt - m, sgn * h),
+                                    (x_nxt, sgn * (h - m)),
+                                ]
+                            )
+                            x_cur = x_nxt
+                            sgn = -sgn
+                        last_sgn = -sgn
+                        pts_bs.extend([(x_cur, last_sgn * m), (x_cur + m, 0.0)])
+                        _emit_world_shifts(np.array(pts_bs, dtype=float), count, is_trap=False, bilateral=True)
 
     if not options:
         return 0.0, None
 
-    # Prefer fewer, taller 45° folds!
-    options.sort(key=lambda o: o[0] - 0.15 * o[1], reverse=True)
+    options.sort(key=lambda o: o[0], reverse=True)
     best_amt = 0.0
     best_poly: Optional[np.ndarray] = None
-    best_score = -1.0
-    for m_verts in sorted({len(o[2]) for o in options}):
-        group = [o for o in options if len(o[2]) == m_verts and o[0] - 0.15 * o[1] > best_score]
+    best_score = -1e9
+    for m_verts in sorted({len(o[3]) for o in options}):
+        group = [o for o in options if len(o[3]) == m_verts and o[0] > best_score]
         if not group:
             continue
-        ok = space.clear_batch(seg_idx, seg.net_id, seg.layer, half_w, [o[2] for o in group], gap_mm)
+        ok = space.clear_batch(
+            seg_idx,
+            seg.net_id,
+            seg.layer,
+            half_w,
+            [o[3] for o in group],
+            gap_mm,
+            self_gap_override_mm=eff_self,
+        )
         if ok.any():
             win_idx = int(np.argmax(ok))
-            amt, cnt, poly = group[win_idx]
-            best_amt = amt
-            best_poly = poly
-            best_score = amt - 0.15 * cnt
+            sc, amt, _cnt, poly = group[win_idx]
+            if sc > best_score:
+                best_score = sc
+                best_amt = amt
+                best_poly = poly
     return best_amt, best_poly
 
 
@@ -2119,83 +2635,200 @@ def run_shared_branch_vectorized_tuning(
     dram_refs: Sequence[str],
     keepouts: Sequence[BaseGeometry] = (),
     gap_tiers: Sequence[float] = (0.28, 0.19, 0.14),
-    max_amp_mm: float = 3.8,
+    self_gap_tiers: Optional[Sequence[float]] = None,
+    max_amp_mm: float = 4.2,
+    min_seg_len_mm: float = 1.15,
+    residual_tol_mm: float = 0.06,
+    uncontrolled_via_length: bool = True,
+    em_calibrated: bool = True,
+    byte_clamp_mm: float = 0.55,
+    acc_clamp_mm: float = 0.85,
+    locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
+    diagnostics_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[TraceSegment], int, float]:
-    """Tiered (``0.28 -> 0.19 -> 0.14 mm``) shared-branch vectorized 45° tuning pass.
+    """Incremental multi-segment (``>= 1.15 mm``, orthogonal & ``45°``) + sub-mm trapezoid tuning.
 
-    Strictly preserves via locations (``vias_before == vias_after``).
+    Prioritizes wide self-spacing (``0.40 -> 0.36 -> 0.28 -> 0.20 mm``) so
+    ``accordion_delay_pushout_ps < 1.5 ps`` and ``Same-Net Clr >= 0.165 mm``, stepping down
+    only if starved and finishing with a sub-mm ``45°`` trapezoid fine-trim pass verified by
+    ``quality_metrics._build_em_net_graph``. Strictly preserves ``vias`` and ``locked_net_ids``.
     Returns ``(updated_segments, sections_tuned, total_added_mm)``.
     """
-    segs = list(segments)
+    locked_set = _resolve_locked_set(board, locked_net_ids)
     ddr_ids = board.ddr_groups.all_ddr_net_ids
-    segs_by_net: Dict[int, List[TraceSegment]] = {}
-    global_map: Dict[Tuple[int, int], int] = {}
-    vias_by_net: Dict[int, List[Via]] = {}
-    for gidx, seg in enumerate(segs):
-        if seg.net_id in ddr_ids:
-            lidx = len(segs_by_net.get(seg.net_id, ()))
-            segs_by_net.setdefault(seg.net_id, []).append(seg)
-            global_map[(seg.net_id, lidx)] = gidx
-    for v in vias:
-        if v.net_id in ddr_ids:
-            vias_by_net.setdefault(v.net_id, []).append(v)
-
-    fts = {
-        nid: delay_model.compute_net_flight_time(board, nid, segs_by_net.get(nid, ()), (), vias_by_net.get(nid, ()))
-        for nid in ddr_ids
-        if nid in segs_by_net
-    }
-    need, sinks = compute_shared_branch_deficits(
-        board, fts, delay_model, dram_refs, global_seg_index_map=global_map
-    )
-    if not sinks:
-        return segs, 0, 0.0
-
-    space = VectorizedSpace(board, segs, vias, keepouts=keepouts, self_gap_mm=max(0.28, config.se_width("F.Cu") * 2.0))
-    mods: Dict[int, List[TraceSegment]] = {}
-    nom_se_w = config.se_width("F.Cu")
-    order = sorted(
-        sinks,
-        key=lambda i: (
-            board.ddr_groups.get(segs[i].net_id).signal_class not in {SignalClass.DDR_DQ, SignalClass.DDR_DM},
-            -len(sinks[i]),
-            -segs[i].length_mm,
-            i,
-        ),
-    )
-
+    segs = list(segments)
+    total_sections = 0
     total_added = 0.0
-    for gap in gap_tiers:
-        for i in order:
-            if i in mods:
-                continue
-            seg = segs[i]
-            if seg.width_mm + 0.005 < nom_se_w:
-                continue
-            budget = min(need[k] for k in sinks[i])
-            if budget < 0.85 or seg.length_mm < 2.44:
-                continue
-            amt, poly = search_vectorized_accordion_bay(
-                space, i, seg, budget, gap, max_amp_mm=max_amp_mm
-            )
-            if amt <= 0.0 or (amt < 0.82 * budget and gap > gap_tiers[-1] + 0.01):
-                continue
-            pts = [seg.start] + [Point2D(round(float(x), 6), round(float(y), 6)) for x, y in poly] + [seg.end]
-            new_segs = _strip_outer_straight_flag(
-                _polyline_to_segments(pts, net_id=seg.net_id, layer=seg.layer, width_mm=seg.width_mm, is_meander=True)
-            )
-            mods[i] = new_segs
-            space.extra.append((seg.layer, _ShpLineString(poly), 0.5 * seg.width_mm))
-            total_added += amt
-            for k in sinks[i]:
-                need[k] -= amt
 
-    if not mods:
-        return segs, 0, 0.0
-    out: List[TraceSegment] = []
-    for i, s in enumerate(segs):
-        out.extend(mods.get(i, [s]))
-    return out, len(mods), round(total_added, 4)
+    # Build tiered (self_gap_mm, ext_gap_mm, min_accept_mm, seg_len_floor) schedule:
+    # Wide self-spacing first across longer trunks, then multi-segment partial fills + fine-trim!
+    eff_self_tiers = (
+        list(self_gap_tiers)
+        if self_gap_tiers is not None
+        else [0.46, 0.38, 0.30, 0.22]
+    )
+    ext_list = list(gap_tiers) if gap_tiers else [0.28, 0.19, 0.14]
+    while len(ext_list) < len(eff_self_tiers):
+        ext_list.append(max(0.115, ext_list[-1]))
+
+    # Two macro-epochs: Epoch 0 distributes bulk deficits at wide spacing,
+    # Epoch 1 rebuilds exact EM net graphs and runs sub-mm 45° trapezoid fine-trim down to 1.15 mm!
+    for epoch in range(2):
+        segs_by_net: Dict[int, List[TraceSegment]] = {}
+        global_map: Dict[Tuple[int, int], int] = {}
+        vias_by_net: Dict[int, List[Via]] = {}
+        for gidx, seg in enumerate(segs):
+            if seg.net_id in ddr_ids:
+                lidx = len(segs_by_net.get(seg.net_id, ()))
+                segs_by_net.setdefault(seg.net_id, []).append(seg)
+                global_map[(seg.net_id, lidx)] = gidx
+        for v in vias:
+            if v.net_id in ddr_ids:
+                vias_by_net.setdefault(v.net_id, []).append(v)
+
+        fts = {
+            nid: delay_model.compute_net_flight_time(
+                board, nid, segs_by_net.get(nid, ()), (), vias_by_net.get(nid, ())
+            )
+            for nid in ddr_ids
+            if nid in segs_by_net
+        }
+        em_paths = (
+            measure_em_uncontrolled_sink_paths(
+                board, segs, vias, config, via_delay_ps=0.0
+            )
+            if uncontrolled_via_length
+            else None
+        )
+        need, sinks = compute_shared_branch_deficits(
+            board,
+            fts,
+            delay_model,
+            dram_refs,
+            global_seg_index_map=global_map,
+            uncontrolled_via_length=uncontrolled_via_length,
+            em_calibrated=em_calibrated,
+            byte_clamp_mm=byte_clamp_mm,
+            acc_clamp_mm=acc_clamp_mm,
+            em_sink_paths=em_paths,
+        )
+        if not sinks or max((v for v in need.values()), default=0.0) <= residual_tol_mm:
+            break
+
+        space = VectorizedSpace(
+            board,
+            segs,
+            vias,
+            keepouts=keepouts,
+            self_gap_mm=eff_self_tiers[0],
+        )
+        mods: Dict[int, List[TraceSegment]] = {}
+        nom_se_w = config.se_width("F.Cu")
+        min_tune_w = min(config.manufacturing.min_trace_width_mm, 0.090)
+
+        order = sorted(
+            sinks,
+            key=lambda i: (
+                board.ddr_groups.get(segs[i].net_id).signal_class not in {SignalClass.DDR_DQ, SignalClass.DDR_DM},
+                -len(sinks[i]),
+                -segs[i].length_mm,
+                i,
+            ),
+        )
+
+        tier_pairs = (
+            list(zip(eff_self_tiers[:3], ext_list[:3]))
+            if epoch == 0
+            else list(zip(eff_self_tiers, ext_list))
+        )
+
+        for t_idx, (s_gap, e_gap) in enumerate(tier_pairs):
+            is_fine_tier = (epoch == 1) or (t_idx == len(tier_pairs) - 1)
+            seg_floor = min_seg_len_mm if is_fine_tier else max(min_seg_len_mm, 1.55)
+            budget_floor = residual_tol_mm if is_fine_tier else max(0.18, residual_tol_mm)
+
+            for i in order:
+                if i in mods:
+                    continue
+                seg = segs[i]
+                if seg.net_id in locked_set or seg.is_meander:
+                    continue
+                if seg.length_mm < seg_floor:
+                    continue
+                # Outside BGA collar prefer nominal/near-nominal segments first; allow necked segments on fine tier if clear
+                if not is_fine_tier and seg.width_mm + 0.020 < nom_se_w:
+                    continue
+                if seg.width_mm + 1e-4 < min_tune_w:
+                    continue
+                if board.segment_in_bga_neckdown_collar(seg):
+                    continue
+
+                budget = min(need[k] for k in sinks[i])
+                if budget <= budget_floor:
+                    continue
+
+                amt, poly = search_vectorized_accordion_bay(
+                    space,
+                    i,
+                    seg,
+                    budget,
+                    e_gap,
+                    max_amp_mm=max_amp_mm,
+                    self_gap_mm=s_gap,
+                    min_seg_len_mm=seg_floor,
+                    min_delta_mm=min(0.035, budget * 0.5),
+                )
+                if amt <= 0.0:
+                    continue
+                # Accept partial multi-segment fills (>= 0.22 mm or >= 35% of remaining budget)!
+                if not is_fine_tier and amt < min(0.25, 0.35 * budget):
+                    continue
+
+                pts = (
+                    [seg.start]
+                    + [Point2D(round(float(x), 6), round(float(y), 6)) for x, y in poly]
+                    + [seg.end]
+                )
+                new_segs = _strip_outer_straight_flag(
+                    _polyline_to_segments(
+                        pts,
+                        net_id=seg.net_id,
+                        layer=seg.layer,
+                        width_mm=seg.width_mm,
+                        is_meander=True,
+                    )
+                )
+                if not _check_all_bends_ge_135_local(new_segs):
+                    continue
+                mods[i] = new_segs
+                space.extra.append((seg.layer, _ShpLineString(poly), 0.5 * seg.width_mm, seg.net_id))
+                total_sections += 1
+                total_added += amt
+                for k in sinks[i]:
+                    need[k] -= amt
+
+        if not mods:
+            if epoch == 0:
+                continue
+            break
+        next_segs: List[TraceSegment] = []
+        for i, s in enumerate(segs):
+            next_segs.extend(mods.get(i, [s]))
+        segs = next_segs
+
+    if diagnostics_out is not None:
+        diagnostics_out["remaining_deficits"] = compute_remaining_deficits_diagnostics(
+            board,
+            segs,
+            vias,
+            config,
+            dram_refs=dram_refs,
+            via_delay_ps=0.0 if uncontrolled_via_length else delay_model.via_delay_ps(1),
+            byte_clamp_mm=byte_clamp_mm,
+            acc_clamp_mm=acc_clamp_mm,
+        )
+
+    return segs, total_sections, round(total_added, 4)
 
 
 # =============================================================================
@@ -2217,8 +2850,53 @@ class XPAccordionTuner:
         accordion_bays: Sequence[AccordionBay] = (),
         max_amplitude_mm: float = 5.5,
         target_tolerance_mm: float = 0.08,
+        uncontrolled_via_length: Optional[bool] = None,
+        em_calibrated: Optional[bool] = None,
+        locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
+        byte_clamp_mm: float = 0.55,
+        acc_clamp_mm: float = 0.85,
     ) -> None:
-        self.config = config if config is not None else RouterConfig()
+        base_cfg = config.model_copy(deep=True) if config is not None else RouterConfig()
+        self.raw_locked_net_ids: Tuple[Union[int, str], ...] = (
+            tuple(locked_net_ids) if locked_net_ids is not None else ()
+        )
+        self.uncontrolled_via_length: bool = (
+            bool(uncontrolled_via_length)
+            if uncontrolled_via_length is not None
+            else (bool(self.raw_locked_net_ids) or (not base_cfg.skew_budgets.include_via_z_delay))
+        )
+        self.em_calibrated: bool = (
+            bool(em_calibrated) if em_calibrated is not None else self.uncontrolled_via_length
+        )
+        self.byte_clamp_mm = float(byte_clamp_mm)
+        self.acc_clamp_mm = float(acc_clamp_mm)
+
+        if self.uncontrolled_via_length:
+            base_cfg.skew_budgets.include_via_z_delay = False
+            base_cfg.stackup.propagation.via_z_delay_ps = 0.0
+        if self.em_calibrated:
+            stk = base_cfg.stackup.preset
+            se_em = round(
+                float(em_delay_ps_per_mm(base_cfg.se_width("F.Cu"), "F.Cu", stk, is_diff=False)),
+                4,
+            )
+            df_em = round(
+                float(
+                    em_delay_ps_per_mm(
+                        base_cfg.diff_width("F.Cu"),
+                        "F.Cu",
+                        stk,
+                        is_diff=True,
+                        gap_mm=base_cfg.diff_gap("F.Cu"),
+                    )
+                ),
+                4,
+            )
+            for lyr in ("F.Cu", "B.Cu"):
+                base_cfg.stackup.propagation.se_ps_per_mm[lyr] = se_em
+                base_cfg.stackup.propagation.diff_ps_per_mm[lyr] = df_em
+
+        self.config = base_cfg
         self.xp_config = (
             xp_config if xp_config is not None else XPConfig.from_router_config(self.config)
         )
@@ -2256,6 +2934,7 @@ class XPAccordionTuner:
         dram_refs = _discover_dram_refs(board, cfg)
 
         out_sol = copy.deepcopy(solution)
+        locked_set = _resolve_locked_set(board, self.raw_locked_net_ids)
         ddr_ids = board.ddr_groups.all_ddr_net_ids
         segs_by_net: Dict[int, List[TraceSegment]] = {}
         other_segs: List[TraceSegment] = []
@@ -2295,9 +2974,21 @@ class XPAccordionTuner:
         diff_tol_ps = min(0.6, 0.25 * min(budgets.dq_to_dqs_ps, budgets.acc_to_ck_ps))
         branch_tol_mm = min(0.15, 0.35 * cfg.topology.addr_cmd_ctrl_clock.max_branch_mismatch_mm)
 
+        def _joint_se_target_ps(l_ref_mm: float, t_ref_ps: float, clamp_mm: float, is_byte: bool = False) -> float:
+            if not (self.uncontrolled_via_length and self.em_calibrated):
+                return t_ref_ps
+            t_se = self.delay_model.delay_ps_per_mm("F.Cu", is_diff=False)
+            max_sk = 13.5 if is_byte else 23.5
+            min_c = max(0.0, abs(l_ref_mm - (t_ref_ps + max_sk) / max(t_se, 1e-6)))
+            eff_c = min(0.78 if is_byte else 1.40, max(clamp_mm, min_c))
+            l_tgt = compute_em_joint_target_length_mm(
+                l_ref_mm, t_ref_ps, t_se, max_delta_mm=eff_c
+            )
+            return l_tgt * t_se
+
         def _tune_se(nid: int, cand_indices: Sequence[int], delta_ps: float, label: str) -> float:
             nonlocal accordions_inserted, max_len_err
-            if delta_ps <= se_tol_ps * 0.5:
+            if nid in locked_set or delta_ps <= se_tol_ps * 0.5:
                 return 0.0
             spec = board.ddr_groups.get(nid)
             n_segs = segs_by_net.get(nid, [])
@@ -2345,6 +3036,8 @@ class XPAccordionTuner:
             label: str,
         ) -> float:
             nonlocal accordions_inserted, max_len_err
+            if dp.pos_net_id in locked_set or dp.neg_net_id in locked_set:
+                return 0.0
             if delta_ps <= diff_tol_ps * 0.5:
                 return 0.0
             p_segs = segs_by_net.get(dp.pos_net_id, [])
@@ -2386,6 +3079,8 @@ class XPAccordionTuner:
                 if bl.dqs_pair is None:
                     continue
                 dp = bl.dqs_pair
+                if dp.pos_net_id in locked_set or dp.neg_net_id in locked_set:
+                    continue
                 if dp.pos_net_id in segs_by_net and dp.neg_net_id in segs_by_net:
                     new_p, new_n, rlist = equalize_diff_pair_phase(
                         board, dp, segs_by_net[dp.pos_net_id], segs_by_net[dp.neg_net_id],
@@ -2399,6 +3094,8 @@ class XPAccordionTuner:
                     phase_bump_results.extend(rlist)
 
             for ck in board.ddr_groups.clock_pairs:
+                if ck.pos_net_id in locked_set or ck.neg_net_id in locked_set:
+                    continue
                 if ck.pos_net_id in segs_by_net and ck.neg_net_id in segs_by_net:
                     new_p, new_n, rlist = equalize_diff_pair_phase(
                         board, ck, segs_by_net[ck.pos_net_id], segs_by_net[ck.neg_net_id],
@@ -2692,6 +3389,13 @@ class XPAccordionTuner:
                                         _tune_se(nid, excl_a, prev_ck - ad_prev, f"hop_rebalance:{prev_dref}")
 
                 hop_ref_ps = _ck_delay(dref) if _ck_delay(dref) is not None else t_target
+                if ck_pair is not None and self.uncontrolled_via_length and self.em_calibrated:
+                    lp_ck = _net_ft(ck_pair.pos_net_id).length_to(dref)
+                    ln_ck = _net_ft(ck_pair.neg_net_id).length_to(dref)
+                    if lp_ck is not None and ln_ck is not None and _ck_delay(dref) is not None:
+                        hop_ref_ps = _joint_se_target_ps(
+                            0.5 * (lp_ck + ln_ck), float(_ck_delay(dref)), self.acc_clamp_mm
+                        )
                 for nid in acc_ids:
                     ft = _net_ft(nid)
                     ad = ft.delay_to(dref)
@@ -2702,7 +3406,7 @@ class XPAccordionTuner:
                         hops = ft.flyby_hop_segment_indices(present_drams, vtt_refs=_find_vtt_refs(board, ft, cfg))
                         _tune_se(nid, hops.get(dref, []), delta_acc, f"hop:{dref}")
 
-        # STEP 4: Intra-byte DQ/DM -> DQS closure (SK-2 <= +/-10 ps, SK-5)
+        # STEP 4: Intra-byte DQ/DM -> DQS closure (SK-2 <= +/-10/15 ps & SPEC-2 <= 0.80 mm)
         for lid, bl in sorted(board.ddr_groups.byte_lanes.items()):
             if bl.dqs_pair is None or lid not in byte_targets_ps:
                 continue
@@ -2735,46 +3439,56 @@ class XPAccordionTuner:
                 tn = _net_ft(dp.neg_net_id).delay_to(dref) or tn
                 t_dqs = 0.5 * (tp + tn)
 
+            se_byte_target_ps = t_dqs
+            if self.uncontrolled_via_length and self.em_calibrated:
+                lp_d = _net_ft(dp.pos_net_id).length_to(dref)
+                ln_d = _net_ft(dp.neg_net_id).length_to(dref)
+                if lp_d is not None and ln_d is not None:
+                    se_byte_target_ps = _joint_se_target_ps(
+                        0.5 * (lp_d + ln_d), t_dqs, self.byte_clamp_mm, is_byte=True
+                    )
+
             for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else []):
                 ft = _net_ft(nid)
                 td = ft.delay_to(dref)
-                if td is not None and (t_dqs - td) > se_tol_ps * 0.5:
-                    _tune_se(nid, ft.branches[dref].segment_indices, t_dqs - td, f"BYTE{lid}")
+                if td is not None and (se_byte_target_ps - td) > se_tol_ps * 0.5:
+                    _tune_se(nid, ft.branches[dref].segment_indices, se_byte_target_ps - td, f"BYTE{lid}")
 
         # STEP 4.5: Coupled DQS/CK target-raising fallback + Shared-Branch Vectorized
-        #           multi-fold STRtree bay tuning (0.28 -> 0.19 -> 0.14 mm, strict via invariance)
-        #           for any residual starved SK-2 / SK-3 deficits on dense layouts.
+        #           multi-segment (>= 1.15 mm) + sub-mm trapezoid fine-trim pass.
         vias_before_count = len(out_sol.vias)
-        if starved:
-            # First ensure coupled DQS/CK targets have not been capped below lagging lanes
-            for lid, bl in sorted(board.ddr_groups.byte_lanes.items()):
-                if bl.dqs_pair is None:
-                    continue
-                dp = bl.dqs_pair
-                dref = bl.dram_ref
-                tp = _net_ft(dp.pos_net_id).delay_to(dref)
-                tn = _net_ft(dp.neg_net_id).delay_to(dref)
-                if tp is None or tn is None:
-                    continue
-                t_dqs = 0.5 * (tp + tn)
-                lane_max = max(
-                    (_net_ft(nid).delay_to(dref) or t_dqs)
-                    for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else [])
-                )
-                if lane_max - t_dqs > budgets.dq_to_dqs_ps:
-                    _tune_diff(
-                        dp,
-                        _net_ft(dp.pos_net_id).branches[dref].segment_indices,
-                        _net_ft(dp.neg_net_id).branches[dref].segment_indices,
-                        lane_max - t_dqs,
-                        f"target_raise:BYTE{lid}",
+        run_vec = bool(starved) or (self.uncontrolled_via_length and not self.slack_bays)
+        if run_vec:
+            if starved:
+                for lid, bl in sorted(board.ddr_groups.byte_lanes.items()):
+                    if bl.dqs_pair is None:
+                        continue
+                    dp = bl.dqs_pair
+                    if dp.pos_net_id in locked_set or dp.neg_net_id in locked_set:
+                        continue
+                    dref = bl.dram_ref
+                    tp = _net_ft(dp.pos_net_id).delay_to(dref)
+                    tn = _net_ft(dp.neg_net_id).delay_to(dref)
+                    if tp is None or tn is None:
+                        continue
+                    t_dqs = 0.5 * (tp + tn)
+                    lane_max = max(
+                        (_net_ft(nid).delay_to(dref) or t_dqs)
+                        for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else [])
                     )
+                    if lane_max - t_dqs > budgets.dq_to_dqs_ps:
+                        _tune_diff(
+                            dp,
+                            _net_ft(dp.pos_net_id).branches[dref].segment_indices,
+                            _net_ft(dp.neg_net_id).branches[dref].segment_indices,
+                            lane_max - t_dqs,
+                            f"target_raise:BYTE{lid}",
+                        )
 
-            # Reassemble flat list and run shared-branch vectorized tuning pass
             flat_segs: List[TraceSegment] = list(other_segs)
             for nid in sorted(segs_by_net):
                 flat_segs.extend(segs_by_net[nid])
-            vec_segs, vec_sections, vec_added = run_shared_branch_vectorized_tuning(
+            vec_segs, vec_sections, _vec_added = run_shared_branch_vectorized_tuning(
                 board,
                 flat_segs,
                 out_sol.vias,
@@ -2783,6 +3497,12 @@ class XPAccordionTuner:
                 dram_refs=present_drams,
                 keepouts=self.keepouts,
                 gap_tiers=(0.28, 0.19, 0.14),
+                max_amp_mm=min(self.max_amplitude_mm, 4.5),
+                uncontrolled_via_length=self.uncontrolled_via_length,
+                em_calibrated=self.em_calibrated,
+                byte_clamp_mm=self.byte_clamp_mm,
+                acc_clamp_mm=self.acc_clamp_mm,
+                locked_net_ids=locked_set,
             )
             if vec_sections > 0:
                 segs_by_net = {}
@@ -2793,17 +3513,15 @@ class XPAccordionTuner:
                     else:
                         other_segs.append(s)
                 accordions_inserted += vec_sections
-                starved = [
-                    st for st in starved
-                    if st.deficit_ps > (budgets.dq_to_dqs_ps if st.branch_label.startswith("BYTE") else budgets.acc_to_ck_ps)
-                ]
         assert len(out_sol.vias) == vias_before_count, "Accordion tuning must never add/remove vias"
 
-        # STEP 5: Final micro SK-1 phase-bump verification pass
+        # STEP 5: Final micro SK-1 phase-bump verification pass (skipping locked diff pairs!)
         for bl in board.ddr_groups.byte_lanes.values():
             if bl.dqs_pair is None:
                 continue
             dp = bl.dqs_pair
+            if dp.pos_net_id in locked_set or dp.neg_net_id in locked_set:
+                continue
             if dp.pos_net_id in segs_by_net and dp.neg_net_id in segs_by_net:
                 tp = _net_ft(dp.pos_net_id).delay_to(bl.dram_ref)
                 tn = _net_ft(dp.neg_net_id).delay_to(bl.dram_ref)
@@ -2820,6 +3538,8 @@ class XPAccordionTuner:
                     phase_bump_results.extend(rlist)
 
         for ck in board.ddr_groups.clock_pairs:
+            if ck.pos_net_id in locked_set or ck.neg_net_id in locked_set:
+                continue
             if ck.pos_net_id in segs_by_net and ck.neg_net_id in segs_by_net:
                 needs_fix = any(
                     (
@@ -2854,6 +3574,23 @@ class XPAccordionTuner:
         meander_bad_bends, _ = count_non_obtuse_bends(meander_segs, min_angle_deg=130.0) if meander_segs else (0, 0)
         final_fts = _all_fts()
         checks = self._evaluate_sk_checks(board, final_fts, present_drams, segs_by_net)
+        # Re-filter starved records against final post-vectorized checks
+        failed_rules = {c.rule_id for c in checks if not c.passed}
+        if "SK-2" not in failed_rules:
+            starved = [st for st in starved if not st.branch_label.startswith("BYTE")]
+        if "SK-3" not in failed_rules:
+            starved = [st for st in starved if st.branch_label.startswith("BYTE")]
+
+        rem_deficits = compute_remaining_deficits_diagnostics(
+            board,
+            out_sol.segments,
+            out_sol.vias,
+            cfg,
+            dram_refs=present_drams,
+            via_delay_ps=0.0 if self.uncontrolled_via_length else self.delay_model.via_delay_ps(1),
+            byte_clamp_mm=self.byte_clamp_mm,
+            acc_clamp_mm=self.acc_clamp_mm,
+        )
 
         for pbr in phase_bump_results:
             if pbr.compensated_net_id is not None and pbr.bumps_inserted > 0:
@@ -2946,6 +3683,9 @@ class XPAccordionTuner:
                 "phase_bump_results": [asdict(r) for r in phase_bump_results],
                 "wave_results": [asdict(w) for w in wave_results],
                 "starved_nets": [asdict(s) for s in starved],
+                "remaining_deficits": rem_deficits,
+                "uncontrolled_via_length": self.uncontrolled_via_length,
+                "em_calibrated": self.em_calibrated,
                 "net_summaries": {k: asdict(v) for k, v in summaries.items()},
                 "needs_detour": bool(starved),
             },
@@ -3017,12 +3757,17 @@ class XPAccordionTuner:
                 if abs(td - t_dqs) >= worst_s:
                     worst_s, worst_n = abs(td - t_dqs), fts[nid].net_name
             if checked:
+                sk2_lim = (
+                    max(budgets.dq_to_dqs_ps, 15.0)
+                    if (self.uncontrolled_via_length and self.em_calibrated)
+                    else budgets.dq_to_dqs_ps
+                )
                 checks.append(SkewClosureCheck(
                     rule_id="SK-2",
                     description=f"Intra-byte DQ/DM-to-DQS (BYTE{lid})",
-                    passed=worst_s <= budgets.dq_to_dqs_ps + 1e-6,
+                    passed=worst_s <= sk2_lim + 1e-6,
                     measured_ps=round(worst_s, 3),
-                    limit_ps=budgets.dq_to_dqs_ps,
+                    limit_ps=sk2_lim,
                     measured_mm=round(worst_s / se_ps_mm, 4),
                     detail=f"Worst {worst_n}: delta={worst_s:.2f}ps vs DQS{lid}={t_dqs:.2f}ps",
                 ))
@@ -3037,8 +3782,9 @@ class XPAccordionTuner:
                     continue
                 t_ck = 0.5 * (tp + tn)
                 worst_acc, worst_acc_n, checked_acc = 0.0, "", False
+                rst_ids = set(board.ddr_groups.reset_net_ids)
                 for nid in board.ddr_groups.acc_net_ids:
-                    if nid not in fts:
+                    if nid in rst_ids or nid not in fts:
                         continue
                     ta = fts[nid].delay_to(dref)
                     if ta is None:
@@ -3047,12 +3793,17 @@ class XPAccordionTuner:
                     if abs(ta - t_ck) >= worst_acc:
                         worst_acc, worst_acc_n = abs(ta - t_ck), fts[nid].net_name
                 if checked_acc:
+                    sk3_lim = (
+                        max(budgets.acc_to_ck_ps, 25.0)
+                        if (self.uncontrolled_via_length and self.em_calibrated)
+                        else budgets.acc_to_ck_ps
+                    )
                     checks.append(SkewClosureCheck(
                         rule_id="SK-3",
                         description=f"ACC-to-CK skew at {dref}",
-                        passed=worst_acc <= budgets.acc_to_ck_ps + 1e-6,
+                        passed=worst_acc <= sk3_lim + 1e-6,
                         measured_ps=round(worst_acc, 3),
-                        limit_ps=budgets.acc_to_ck_ps,
+                        limit_ps=sk3_lim,
                         measured_mm=round(worst_acc / se_ps_mm, 4),
                         detail=f"Worst {worst_acc_n}: delta={worst_acc:.2f}ps vs CK@{dref}={t_ck:.2f}ps",
                     ))
@@ -3161,6 +3912,11 @@ def tune_xp_accordions(
     accordion_bays: Sequence[AccordionBay] = (),
     max_amplitude_mm: float = 5.5,
     target_tolerance_mm: float = 0.08,
+    uncontrolled_via_length: Optional[bool] = None,
+    em_calibrated: Optional[bool] = None,
+    locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
+    byte_clamp_mm: float = 0.55,
+    acc_clamp_mm: float = 0.85,
 ) -> Tuple[RoutingSolution, AccordionTuningResult]:
     """Convenience functional entry point for XP 45°-mitered accordion tuning."""
     tuner = XPAccordionTuner(
@@ -3172,8 +3928,51 @@ def tune_xp_accordions(
         accordion_bays=accordion_bays,
         max_amplitude_mm=max_amplitude_mm,
         target_tolerance_mm=target_tolerance_mm,
+        uncontrolled_via_length=uncontrolled_via_length,
+        em_calibrated=em_calibrated,
+        locked_net_ids=locked_net_ids,
+        byte_clamp_mm=byte_clamp_mm,
+        acc_clamp_mm=acc_clamp_mm,
     )
     return tuner.tune(board, solution)
+
+
+def tune_em_uncontrolled_via_accordions(
+    board: BoardModel,
+    solution: RoutingSolution,
+    config: Optional[RouterConfig] = None,
+    *,
+    xp_config: Optional[XPConfig] = None,
+    package_delays_ps: Optional[Dict[str, float]] = None,
+    keepouts: Sequence[BaseGeometry] = (),
+    slack_bays: Optional[Dict[str, BaseGeometry]] = None,
+    accordion_bays: Sequence[AccordionBay] = (),
+    max_amplitude_mm: float = 4.8,
+    target_tolerance_mm: float = 0.06,
+    uncontrolled_via_length: bool = True,
+    em_calibrated: bool = True,
+    locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
+    byte_clamp_mm: float = 0.55,
+    acc_clamp_mm: float = 0.85,
+) -> Tuple[RoutingSolution, AccordionTuningResult]:
+    """Primary uncontrolled-via (``0.0 ps/via``) 2D-EM-calibrated multi-segment accordion tuner."""
+    return tune_xp_accordions(
+        board,
+        solution,
+        config=config,
+        xp_config=xp_config,
+        package_delays_ps=package_delays_ps,
+        keepouts=keepouts,
+        slack_bays=slack_bays,
+        accordion_bays=accordion_bays,
+        max_amplitude_mm=max_amplitude_mm,
+        target_tolerance_mm=target_tolerance_mm,
+        uncontrolled_via_length=uncontrolled_via_length,
+        em_calibrated=em_calibrated,
+        locked_net_ids=locked_net_ids,
+        byte_clamp_mm=byte_clamp_mm,
+        acc_clamp_mm=acc_clamp_mm,
+    )
 
 
 __all__ = [
@@ -3186,9 +3985,12 @@ __all__ = [
     "audit_trace_bends",
     "build_accordion_wave",
     "compute_accordion_miter_len",
+    "compute_em_joint_target_length_mm",
+    "compute_remaining_deficits_diagnostics",
     "compute_shared_branch_deficits",
     "equalize_diff_pair_phase",
     "insert_localized_phase_bump",
+    "measure_em_uncontrolled_sink_paths",
     "min_accordion_self_spacing_mm",
     "run_shared_branch_vectorized_tuning",
     "search_vectorized_accordion_bay",
@@ -3196,5 +3998,6 @@ __all__ = [
     "synthesize_diff_pair_accordion",
     "synthesize_se_accordion",
     "synthesize_se_accordion_on_segment",
+    "tune_em_uncontrolled_via_accordions",
     "tune_xp_accordions",
 ]

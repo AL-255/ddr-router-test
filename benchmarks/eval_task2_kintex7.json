@@ -767,7 +767,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 83.1,
+        "middle_channel_vacancy_pct": 54.68,
+        "inter_dram_compressible_mm": 18.28,
+        "ctrl_dram_compressible_mm": 4.82,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -1753,7 +1758,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 83.85,
+        "middle_channel_vacancy_pct": 50.57,
+        "inter_dram_compressible_mm": 19.74,
+        "ctrl_dram_compressible_mm": 6.84,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -2651,7 +2661,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 83.4,
+        "middle_channel_vacancy_pct": 53.62,
+        "inter_dram_compressible_mm": 17.13,
+        "ctrl_dram_compressible_mm": 4.03,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -3585,7 +3600,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 83.85,
+        "middle_channel_vacancy_pct": 44.27,
+        "inter_dram_compressible_mm": 18.63,
+        "ctrl_dram_compressible_mm": 6.63,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -4403,7 +4423,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 83.86,
+        "middle_channel_vacancy_pct": 46.08,
+        "inter_dram_compressible_mm": 15.87,
+        "ctrl_dram_compressible_mm": 3.8,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -5121,7 +5146,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 84.08,
+        "middle_channel_vacancy_pct": 47.99,
+        "inter_dram_compressible_mm": 21.06,
+        "ctrl_dram_compressible_mm": 2.79,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -5883,7 +5913,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 82.69,
+        "middle_channel_vacancy_pct": 52.69,
+        "inter_dram_compressible_mm": 21.49,
+        "ctrl_dram_compressible_mm": 5.78,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -6733,7 +6768,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 83.16,
+        "middle_channel_vacancy_pct": 47.05,
+        "inter_dram_compressible_mm": 18.22,
+        "ctrl_dram_compressible_mm": 3.79,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -7655,7 +7695,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 83.0,
+        "middle_channel_vacancy_pct": 45.57,
+        "inter_dram_compressible_mm": 14.79,
+        "ctrl_dram_compressible_mm": 0.66,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -8425,7 +8470,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 80.45,
+        "middle_channel_vacancy_pct": 42.1,
+        "inter_dram_compressible_mm": 8.47,
+        "ctrl_dram_compressible_mm": 0.8,
+        "channel_vacancy_verdict": "HIGH_VACANCY_COMPRESSIBLE"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -9203,7 +9253,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 78.32,
+        "middle_channel_vacancy_pct": 39.0,
+        "inter_dram_compressible_mm": 2.59,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "MODERATE_SLACK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -9881,7 +9936,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 77.22,
+        "middle_channel_vacancy_pct": 33.32,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -10559,7 +10619,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 75.2,
+        "middle_channel_vacancy_pct": 33.32,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -11289,7 +11354,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 76.25,
+        "middle_channel_vacancy_pct": 24.81,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -12019,7 +12089,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 73.97,
+        "middle_channel_vacancy_pct": 24.81,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -12717,7 +12792,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 73.96,
+        "middle_channel_vacancy_pct": 25.59,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -13415,7 +13495,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 71.35,
+        "middle_channel_vacancy_pct": 25.59,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -14121,7 +14206,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 71.67,
+        "middle_channel_vacancy_pct": 24.45,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -14815,7 +14905,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 72.13,
+        "middle_channel_vacancy_pct": 25.0,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -15601,7 +15696,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 70.49,
+        "middle_channel_vacancy_pct": 26.51,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,
@@ -16379,7 +16479,12 @@
               ]
             ]
           ]
-        }
+        },
+        "mean_routable_vacancy_pct": 70.92,
+        "middle_channel_vacancy_pct": 26.65,
+        "inter_dram_compressible_mm": 0.0,
+        "ctrl_dram_compressible_mm": 0.0,
+        "channel_vacancy_verdict": "CONGESTED_BOTTLENECK"
       },
       "routing_quality": {
         "drc_ran": true,

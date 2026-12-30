@@ -192,6 +192,11 @@ class RoutingDensityMetrics:
     aabb_outline: OutlinePolygon
     hull_outline: OutlinePolygon
     alpha_outline: OutlinePolygon
+    mean_routable_vacancy_pct: float = 0.0
+    middle_channel_vacancy_pct: float = 0.0
+    inter_dram_compressible_mm: float = 0.0
+    ctrl_dram_compressible_mm: float = 0.0
+    channel_vacancy_verdict: str = ""
 
     def to_dict(self, include_rings: bool = True) -> Dict[str, Any]:
         d = asdict(self)

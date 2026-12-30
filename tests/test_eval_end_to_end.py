@@ -51,16 +51,16 @@ def _snapshot_readonly_catalog_dirs() -> Dict[str, Tuple[int, int]]:
     return snap
 
 
-def test_catalog_discovers_all_41_boards_and_resolves_pro_paths() -> None:
+def test_catalog_discovers_all_46_boards_and_resolves_pro_paths() -> None:
     all_specs = list_boards("all")
     t1_specs = list_boards("zynq7020")
     t2_specs = list_boards("kintex7")
 
-    assert len(t1_specs) == 20
+    assert len(t1_specs) == 25
     assert len(t2_specs) == 21
-    assert len(all_specs) == 41
-    assert len({s.board_id for s in all_specs}) == 41
-    assert len({s.pcb_path for s in all_specs}) == 41
+    assert len(all_specs) == 46
+    assert len({s.board_id for s in all_specs}) == 46
+    assert len({s.pcb_path for s in all_specs}) == 46
 
     for sp in all_specs:
         assert sp.pcb_file.is_file(), f"Missing PCB file for {sp.board_id}: {sp.pcb_path}"
@@ -70,11 +70,13 @@ def test_catalog_discovers_all_41_boards_and_resolves_pro_paths() -> None:
         if "baseline_codex" in sp.pcb_path.lower():
             assert sp.readonly is True, f"baseline_codex board must be readonly: {sp.board_id}"
 
-    # Verify lookup by board_id and by path
+    # Verify lookup by board_id and by path (including new compact Zynq-7020 boards)
     sp_by_id = get_board("zynq_xp_flyby")
     sp_by_path = get_board(sp_by_id.pcb_path)
     assert sp_by_id == sp_by_path
-    assert len(build_catalog()) == 41
+    sp_compact = get_board("zynq_xp_compact_46x45_t_topology")
+    assert sp_compact.tier == "xp_compact"
+    assert len(build_catalog()) == 46
 
 
 def test_end_to_end_evaluate_boards_json_csv_pareto_and_plots(tmp_path: Path) -> None:
@@ -166,14 +168,16 @@ def test_end_to_end_evaluate_boards_json_csv_pareto_and_plots(tmp_path: Path) ->
     assert "rq_sk1_worst_diff_pair_mm" in rows[0]
     assert "rq_meets_jedec_ddr3l_1066_window" in rows[0]
 
-    # 3. Generate all 4 dark-theme visualizations & verify dark background + valid dimensions
+    # 3. Generate all 6 board-driven dark-theme visualizations & verify dark background + dimensions
     plots_dir = tmp_path / "eval_plots"
     plot_map = generate_evaluation_plots(results, plots_dir, dpi=130)
     expected_keys = {
         "task1_zynq7020_dashboard",
+        "task1_zynq7020_pareto_push",
         "task2_kintex7_dashboard",
         "task2_density_vs_em_pareto",
         "routing_area_outlines_gallery",
+        "routing_channel_heatmap_gallery",
     }
     assert set(plot_map.keys()) == expected_keys
     for key, png_path in plot_map.items():
@@ -272,7 +276,7 @@ def test_cli_evaluate_subcommand_help_and_single_board_no_drc(tmp_path: Path) ->
 
 
 def test_persisted_benchmark_datasets_and_plots_consistency_if_present() -> None:
-    """When full 41-board benchmark outputs exist, lock 1:1 parity, monotonicity, and PNGs."""
+    """When full 46-board benchmark outputs exist, lock 1:1 parity, monotonicity, EM, and 7 PNGs."""
     bench = REPO_ROOT / "benchmarks"
     merged_json = bench / "evaluation_results.json"
     merged_csv = bench / "evaluation_results.csv"
@@ -285,9 +289,9 @@ def test_persisted_benchmark_datasets_and_plots_consistency_if_present() -> None
     t1 = load_evaluation_json(t1_json)
     t2 = load_evaluation_json(t2_json)
     all_res = load_evaluation_json(merged_json)
-    assert len(t1) == 20
+    assert len(t1) == 25
     assert len(t2) == 21
-    assert len(all_res) == 41
+    assert len(all_res) == 46
 
     by_id = {r.spec.board_id: r for r in all_res}
     for sub in (*t1, *t2):
@@ -299,11 +303,40 @@ def test_persisted_benchmark_datasets_and_plots_consistency_if_present() -> None
     # CSV 1:1 parity
     with merged_csv.open("r", encoding="utf-8", newline="") as fh:
         csv_rows = list(csv.DictReader(fh))
-    assert len(csv_rows) == 41
+    assert len(csv_rows) == 46
     for row in csv_rows:
         bid = row["board_id"]
         assert bid in by_id
         assert abs(float(row["composite_score_100"]) - by_id[bid].composite_score_100) < 1e-2
+
+    # Upgraded 3313 Zynq-7020 XP + Compact boards: 0/0 dual DRC, SPEC-1=0.00mm/0v, Byte Δv=0, >=93% 2D-EM Z0, >70.930 composite
+    upgraded_z7_3313 = [
+        r
+        for r in t1
+        if r.spec.tier in ("xp", "xp_compact") and r.spec.stackup == "JLC04161H-3313"
+    ]
+    assert len(upgraded_z7_3313) == 10
+    for r in upgraded_z7_3313:
+        rq = r.routing_quality
+        em = r.em_crosstalk_impedance
+        assert rq.drc_clean and rq.drc_errors == 0 and rq.drc_unconnected == 0
+        assert rq.drc_as_saved_errors == 0 and rq.drc_as_saved_unconnected == 0
+        assert rq.sk1_mem_spec_pass and rq.sk1_worst_diff_pair_mm <= 0.25 and rq.sk1_worst_via_diff == 0
+        assert rq.sk2_worst_via_diff == 0 and rq.sk2_max_byte_vias <= 2
+        assert rq.acc_ck_max_path_vias <= 4
+        assert rq.wl_ug933_strict_pass is True
+        assert em.overall_impedance_within_10pct_pct >= 93.0
+        assert em.se_within_10pct_length_pct >= 93.0
+        assert em.diff_within_10pct_length_pct >= 93.0
+        assert r.composite_score_100 > 70.930
+
+    # Zynq-7020 compact placement density monotonicity: 43x43 > 45x43 > 46x45 > 52x50 > 72x64
+    z_43 = by_id["zynq_xp_compact_43x43_flyby"].placement_density.board_placement_density_pct
+    z_45 = by_id["zynq_xp_compact_45x43_flyby"].placement_density.board_placement_density_pct
+    z_46 = by_id["zynq_xp_compact_46x45_flyby"].placement_density.board_placement_density_pct
+    z_52 = by_id["zynq_xp_compact_52x50_flyby"].placement_density.board_placement_density_pct
+    z_72 = by_id["zynq_xp_flyby"].placement_density.board_placement_density_pct
+    assert z_43 > z_45 > z_46 > z_52 > z_72
 
     # Kintex-7 compact placement density monotonicity: 58x55 > 72x64 > 80x68 > 108x80
     d_58 = by_id["kintex7_compact_58x55_routed"].placement_density.board_placement_density_pct
@@ -312,14 +345,16 @@ def test_persisted_benchmark_datasets_and_plots_consistency_if_present() -> None
     d_108 = by_id["kintex7_xp_flyby"].placement_density.board_placement_density_pct
     assert d_58 > d_72 > d_80 > d_108
 
-    # All 5 required dark-theme PNG figures exist and decode cleanly
+    # All 7 required dark-theme PNG figures exist and decode cleanly
     plots_dir = bench / "eval_plots"
     for fname in (
         "em_cross_section_fields.png",
         "task1_zynq7020_dashboard.png",
+        "task1_zynq7020_pareto_push.png",
         "task2_kintex7_dashboard.png",
         "task2_density_vs_em_pareto.png",
         "routing_area_outlines_gallery.png",
+        "routing_channel_heatmap_gallery.png",
     ):
         fpath = plots_dir / fname
         assert fpath.is_file() and fpath.stat().st_size > 30_000, f"Missing plot: {fpath}"

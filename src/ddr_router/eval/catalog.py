@@ -1,4 +1,4 @@
-"""Board catalog discovering all 41 routed DDR3/DDR3L PCBs across Task 1 & Task 2."""
+"""Board catalog discovering all 46 routed DDR3/DDR3L PCBs across Task 1 & Task 2."""
 
 from __future__ import annotations
 
@@ -84,12 +84,12 @@ def _make_spec(
 
 
 def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSpec, ...]:
-    """Build and validate the complete 41-board evaluation catalog (20 Zynq + 21 Kintex-7)."""
+    """Build and validate the complete 46-board evaluation catalog (25 Zynq + 21 Kintex-7)."""
     root = Path(repo_root).resolve() if repo_root is not None else _DEFAULT_REPO_ROOT
     specs: List[BoardSpec] = []
 
     # =========================================================================
-    # Task 1: zynq7020 (20 routed boards, 71 HS DDR nets, 125 U1->sink paths)
+    # Task 1: zynq7020 (25 routed boards, 71 HS DDR nets, 125 U1->sink paths)
     # =========================================================================
 
     # 1. Manual reference baseline (1)
@@ -210,6 +210,54 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
                 topology=topo,
                 stackup=stackup,
                 rel_pcb=f"examples/zynq7020_ddr3_routed_{suffix}.kicad_pcb",
+                readonly=False,
+                notes=note,
+            )
+        )
+
+    # 3b. Hybrid XP compact Zynq-7020 suite (5, JLC04161H-3313)
+    xp_t1_compact: Sequence[Tuple[str, str, TopologyMode, str]] = (
+        (
+            "zynq_xp_compact_52x50_flyby",
+            "zynq7020_52x50_routed_flyby.kicad_pcb",
+            "fly_by",
+            "Compact Zynq-7020 52x50mm (-43.6% area) Elastic 5-Pillar + coupled diff-backbone fly-by (3313)",
+        ),
+        (
+            "zynq_xp_compact_46x45_flyby",
+            "zynq7020_46x45_routed_flyby.kicad_pcb",
+            "fly_by",
+            "Compact Zynq-7020 46x45mm (-55.1% area) Elastic 5-Pillar + coupled diff-backbone fly-by (3313)",
+        ),
+        (
+            "zynq_xp_compact_46x45_t_topology",
+            "zynq7020_46x45_routed_t_topology.kicad_pcb",
+            "t_topology",
+            "Compact Zynq-7020 46x45mm (-55.1% area) Elastic 5-Pillar + coupled diff-backbone T-topology (3313)",
+        ),
+        (
+            "zynq_xp_compact_45x43_flyby",
+            "zynq7020_45x43_routed_flyby.kicad_pcb",
+            "fly_by",
+            "Compact Zynq-7020 45x43mm (-58.0% area) Elastic 5-Pillar + coupled diff-backbone fly-by (3313)",
+        ),
+        (
+            "zynq_xp_compact_43x43_flyby",
+            "zynq7020_43x43_routed_flyby.kicad_pcb",
+            "fly_by",
+            "Ultra-compact Zynq-7020 43x43mm (-59.9% area, C2C=20.0mm heatmap limit) Elastic 5-Pillar fly-by (3313)",
+        ),
+    )
+    for bid, fname, topo, note in xp_t1_compact:
+        specs.append(
+            _make_spec(
+                root=root,
+                board_id=bid,
+                task="zynq7020",
+                tier="xp_compact",
+                topology=topo,
+                stackup="JLC04161H-3313",
+                rel_pcb=f"examples/compact_zynq7020/{fname}",
                 readonly=False,
                 notes=note,
             )
@@ -419,7 +467,7 @@ def get_board(
     """Lookup a catalog ``BoardSpec`` by ``board_id`` or PCB filesystem path.
 
     If ``board_id_or_path`` points to an arbitrary on-disk ``.kicad_pcb`` not in the
-    41-board catalog, constructs an ad-hoc ``BoardSpec`` automatically.
+    46-board catalog, constructs an ad-hoc ``BoardSpec`` automatically.
     """
     catalog = build_catalog(repo_root=repo_root)
     by_id: Dict[str, BoardSpec] = {sp.board_id: sp for sp in catalog}
@@ -463,7 +511,7 @@ def get_board(
         )
 
     raise KeyError(
-        f"Board {board_id_or_path!r} not found in 41-board catalog or on disk."
+        f"Board {board_id_or_path!r} not found in 46-board catalog or on disk."
     )
 
 

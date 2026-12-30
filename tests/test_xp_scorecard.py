@@ -70,7 +70,7 @@ def test_scorecard_evaluates_baseline_and_writes_md_json(tmp_path: Path) -> None
 
     assert out_md.exists() and out_json.exists()
     md_text = out_md.read_text(encoding="utf-8")
-    assert "# XP DDR3L Benchmark Scorecard (6-Tier Comparison)" in md_text
+    assert "# XP DDR3L Benchmark Scorecard (7-Tier Comparison)" in md_text
     assert "| Tier | Board | Profile |" in md_text
     assert "`baseline`" in md_text
     assert "SK-1..SK-9" in md_text

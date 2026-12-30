@@ -569,6 +569,29 @@ def evaluate_routing_density(
         octile_detour_ratio=octile_detour,
     )
 
+    mean_vac = 0.0
+    mid_vac = 0.0
+    inter_comp = 0.0
+    ctrl_comp = 0.0
+    vac_verdict = ""
+    try:
+        from .channel_heatmap import analyze_board_channel_heatmap
+
+        if spec is not None:
+            hm_stackup = spec.stackup
+        elif "7628" in str(pcb_path).lower():
+            hm_stackup = "JLC04161H-7628"
+        else:
+            hm_stackup = "JLC04161H-3313"
+        hm = analyze_board_channel_heatmap(mdl, stackup=hm_stackup)
+        mean_vac = round(float(hm.mean_routable_vacancy_pct), 3)
+        mid_vac = round(float(hm.middle_channel_vacancy_pct), 3)
+        inter_comp = round(float(hm.inter_dram_compressible_mm), 3)
+        ctrl_comp = round(float(hm.ctrl_dram_compressible_mm), 3)
+        vac_verdict = str(hm.channel_vacancy_verdict)
+    except Exception:
+        pass
+
     return RoutingDensityMetrics(
         hs_net_count=len(hs_net_ids),
         board_area_mm2=round(board_area_mm2, 4),
@@ -600,6 +623,11 @@ def evaluate_routing_density(
         aabb_outline=aabb_outline,
         hull_outline=hull_outline,
         alpha_outline=alpha_outline,
+        mean_routable_vacancy_pct=mean_vac,
+        middle_channel_vacancy_pct=mid_vac,
+        inter_dram_compressible_mm=inter_comp,
+        ctrl_dram_compressible_mm=ctrl_comp,
+        channel_vacancy_verdict=vac_verdict,
     )
 
 

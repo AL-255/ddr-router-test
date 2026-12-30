@@ -1,19 +1,17 @@
 """Generalized N-DRAM post-routing optimizer, plane-fill persister, and dual-DRC gate.
 
-Assimilates the proven geometric finishing stages from ``baseline_codex`` (read-only):
-  - ``prune_and_merge_barrels``     (from ``finish.py``): collapse near-coincident breakout
-    via barrels (< 0.5 mm) and extract exact ``U1 -> pad`` Dijkstra shortest-path trees.
-  - ``maximize_safe_trace_widths``  (from ``finish.py``): 3-round vectorized ``STRtree``
-    width restoration to full ``0.140 mm`` SE / ``0.120 mm`` diff outside BGA collars.
-  - ``lp_channel_spread_and_pretune`` (from ``spread.py``): sparse HiGHS LP continuous
-    parallel track spreading targeting ``3W/4W/5W`` + generalized ``U2..U5`` timing
-    deficit pre-tuning (``perp == 0``, fixed pads & vias, locked coupled ``CK/DQS`` rails).
-  - ``save_filled_planes``          (from ``board.py``): idempotently persist KiCad 10
-    refilled ``(filled_polygon ...)`` + ``(filled_areas_thickness no)`` inner planes
-    while preserving numeric net IDs.
-  - ``require_connected_dual_drc``  (from ``measure.py``): strict dual-DRC gate verifying
-    ``0`` errors and ``0`` opens BOTH ``as-saved`` and ``--refill-zones``, plus ``100%``
-    reconstructible ``U1 -> sink`` paths (``125/125`` on Zynq-7020, ``223/223`` on ``7K325T``).
+Upgrades for uncontrolled-via (``0.0 mm / 0.0 ps`` per via) 2D-EM calibration & impedance:
+  - ``prune_and_merge_barrels``     : preserves intentional ``2``-via ``data()`` stitches
+    (``preserve_data_vias=True``) and leaves continuous-mm ``locked_net_ids`` untouched.
+  - ``maximize_safe_trace_widths``  : fine ``0.005 mm`` width ladder (``0.0025 mm`` radius step:
+    ``0.140, 0.135, 0.130, 0.125, ...`` on ``3313`` catching ``0.130-0.140 mm = 52.9-54.6 Ohm IN_10%``,
+    and ``0.340, 0.335, 0.330, ..., 0.300`` on ``7628`` catching ``0.300-0.340 mm = 51.0-54.3 Ohm IN_10%``),
+    keeping ``locked_net_ids`` untouched.
+  - ``lp_channel_spread_and_pretune``: ``via_delay_ps = 0.0`` + 2D-EM ``em_delay_ps_per_mm``
+    joint target clamping, plus ``lock_meanders=True`` + ``reach_mm=1.35`` post-accordion
+    isometric crosstalk spreading conserving tuned lengths while keeping ``locked_net_ids`` fixed.
+  - ``save_filled_planes``          : idempotently persist KiCad 10 refilled inner planes.
+  - ``require_connected_dual_drc``  : strict dual-DRC gate (``0/0`` as-saved & refilled + ``100%`` paths).
 """
 
 from __future__ import annotations
@@ -26,16 +24,18 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from math import hypot
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import networkx as nx
 import numpy as np
 from scipy.optimize import linprog
 from scipy.sparse import coo_matrix
-from shapely import STRtree, distance, get_coordinates, shortest_line
-from shapely.geometry import LineString, Point
+from shapely import STRtree, affinity, distance, get_coordinates, shortest_line
+from shapely.geometry import LineString, Point, box
+from shapely.geometry.base import BaseGeometry
 
 from ..config.schema import RouterConfig
+from ..eval.em_solver import em_delay_ps_per_mm
 from ..io.kicad_reader import read_kicad_pcb
 from ..io.sexp_codec import dumps_sexp, find_all_children, find_child, loads_sexp
 from ..model.board import BoardModel
@@ -53,7 +53,7 @@ PathMap = Mapping[Union[int, str], Sequence[Sequence[Any]]]
 
 
 # ---------------------------------------------------------------------------
-# Helpers: Net ID / Name Resolution & BGA / DRAM Discovery
+# Helpers: Net ID / Name Resolution, Exact Pads, & EM Joint Target Clamping
 # ---------------------------------------------------------------------------
 
 
@@ -66,6 +66,22 @@ def _resolve_net_id(board: BoardModel, key: Union[int, str]) -> int:
     if prefixed in board.net_name_to_id:
         return board.net_name_to_id[prefixed]
     raise KeyError(f"Cannot resolve net key {key!r} on board")
+
+
+def _resolve_locked_set(
+    board: BoardModel,
+    locked_net_ids: Optional[Iterable[Union[int, str]]],
+) -> Set[int]:
+    if not locked_net_ids:
+        return set()
+    out: Set[int] = set()
+    for item in locked_net_ids:
+        try:
+            out.add(_resolve_net_id(board, item))
+        except KeyError:
+            if isinstance(item, int):
+                out.add(item)
+    return out
 
 
 def _net_name(board: BoardModel, net_id: int) -> str:
@@ -110,8 +126,19 @@ def _discover_controller_and_drams(board: BoardModel) -> Tuple[str, List[str]]:
 def _pad_radius_mm(board: BoardModel, fp_ref: str, pad_size_mm: Tuple[float, float]) -> float:
     if fp_ref in board.bgas:
         return 0.5 * float(pad_size_mm[0])
-    # Conservative bounding radius for 0402 rounded-rect lands (matching baseline_codex)
     return 0.41
+
+
+def _pad_exact_geometry(pad: Any, fp_ref: str, board: BoardModel) -> Tuple[BaseGeometry, float]:
+    """Return ``(geometry, extra_radius_mm)`` for exact rotated SMD/BGA pad clearance queries."""
+    w, h = float(pad.size_mm[0]), float(pad.size_mm[1])
+    if fp_ref in board.bgas or getattr(pad, "shape", "circle") == "circle" or (abs(w - h) < 1e-4 and w <= 0.46):
+        return Point(pad.pos.x, pad.pos.y), 0.5 * min(w, h)
+    rect = box(-0.5 * w, -0.5 * h, 0.5 * w, 0.5 * h)
+    rot = float(getattr(pad, "rotation_deg", 0.0) or 0.0)
+    if abs(rot) > 1e-4:
+        rect = affinity.rotate(rect, -rot, origin=(0.0, 0.0))
+    return affinity.translate(rect, xoff=pad.pos.x, yoff=pad.pos.y), 0.0
 
 
 def _in_bga_collar(board: BoardModel, pt: Point2D, margin_mm: float = 0.5) -> bool:
@@ -134,6 +161,22 @@ def _in_bga_collar(board: BoardModel, pt: Point2D, margin_mm: float = 0.5) -> bo
     return False
 
 
+def compute_em_joint_target_length_mm(
+    l_ref_mm: float,
+    t_ref_ps: float,
+    t_pd_se_em: float,
+    *,
+    max_delta_mm: float = 0.85,
+) -> float:
+    """Compute 2D-EM joint target SE trace length closing BOTH ``SPEC-* (mm)`` and ``SK-* (ps)``.
+
+    Formula:
+        ``L_target = clamp(T_ref / t_pd_se_em, L_ref - max_delta_mm, L_ref + max_delta_mm)``
+    """
+    l_delay = float(t_ref_ps) / max(float(t_pd_se_em), 1e-6)
+    return max(float(l_ref_mm) - max_delta_mm, min(float(l_ref_mm) + max_delta_mm, l_delay))
+
+
 # ---------------------------------------------------------------------------
 # 1. Breakout Barrel Merging & Shortest-Path Tree Pruning
 # ---------------------------------------------------------------------------
@@ -152,33 +195,47 @@ def _merge_colinear_segments(
     segments: Sequence[TraceSegment],
     board: BoardModel,
     vias: Sequence[Via],
+    *,
+    locked_net_ids: Optional[Set[int]] = None,
 ) -> List[TraceSegment]:
-    """Merge consecutive colinear degree-2 same-layer, same-width segments."""
+    """Merge consecutive colinear degree-2 same-layer, same-width segments (skipping locked nets)."""
     if not segments:
         return []
+    locked = locked_net_ids or set()
     degree: Dict[Tuple[int, str, Tuple[float, float]], int] = defaultdict(int)
     for s in segments:
+        if s.net_id in locked:
+            continue
         pa = (round(s.start.x, 4), round(s.start.y, 4))
         pb = (round(s.end.x, 4), round(s.end.y, 4))
         degree[(s.net_id, s.layer, pa)] += 1
         degree[(s.net_id, s.layer, pb)] += 1
     for fp in board.footprints.values():
         for pad in fp.pads:
+            if pad.net_id in locked:
+                continue
             p = (round(pad.pos.x, 4), round(pad.pos.y, 4))
             degree[(pad.net_id, fp.layer, p)] += 3
     for v in vias:
+        if v.net_id in locked:
+            continue
         vp = (round(v.pos.x, 4), round(v.pos.y, 4))
         for lyr in v.layers:
             degree[(v.net_id, lyr, vp)] += 1
 
     out: List[TraceSegment] = []
     for s in segments:
+        if s.net_id in locked:
+            out.append(s)
+            continue
         pa = (round(s.start.x, 4), round(s.start.y, 4))
         if (
             out
+            and out[-1].net_id not in locked
             and degree[(s.net_id, s.layer, pa)] == 2
             and out[-1].net_id == s.net_id
             and out[-1].layer == s.layer
+            and out[-1].is_meander == s.is_meander
             and abs(out[-1].width_mm - s.width_mm) <= 1e-6
             and (round(out[-1].end.x, 4), round(out[-1].end.y, 4)) == pa
         ):
@@ -186,17 +243,63 @@ def _merge_colinear_segments(
             a = s.start
             b = s.end
             cross = abs((b.x - a.x) * (a.y - p.y) - (b.y - a.y) * (a.x - p.x))
-            if cross < 1e-6:
+            dot = (a.x - p.x) * (b.x - a.x) + (a.y - p.y) * (b.y - a.y)
+            if cross < 1e-6 and dot >= 0.0:
                 out[-1] = TraceSegment(
                     net_id=s.net_id,
                     layer=s.layer,
                     start=p,
                     end=b,
                     width_mm=s.width_mm,
+                    is_neckdown=out[-1].is_neckdown or s.is_neckdown,
+                    is_meander=s.is_meander,
                 )
                 continue
         out.append(s)
     return out
+
+
+def _shortest_path_exact_jumps(
+    g: nx.Graph,
+    src_node: GridCoord,
+    dst_node: GridCoord,
+    *,
+    required_jumps: int = 2,
+) -> Optional[List[GridCoord]]:
+    """Find minimum-cost ``src_node -> dst_node`` path using ``2`` distinct via barrels.
+
+    Uses a 4-state layer automaton for ``required_jumps == 2``:
+      - state ``0``: initial layer (0 vias used)
+      - state ``1``: just arrived on opposite layer via barrel 1 (must take >=1 planar step!)
+      - state ``2``: moved >=1 planar step on opposite layer (can now take via barrel 2)
+      - state ``3``: back on destination layer after 2 distinct via barrels!
+    """
+    if required_jumps != 2:
+        return None
+    sg = nx.DiGraph()
+    for u, v, ed in g.edges(data=True):
+        c = float(ed.get("cost", 1.0))
+        is_jump = u[2] != v[2]
+        if is_jump:
+            for a, b in ((u, v), (v, u)):
+                sg.add_edge((a, 0), (b, 1), cost=c)
+                sg.add_edge((a, 2), (b, 3), cost=c)
+        else:
+            for a, b in ((u, v), (v, u)):
+                sg.add_edge((a, 0), (b, 0), cost=c)
+                sg.add_edge((a, 1), (b, 2), cost=c)
+                sg.add_edge((a, 2), (b, 2), cost=c)
+                sg.add_edge((a, 3), (b, 3), cost=c)
+
+    s_state = (src_node, 0)
+    t_state = (dst_node, 3)
+    if s_state not in sg or t_state not in sg:
+        return None
+    try:
+        sp = nx.shortest_path(sg, s_state, t_state, weight="cost")
+    except nx.NetworkXNoPath:
+        return None
+    return [state[0] for state in sp]
 
 
 def prune_and_merge_barrels_raw(
@@ -206,14 +309,24 @@ def prune_and_merge_barrels_raw(
     merge_radius_mm: float = 0.50,
     via_cost: float = 18.0,
     grid_scale: float = 10.0,
+    preserve_data_vias: bool = True,
+    locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
 ) -> Dict[int, List[List[GridCoord]]]:
-    """Collapse near-coincident breakout via barrels and prune to exact ``U1 -> pad`` trees."""
+    """Collapse near-coincident breakout via barrels and prune to exact ``U1 -> pad`` trees.
+
+    When ``preserve_data_vias=True``, prevents intentional ``2``-via ``data()`` (``DQ/DM``)
+    stitches from collapsing to ``0`` vias via nearby barrel merging or single-layer shortcuts.
+    Skips any net in ``locked_net_ids`` so continuous-mm diff backbones are never quantized.
+    """
     ctrl_ref, _ = _discover_controller_and_drams(board)
     merge_grid = max(1.0, merge_radius_mm * grid_scale)
+    locked_set = _resolve_locked_set(board, locked_net_ids)
     result: Dict[int, List[List[GridCoord]]] = {}
 
     for key, legs in paths.items():
         net_id = _resolve_net_id(board, key)
+        if net_id in locked_set:
+            continue
         g = nx.Graph()
         for leg in legs:
             for raw_a, raw_b in zip(leg, leg[1:]):
@@ -224,7 +337,6 @@ def prune_and_merge_barrels_raw(
                 if m == 0:
                     continue
                 if dx and dy and abs(dx) != abs(dy):
-                    # Non-octilinear raw leg: add direct edge preserving length
                     g.add_edge(a, b, cost=via_cost if dz else hypot(dx, dy))
                     continue
                 p = a
@@ -234,25 +346,30 @@ def prune_and_merge_barrels_raw(
                     g.add_edge(p, q, cost=step_cost)
                     p = q
 
-        # Collapse near-coincident via barrels (< merge_radius_mm) onto the first kept barrel
-        barrels = [(a[0], a[1]) for a, b in g.edges if a[2] != b[2]]
-        kept: List[Tuple[int, int]] = []
-        for x, y in barrels:
-            near = next(((u, v) for u, v in kept if hypot(u - x, v - y) < merge_grid), None)
-            if near is None:
-                kept.append((x, y))
-                continue
-            u, v = near
-            if g.has_edge((x, y, 0), (x, y, 1)):
-                g.remove_edge((x, y, 0), (x, y, 1))
-            for z in (0, 1):
-                a_pt = (x, y, z)
-                while a_pt != (u, v, z):
-                    step_x = (1 if u > a_pt[0] else -1 if u < a_pt[0] else 0)
-                    step_y = (1 if v > a_pt[1] else -1 if v < a_pt[1] else 0)
-                    b_pt = (a_pt[0] + step_x, a_pt[1] + step_y, z)
-                    g.add_edge(a_pt, b_pt, cost=hypot(step_x, step_y))
-                    a_pt = b_pt
+        is_data = _is_data_net(board, net_id)
+        barrels = list(dict.fromkeys((a[0], a[1]) for a, b in g.edges if a[2] != b[2]))
+        # Guard intentional 2-via data() stitches against collapsing 2 barrels into 1 -> 0 vias
+        skip_barrel_merge = preserve_data_vias and is_data and len(barrels) == 2
+
+        if not skip_barrel_merge:
+            kept: List[Tuple[int, int]] = []
+            for idx_b, (x, y) in enumerate(barrels):
+                near = next(((u, v) for u, v in kept if hypot(u - x, v - y) < merge_grid), None)
+                remaining_after = len(barrels) - idx_b - 1
+                if near is None or (preserve_data_vias and is_data and len(kept) + remaining_after < 2):
+                    kept.append((x, y))
+                    continue
+                u, v = near
+                if g.has_edge((x, y, 0), (x, y, 1)):
+                    g.remove_edge((x, y, 0), (x, y, 1))
+                for z in (0, 1):
+                    a_pt = (x, y, z)
+                    while a_pt != (u, v, z):
+                        step_x = (1 if u > a_pt[0] else -1 if u < a_pt[0] else 0)
+                        step_y = (1 if v > a_pt[1] else -1 if v < a_pt[1] else 0)
+                        b_pt = (a_pt[0] + step_x, a_pt[1] + step_y, z)
+                        g.add_edge(a_pt, b_pt, cost=hypot(step_x, step_y))
+                        a_pt = b_pt
 
         pads = board.get_pads_by_net(net_id)
         if not pads:
@@ -273,11 +390,22 @@ def prune_and_merge_barrels_raw(
             result[net_id] = []
             continue
 
-        routes = nx.single_source_dijkstra_path(g, src_node, weight="cost")
+        active_barrels = [(a[0], a[1]) for a, b in g.edges if a[2] != b[2]]
+        dst_terms = [tc for tc in terms if tc != src_node]
+
         tree = nx.Graph()
-        for tc in terms:
-            if tc in routes:
-                nx.add_path(tree, routes[tc])
+        used_exact_2via = False
+        if preserve_data_vias and is_data and len(active_barrels) >= 2 and len(dst_terms) == 1:
+            p2 = _shortest_path_exact_jumps(g, src_node, dst_terms[0], required_jumps=2)
+            if p2 is not None:
+                nx.add_path(tree, p2)
+                used_exact_2via = True
+
+        if not used_exact_2via:
+            routes = nx.single_source_dijkstra_path(g, src_node, weight="cost")
+            for tc in terms:
+                if tc in routes:
+                    nx.add_path(tree, routes[tc])
 
         nodes = set(terms) | {q for q in tree if tree.degree[q] != 2}
         clean: List[List[GridCoord]] = []
@@ -295,6 +423,62 @@ def prune_and_merge_barrels_raw(
     return result
 
 
+def _unpack_locked_continuous_paths(
+    paths: PathMap,
+    board: BoardModel,
+    locked_set: Set[int],
+    cfg: XPConfig,
+    inv_s: float,
+) -> Tuple[List[TraceSegment], List[Via]]:
+    """Preserve exact floating-point continuous-mm coordinates for locked diff nets in ``paths``."""
+    segs: List[TraceSegment] = []
+    vias: List[Via] = []
+    seen_vias: Set[Tuple[int, int, int]] = set()
+    seen_segs: Set[Tuple[int, str, Tuple[int, int], Tuple[int, int]]] = set()
+
+    def _to_mm_layer(pt: Any) -> Tuple[Point2D, str]:
+        if len(pt) == 2 and isinstance(pt[0], Point2D):
+            return pt[0], str(pt[1])
+        if len(pt) == 3:
+            return Point2D(float(pt[0]) * inv_s, float(pt[1]) * inv_s), _LAYERS[int(pt[2])]
+        raise ValueError(f"Unsupported locked path point: {pt!r}")
+
+    for key, legs in paths.items():
+        net_id = _resolve_net_id(board, key)
+        if net_id not in locked_set:
+            continue
+        w = _nominal_width_for_net(board, net_id, cfg)
+        for leg in legs:
+            for raw_a, raw_b in zip(leg, leg[1:]):
+                pa, la = _to_mm_layer(raw_a)
+                pb, lb = _to_mm_layer(raw_b)
+                if la != lb:
+                    vkey = (net_id, int(round(pa.x * 10000)), int(round(pa.y * 10000)))
+                    if vkey not in seen_vias:
+                        seen_vias.add(vkey)
+                        vias.append(
+                            Via(
+                                net_id=net_id,
+                                pos=pa,
+                                pad_mm=cfg.via_pad_mm,
+                                drill_mm=cfg.via_drill_mm,
+                                layers=_LAYERS,
+                                role="signal",
+                            )
+                        )
+                    continue
+                if pa.distance_to(pb) < 1e-6:
+                    continue
+                qa = (int(round(pa.x * 100000)), int(round(pa.y * 100000)))
+                qb = (int(round(pb.x * 100000)), int(round(pb.y * 100000)))
+                ekey = (net_id, la, min(qa, qb), max(qa, qb))
+                if ekey in seen_segs:
+                    continue
+                seen_segs.add(ekey)
+                segs.append(TraceSegment(net_id=net_id, layer=la, start=pa, end=pb, width_mm=w))
+    return segs, vias
+
+
 def prune_and_merge_barrels(
     paths: PathMap,
     board: BoardModel,
@@ -303,11 +487,26 @@ def prune_and_merge_barrels(
     merge_radius_mm: float = 0.50,
     via_cost: float = 18.0,
     grid_scale: float = 10.0,
+    preserve_data_vias: bool = True,
+    locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
+    locked_segments: Optional[Sequence[TraceSegment]] = None,
+    locked_vias: Optional[Sequence[Via]] = None,
 ) -> Tuple[List[TraceSegment], List[Via]]:
-    """Prune paths to exact shortest-path trees, merge breakout barrels, and unpack copper."""
+    """Prune paths to exact shortest-path trees, merge breakout barrels, and unpack copper.
+
+    Preserves ``2``-via ``data()`` stitches when ``preserve_data_vias=True`` and NEVER alters,
+    grid-quantizes, or colinear-merges nets in ``locked_net_ids``.
+    """
     cfg = xcfg or XPConfig()
+    locked_set = _resolve_locked_set(board, locked_net_ids)
     clean_trees = prune_and_merge_barrels_raw(
-        paths, board, merge_radius_mm=merge_radius_mm, via_cost=via_cost, grid_scale=grid_scale
+        paths,
+        board,
+        merge_radius_mm=merge_radius_mm,
+        via_cost=via_cost,
+        grid_scale=grid_scale,
+        preserve_data_vias=preserve_data_vias,
+        locked_net_ids=locked_set,
     )
     segs: List[TraceSegment] = []
     vias: List[Via] = []
@@ -349,12 +548,23 @@ def prune_and_merge_barrels(
                     )
                 )
 
-    merged_segs = _merge_colinear_segments(segs, board, vias)
+    merged_segs = _merge_colinear_segments(segs, board, vias, locked_net_ids=locked_set)
+
+    if locked_segments is not None or locked_vias is not None:
+        if locked_segments:
+            merged_segs.extend(locked_segments)
+        if locked_vias:
+            vias.extend(locked_vias)
+    elif locked_set:
+        l_segs, l_vias = _unpack_locked_continuous_paths(paths, board, locked_set, cfg, inv_s)
+        merged_segs.extend(l_segs)
+        vias.extend(l_vias)
+
     return merged_segs, vias
 
 
 # ---------------------------------------------------------------------------
-# 2. 3-Round Vectorized STRtree Safe Trace Width Restoration
+# 2. Fine 0.005 mm Impedance-Ladder Vectorized STRtree Width Restoration
 # ---------------------------------------------------------------------------
 
 
@@ -364,42 +574,67 @@ def maximize_safe_trace_widths(
     board: BoardModel,
     xcfg: XPConfig,
     *,
-    rounds: int = 3,
+    rounds: int = 4,
     trace_clearance_mm: Optional[float] = None,
     via_clearance_mm: float = 0.10,
     merge_colinear: bool = True,
+    locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
+    width_step_mm: float = 0.005,
 ) -> List[TraceSegment]:
-    """Restore trace widths up to full controlled-impedance width via vectorized ``STRtree``.
+    """Restore trace widths via fine ``0.005 mm`` impedance ladder & vectorized ``STRtree``.
 
-    Runs ``rounds`` relaxation passes because necking down one pinched segment can free
-    clearance for its neighbor to return to full ``0.140 mm`` SE / ``0.120 mm`` diff.
+    Catches ``0.130-0.140 mm`` (``52.9-54.6 Ohm IN_10%``) on ``JLC04161H-3313`` and
+    ``0.300-0.340 mm`` (``51.0-54.3 Ohm IN_10%``) on ``JLC04161H-7628``, while keeping
+    every segment in ``locked_net_ids`` 100% untouched.
     """
     if not segs:
         return []
+    locked_set = _resolve_locked_set(board, locked_net_ids)
     tr_clr = xcfg.min_clearance_mm if trace_clearance_mm is None else trace_clearance_mm
+    hole_clr = xcfg.min_via_hole_clearance_mm
     ddr_net_ids = {s.net_id for s in segs} | {v.net_id for v in vias}
 
-    # Build centerline object table: [pads, support segs, support vias, ddr vias, ddr segs]
+    # Centerline/polygon object table: [pads, support segs, support vias, ddr vias, ddr segs]
     obj_nets: List[int] = []
     obj_layers: List[int] = []  # 0=F.Cu, 1=B.Cu, 2=via(both), 3=inner
     obj_geos: List[Any] = []
     obj_radii: List[float] = []
+    obj_is_via: List[bool] = []
+    obj_drill_r: List[float] = []
 
     for fp in board.footprints.values():
-        lyr = _LAYER_IDX.get(fp.layer, 3)
+        fp_lyr = _LAYER_IDX.get(fp.layer, 3)
         for p in fp.pads:
+            pgeom, prad = _pad_exact_geometry(p, fp.reference, board)
+            p_lyrs: List[int] = []
+            if "*.Cu" in p.layers:
+                p_lyrs = [0, 1]
+            else:
+                if "F.Cu" in p.layers:
+                    p_lyrs.append(0)
+                if "B.Cu" in p.layers:
+                    p_lyrs.append(1)
+            if not p_lyrs and fp_lyr in (0, 1):
+                p_lyrs = [fp_lyr]
+            lyr_code = 2 if len(p_lyrs) == 2 else (p_lyrs[0] if p_lyrs else 3)
+            is_pth = getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
+            p_dr = 0.5 * float(getattr(p, "drill_mm", 0.0) or 0.0) if is_pth else 0.0
             obj_nets.append(p.net_id)
-            obj_layers.append(lyr)
-            obj_geos.append(Point(p.pos.x, p.pos.y))
-            obj_radii.append(_pad_radius_mm(board, fp.reference, p.size_mm))
+            obj_layers.append(lyr_code)
+            obj_geos.append(pgeom)
+            obj_radii.append(prad)
+            obj_is_via.append(is_pth)
+            obj_drill_r.append(p_dr)
 
     for s in board.segments:
         if s.net_id in ddr_net_ids:
             continue
-        obj_nets.append(-1)  # fixed support copper
+        obj_nets.append(-1)
         obj_layers.append(_LAYER_IDX.get(s.layer, 3))
         obj_geos.append(s.to_centerline())
         obj_radii.append(0.5 * s.width_mm)
+        obj_is_via.append(False)
+        obj_drill_r.append(0.0)
 
     for v in board.vias:
         if v.net_id in ddr_net_ids:
@@ -408,6 +643,8 @@ def maximize_safe_trace_widths(
         obj_layers.append(2)
         obj_geos.append(Point(v.pos.x, v.pos.y))
         obj_radii.append(0.5 * v.pad_mm)
+        obj_is_via.append(True)
+        obj_drill_r.append(0.5 * v.drill_mm)
 
     start_ddr = len(obj_geos)
     for v in vias:
@@ -415,88 +652,106 @@ def maximize_safe_trace_widths(
         obj_layers.append(2)
         obj_geos.append(Point(v.pos.x, v.pos.y))
         obj_radii.append(0.5 * v.pad_mm)
+        obj_is_via.append(True)
+        obj_drill_r.append(0.5 * v.drill_mm)
 
     cut = len(obj_geos)
-    target_radii = np.array([0.5 * _nominal_width_for_net(board, s.net_id, xcfg) for s in segs], dtype=float)
+    is_locked_seg = np.array([s.net_id in locked_set for s in segs], dtype=bool)
+    locked_radii = np.array([0.5 * s.width_mm for s in segs], dtype=float)
+    target_radii = np.where(
+        is_locked_seg,
+        locked_radii,
+        np.array([0.5 * _nominal_width_for_net(board, s.net_id, xcfg) for s in segs], dtype=float),
+    )
+
     for s, tr in zip(segs, target_radii):
         obj_nets.append(s.net_id)
         obj_layers.append(_LAYER_IDX.get(s.layer, 3))
         obj_geos.append(s.to_centerline())
         obj_radii.append(float(tr))
+        obj_is_via.append(False)
+        obj_drill_r.append(0.0)
 
     nets_arr = np.asarray(obj_nets, dtype=int)
     layers_arr = np.asarray(obj_layers, dtype=int)
     geos_arr = np.asarray(obj_geos, dtype=object)
     radii_arr = np.asarray(obj_radii, dtype=float)
+    via_arr = np.asarray(obj_is_via, dtype=bool)
+    drill_r_arr = np.asarray(obj_drill_r, dtype=float)
 
-    search_dist = max(0.80, 2.0 * xcfg.se_width_mm + xcfg.clock_gap_mm)
+    search_dist = max(0.95, 2.5 * xcfg.se_width_mm + xcfg.clock_gap_mm)
     tree = STRtree(geos_arr)
     q_i, q_j = tree.query(geos_arr[start_ddr:], predicate="dwithin", distance=search_dist)
     q_i = q_i + start_ddr
 
-    layer_conflict = (layers_arr[q_i] == layers_arr[q_j]) | (layers_arr[q_i] == 2) | (layers_arr[q_j] == 2)
+    layer_conflict = (
+        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < 3))
+        | ((layers_arr[q_i] == 2) & (layers_arr[q_j] < 3))
+        | ((layers_arr[q_j] == 2) & (layers_arr[q_i] < 3))
+    )
     diff_net_or_two_vias = (nets_arr[q_i] != nets_arr[q_j]) | (
-        (layers_arr[q_i] == 2) & (layers_arr[q_j] == 2) & (q_i != q_j)
+        via_arr[q_i] & via_arr[q_j] & (q_i != q_j)
     )
     mask = layer_conflict & diff_net_or_two_vias
     q_i, q_j = q_i[mask], q_j[mask]
 
     if len(q_i) > 0:
-        req_gap = np.where((layers_arr[q_i] == 2) | (layers_arr[q_j] == 2), via_clearance_mm, tr_clr)
-        clr = distance(geos_arr[q_i], geos_arr[q_j]) - req_gap
-        # Ladder of discrete manufacturing widths capped by each net's nominal width
-        ladder_max = max(float(xcfg.se_width_mm), float(xcfg.diff_width_mm))
-        r_floor = 0.5 * xcfg.dram_neck_width_mm
+        has_via = via_arr[q_i] | via_arr[q_j]
+        req_pad_gap = np.where(has_via, max(via_clearance_mm, tr_clr + 0.008), tr_clr)
+        raw_dist = distance(geos_arr[q_i], geos_arr[q_j])
+        clr_pad = raw_dist - req_pad_gap
+        # Enforce max(0.5*v.pad_mm + min_clr + 0.008, 0.5*v.drill_mm + min_hole_clr + 0.008) >= 0.308 mm around via centers!
+        clr_hole = np.where(
+            via_arr[q_j],
+            raw_dist - np.maximum(
+                radii_arr[q_j] + tr_clr + 0.008,
+                drill_r_arr[q_j] + hole_clr + 0.008,
+            ),
+            10.0,
+        )
+
+        r_step = max(0.0005, 0.5 * float(width_step_mm))  # 0.0025 mm radius -> 0.005 mm width step!
+        r_floor = 0.5 * min(xcfg.dram_neck_width_mm, xcfg.u1_neck_width_mm)
+
         for _ in range(max(1, rounds)):
             room = np.full(len(geos_arr), 10.0, dtype=float)
-            np.minimum.at(room, q_i, clr - radii_arr[q_j])
+            pair_room = np.minimum(clr_pad - radii_arr[q_j], clr_hole)
+            np.minimum.at(room, q_i, pair_room)
             rc = room[cut:]
-            # Support both 3313 (0.140/0.120) and wider 7628 (0.340/0.200) cleanly!
-            new_r = np.where(
+
+            stepped_r = np.floor((rc + 1e-7) / r_step) * r_step
+            cand_r = np.where(
                 rc >= target_radii - 1e-6,
                 target_radii,
-                np.where(
-                    rc >= 0.069999,
-                    np.minimum(target_radii, 0.070),
-                    np.where(
-                        rc >= 0.059999,
-                        np.minimum(target_radii, 0.060),
-                        np.where(
-                            rc >= 0.049999,
-                            np.minimum(target_radii, 0.050),
-                            np.minimum(target_radii, r_floor),
-                        ),
-                    ),
-                ),
+                np.clip(stepped_r, r_floor, target_radii),
             )
-            # For wide stackups like 7628, allow continuous step-down when below nominal
-            if ladder_max > 0.16:
-                new_r = np.where(
-                    rc >= target_radii - 1e-6,
-                    target_radii,
-                    np.clip(np.floor(rc * 200.0) / 200.0, r_floor, target_radii),
-                )
-            radii_arr[cut:] = new_r
+            radii_arr[cut:] = np.where(is_locked_seg, locked_radii, cand_r)
 
-    widened = [
-        TraceSegment(
-            net_id=s.net_id,
-            layer=s.layer,
-            start=s.start,
-            end=s.end,
-            width_mm=round(float(2.0 * radii_arr[cut + idx]), 4),
-            is_neckdown=(2.0 * radii_arr[cut + idx] < 2.0 * target_radii[idx] - 1e-4),
-            is_meander=s.is_meander,
+    widened: List[TraceSegment] = []
+    for idx, s in enumerate(segs):
+        if is_locked_seg[idx]:
+            widened.append(s)
+            continue
+        new_w = round(float(2.0 * radii_arr[cut + idx]), 4)
+        widened.append(
+            TraceSegment(
+                net_id=s.net_id,
+                layer=s.layer,
+                start=s.start,
+                end=s.end,
+                width_mm=new_w,
+                is_neckdown=(new_w < float(2.0 * target_radii[idx]) - 1e-4),
+                is_meander=s.is_meander,
+            )
         )
-        for idx, s in enumerate(segs)
-    ]
+
     if merge_colinear:
-        return _merge_colinear_segments(widened, board, vias)
+        return _merge_colinear_segments(widened, board, vias, locked_net_ids=locked_set)
     return widened
 
 
 # ---------------------------------------------------------------------------
-# 3. Sparse HiGHS LP Continuous Channel Spreading & Pre-Tuning
+# 3. Sparse HiGHS LP Continuous Channel Spreading & EM-Calibrated Pre-Tuning
 # ---------------------------------------------------------------------------
 
 
@@ -548,21 +803,75 @@ def _compute_ndram_deficits(
     segs: Sequence[TraceSegment],
     vias: Sequence[Via],
     xcfg: XPConfig,
+    *,
+    uncontrolled_via_length: bool = True,
+    via_delay_ps: Optional[float] = None,
+    em_calibrated: bool = True,
+    byte_clamp_mm: float = 0.55,
+    acc_clamp_mm: float = 0.85,
 ) -> Tuple[Dict[Tuple[int, str], float], Dict[int, List[Tuple[int, str]]]]:
-    """Compute generalized ``N``-DRAM (``U2..U5``, ``BYTE0..7``) length deficits (mm) and edge->sink map."""
+    """Compute generalized ``N``-DRAM (``U2..U5``, ``BYTE0..7``) length deficits (mm) and edge->sink map.
+
+    Uses ``via_delay_ps = 0.0`` when ``uncontrolled_via_length=True`` (default) and 2D-EM
+    ``em_delay_ps_per_mm`` joint target clamping so tuned boards close BOTH ``SPEC-1..3 (mm)``
+    and ``SK-1..4 (ps)`` simultaneously.
+    """
     ctrl_ref, dram_refs = _discover_controller_and_drams(board)
-    se_ps_mm = 6.20 if "7628" in xcfg.stackup_preset else 6.06
-    via_ps = 10.5
+    stackup = xcfg.stackup_preset
+    via_ps = (
+        float(via_delay_ps)
+        if via_delay_ps is not None
+        else (0.0 if uncontrolled_via_length else 10.5)
+    )
+
+    if em_calibrated:
+        t_pd_se_nom = float(em_delay_ps_per_mm(xcfg.se_width_mm, "F.Cu", stackup, is_diff=False))
+        t_pd_diff_nom = float(
+            em_delay_ps_per_mm(
+                xcfg.diff_width_mm, "F.Cu", stackup, is_diff=True, gap_mm=xcfg.diff_gap_mm
+            )
+        )
+    else:
+        t_pd_se_nom = 6.20 if "7628" in stackup else 6.06
+        t_pd_diff_nom = 6.04 if "7628" in stackup else 5.90
+
+    tpd_cache: Dict[Tuple[float, str, bool], float] = {}
+
+    def _seg_tpd(s: TraceSegment, is_diff: bool) -> float:
+        if not em_calibrated:
+            return t_pd_diff_nom if is_diff else t_pd_se_nom
+        key = (round(max(0.05, s.width_mm), 3), s.layer, is_diff)
+        val = tpd_cache.get(key)
+        if val is None:
+            val = float(
+                em_delay_ps_per_mm(
+                    key[0],
+                    layer=s.layer,
+                    stackup=stackup,
+                    is_diff=is_diff,
+                    gap_mm=xcfg.diff_gap_mm if is_diff else None,
+                )
+            )
+            tpd_cache[key] = val
+        return val
 
     graphs: Dict[int, nx.Graph] = defaultdict(nx.Graph)
     for idx, s in enumerate(segs):
+        is_d = _is_diff_net(board, s.net_id)
         pa = (s.layer, round(s.start.x, 4), round(s.start.y, 4))
         pb = (s.layer, round(s.end.x, 4), round(s.end.y, 4))
-        graphs[s.net_id].add_edge(pa, pb, idx=idx, weight=s.length_mm * se_ps_mm)
+        slen = s.length_mm
+        graphs[s.net_id].add_edge(
+            pa,
+            pb,
+            idx=idx,
+            length_mm=slen,
+            weight=slen * _seg_tpd(s, is_d),
+        )
     for v in vias:
         p0 = ("F.Cu", round(v.pos.x, 4), round(v.pos.y, 4))
         p1 = ("B.Cu", round(v.pos.x, 4), round(v.pos.y, 4))
-        graphs[v.net_id].add_edge(p0, p1, idx=None, weight=via_ps)
+        graphs[v.net_id].add_edge(p0, p1, idx=None, length_mm=0.0, weight=via_ps)
 
     def _pad_node(net_id: int, ref: str) -> Optional[Tuple[str, float, float]]:
         for p in board.get_pads_by_net(net_id):
@@ -585,7 +894,9 @@ def _compute_ndram_deficits(
                 best = node
         return best
 
-    def _delay_to_dram(net_id: int, ref: str) -> Optional[Tuple[float, List[Tuple[str, float, float]]]]:
+    def _metrics_to_dram(
+        net_id: int, ref: str
+    ) -> Optional[Tuple[float, float, List[Tuple[str, float, float]]]]:
         g = graphs.get(net_id)
         if not g:
             return None
@@ -601,28 +912,29 @@ def _compute_ndram_deficits(
             path = nx.shortest_path(g, sn, tn, weight="weight")
         except nx.NetworkXNoPath:
             return None
-        delay = sum(g[a][b]["weight"] for a, b in zip(path, path[1:]))
-        return delay, path
+        delay_ps = sum(float(g[a][b]["weight"]) for a, b in zip(path, path[1:]))
+        len_mm = sum(float(g[a][b]["length_mm"]) for a, b in zip(path, path[1:]))
+        return delay_ps, len_mm, path
 
-    # Reference delays: DQS pair avg per byte lane, CK pair avg for ACC
-    dqs_ref_ps: Dict[Tuple[int, str], float] = {}
+    # Reference (delay_ps, length_mm): DQS pair avg per byte lane, CK pair avg for ACC
+    dqs_ref: Dict[Tuple[int, str], Tuple[float, float]] = {}
     for lid, bl in board.ddr_groups.byte_lanes.items():
         if bl.dqs_pair is None:
             continue
         for ref in dram_refs:
-            rp = _delay_to_dram(bl.dqs_pair.pos_net_id, ref)
-            rn = _delay_to_dram(bl.dqs_pair.neg_net_id, ref)
+            rp = _metrics_to_dram(bl.dqs_pair.pos_net_id, ref)
+            rn = _metrics_to_dram(bl.dqs_pair.neg_net_id, ref)
             if rp is not None and rn is not None:
-                dqs_ref_ps[(lid, ref)] = 0.5 * (rp[0] + rn[0])
+                dqs_ref[(lid, ref)] = (0.5 * (rp[0] + rn[0]), 0.5 * (rp[1] + rn[1]))
 
-    ck_ref_ps: Dict[str, float] = {}
+    ck_ref: Dict[str, Tuple[float, float]] = {}
     if board.ddr_groups.clock_pairs:
         ck = board.ddr_groups.clock_pairs[0]
         for ref in dram_refs:
-            rp = _delay_to_dram(ck.pos_net_id, ref)
-            rn = _delay_to_dram(ck.neg_net_id, ref)
+            rp = _metrics_to_dram(ck.pos_net_id, ref)
+            rn = _metrics_to_dram(ck.neg_net_id, ref)
             if rp is not None and rn is not None:
-                ck_ref_ps[ref] = 0.5 * (rp[0] + rn[0])
+                ck_ref[ref] = (0.5 * (rp[0] + rn[0]), 0.5 * (rp[1] + rn[1]))
 
     need: Dict[Tuple[int, str], float] = {}
     sinks: Dict[int, List[Tuple[int, str]]] = defaultdict(list)
@@ -634,17 +946,32 @@ def _compute_ndram_deficits(
         if _is_diff_net(board, nid) or short.startswith("DRST"):
             continue
         for ref in dram_refs:
-            res = _delay_to_dram(nid, ref)
+            res = _metrics_to_dram(nid, ref)
             if res is None:
                 continue
-            delay, path = res
-            if spec.byte_lane_id is not None:
-                target_ps = dqs_ref_ps.get((spec.byte_lane_id, ref))
-            else:
-                target_ps = ck_ref_ps.get(ref)
-            if target_ps is None:
+            delay_ps, len_mm, path = res
+            is_byte = spec.byte_lane_id is not None
+            ref_pair = dqs_ref.get((spec.byte_lane_id, ref)) if is_byte else ck_ref.get(ref)
+            if ref_pair is None:
                 continue
-            need[(nid, ref)] = (target_ps - delay) / se_ps_mm
+            t_ref_ps, l_ref_mm = ref_pair
+            if em_calibrated and via_ps == 0.0:
+                clamp_mm = min(acc_clamp_mm, byte_clamp_mm if is_byte else acc_clamp_mm)
+                # Ensure high-length 7628 ACC/byte paths also stay strictly inside SK-2 (15ps) / SK-4 (25ps)
+                max_sk_ps = 13.5 if is_byte else 23.5
+                min_clamp_for_ps = max(0.0, abs(l_ref_mm - (t_ref_ps + max_sk_ps) / max(t_pd_se_nom, 1e-6)))
+                max_spec_mm = 0.78 if is_byte else 1.40
+                eff_clamp = min(max_spec_mm, max(clamp_mm, min_clamp_for_ps))
+                l_target = compute_em_joint_target_length_mm(
+                    l_ref_mm,
+                    t_ref_ps,
+                    t_pd_se_nom,
+                    max_delta_mm=eff_clamp,
+                )
+                need[(nid, ref)] = l_target - len_mm
+            else:
+                need[(nid, ref)] = (t_ref_ps - delay_ps) / t_pd_se_nom
+
             g = graphs[nid]
             for a, b in zip(path, path[1:]):
                 idx = g[a][b]["idx"]
@@ -668,48 +995,92 @@ def lp_channel_spread_and_pretune(
     *,
     reach_mm: float = 0.85,
     lock_diff_pairs: bool = True,
+    locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
+    lock_meanders: bool = False,
     pretune_timing: bool = True,
     widen_after: bool = True,
+    uncontrolled_via_length: bool = True,
+    em_calibrated: bool = True,
+    max_post_tune_drift_mm: float = 0.05,
 ) -> List[TraceSegment]:
     """Spread parallel tracks toward ``3W/4W/5W`` & pre-tune deficits via sparse HiGHS LP.
 
-    Preserves every track's octilinear direction (``perp == 0``), layer changes, pad/via
-    positions, and coupled ``CK/DQS`` rails. Automatically finishes with
-    ``maximize_safe_trace_widths`` so newly opened space upgrades tracks back to nominal width.
+    When ``lock_meanders=True`` (e.g. post-accordion crosstalk spreading with ``reach_mm=1.35``),
+    locks all accordion/meander vertices, skips timing pre-tune, and constrains per-net &
+    per-sink length change within ``<= ±max_post_tune_drift_mm`` while pushing non-meander SE
+    trunks apart toward ``3W/4W/5W`` and keeping ``locked_net_ids`` completely untouched.
     """
     if not segs:
         return []
 
-    need, sinks = _compute_ndram_deficits(board, segs, vias, xcfg) if pretune_timing else ({}, {})
+    locked_set = _resolve_locked_set(board, locked_net_ids)
+    eff_pretune = pretune_timing and (not lock_meanders)
+
+    need, sinks = (
+        _compute_ndram_deficits(
+            board,
+            segs,
+            vias,
+            xcfg,
+            uncontrolled_via_length=uncontrolled_via_length,
+            em_calibrated=em_calibrated,
+        )
+        if (eff_pretune or lock_meanders)
+        else ({}, {})
+    )
     ddr_net_ids = {s.net_id for s in segs} | {v.net_id for v in vias}
 
-    # Fixed pad & via vertex keys
+    # Fixed pad, via, and (when lock_meanders=True) meander vertex keys
     fixed: Set[Tuple[int, float, float]] = {
         (v.net_id, round(v.pos.x, 4), round(v.pos.y, 4)) for v in vias
     }
     for fp in board.footprints.values():
         for p in fp.pads:
             fixed.add((p.net_id, round(p.pos.x, 4), round(p.pos.y, 4)))
+    if lock_meanders:
+        for s in segs:
+            if s.is_meander:
+                fixed.add((s.net_id, round(s.start.x, 4), round(s.start.y, 4)))
+                fixed.add((s.net_id, round(s.end.x, 4), round(s.end.y, 4)))
 
-    # Build combined obstacle index: [ddr segs (0..m-1), ddr vias, fixed pads, support segs/vias]
+    # Combined obstacle index: [ddr segs (0..m-1), ddr vias, fixed pads, support segs/vias]
     m = len(segs)
     obs_nets: List[int] = [s.net_id for s in segs]
     obs_layers: List[int] = [_LAYER_IDX.get(s.layer, 3) for s in segs]
     obs_geos: List[Any] = [s.to_centerline() for s in segs]
     obs_radii: List[float] = [0.5 * s.width_mm for s in segs]
+    obs_is_via: List[bool] = [False] * m
+    obs_drill_r: List[float] = [0.0] * m
 
     for v in vias:
         obs_nets.append(v.net_id)
         obs_layers.append(2)
         obs_geos.append(Point(v.pos.x, v.pos.y))
         obs_radii.append(0.5 * v.pad_mm)
+        obs_is_via.append(True)
+        obs_drill_r.append(0.5 * v.drill_mm)
     for fp in board.footprints.values():
-        lyr = _LAYER_IDX.get(fp.layer, 3)
+        fp_lyr = _LAYER_IDX.get(fp.layer, 3)
         for p in fp.pads:
+            pgeom, prad = _pad_exact_geometry(p, fp.reference, board)
+            p_lyrs: List[int] = []
+            if "*.Cu" in p.layers:
+                p_lyrs = [0, 1]
+            else:
+                if "F.Cu" in p.layers:
+                    p_lyrs.append(0)
+                if "B.Cu" in p.layers:
+                    p_lyrs.append(1)
+            if not p_lyrs and fp_lyr in (0, 1):
+                p_lyrs = [fp_lyr]
+            lyr_code = 2 if len(p_lyrs) == 2 else (p_lyrs[0] if p_lyrs else 3)
+            is_pth = getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
             obs_nets.append(p.net_id)
-            obs_layers.append(lyr)
-            obs_geos.append(Point(p.pos.x, p.pos.y))
-            obs_radii.append(_pad_radius_mm(board, fp.reference, p.size_mm))
+            obs_layers.append(lyr_code)
+            obs_geos.append(pgeom)
+            obs_radii.append(prad)
+            obs_is_via.append(is_pth)
+            obs_drill_r.append(0.5 * float(getattr(p, "drill_mm", 0.0) or 0.0) if is_pth else 0.0)
     for s in board.segments:
         if s.net_id in ddr_net_ids:
             continue
@@ -717,6 +1088,8 @@ def lp_channel_spread_and_pretune(
         obs_layers.append(_LAYER_IDX.get(s.layer, 3))
         obs_geos.append(s.to_centerline())
         obs_radii.append(0.5 * s.width_mm)
+        obs_is_via.append(False)
+        obs_drill_r.append(0.0)
     for v in board.vias:
         if v.net_id in ddr_net_ids:
             continue
@@ -724,34 +1097,54 @@ def lp_channel_spread_and_pretune(
         obs_layers.append(2)
         obs_geos.append(Point(v.pos.x, v.pos.y))
         obs_radii.append(0.5 * v.pad_mm)
+        obs_is_via.append(True)
+        obs_drill_r.append(0.5 * v.drill_mm)
 
     nets_arr = np.asarray(obs_nets, dtype=int)
     layers_arr = np.asarray(obs_layers, dtype=int)
     geos_arr = np.asarray(obs_geos, dtype=object)
     radii_arr = np.asarray(obs_radii, dtype=float)
+    via_arr = np.asarray(obs_is_via, dtype=bool)
+    drill_r_arr = np.asarray(obs_drill_r, dtype=float)
     tree = STRtree(geos_arr)
+
+    outline_bounds: Optional[Tuple[float, float, float, float]] = None
+    if board.outline is not None:
+        bx0, by0, bx1, by1 = board.outline.bounds
+        outline_bounds = (bx0 + 0.45, by0 + 0.45, bx1 - 0.45, by1 - 0.45)
 
     lp = _SparseLP()
     nodes: Dict[Tuple[int, str, float, float], int] = {}
 
     def _var(net_id: int, layer: str, pt: Point2D) -> Optional[int]:
-        pk = (net_id, round(pt.x, 4), round(pt.y, 4))
-        if pk in fixed:
+        if net_id in locked_set:
             return None
         if lock_diff_pairs and _is_diff_net(board, net_id):
+            return None
+        pk = (net_id, round(pt.x, 4), round(pt.y, 4))
+        if pk in fixed:
             return None
         k = (net_id, layer, pk[1], pk[2])
         if k in nodes:
             return nodes[k]
-        i = lp.var(0.0, -reach_mm, reach_mm)
-        lp.var(0.0, -reach_mm, reach_mm)
+        if outline_bounds is not None:
+            lx = max(-reach_mm, min(0.0, outline_bounds[0] - pt.x))
+            hx = min(reach_mm, max(0.0, outline_bounds[2] - pt.x))
+            ly = max(-reach_mm, min(0.0, outline_bounds[1] - pt.y))
+            hy = min(reach_mm, max(0.0, outline_bounds[3] - pt.y))
+        else:
+            lx, hx, ly, hy = -reach_mm, reach_mm, -reach_mm, reach_mm
+        i = lp.var(0.0, lx, hx)
+        lp.var(0.0, ly, hy)
+        reg_wt = 0.035 if lock_meanders else 0.07
         for coord_var in (i, i + 1):
-            lp.limit([(coord_var, 1.0)], 0.0, 0.07)
-            lp.limit([(coord_var, -1.0)], 0.0, 0.07)
+            lp.limit([(coord_var, 1.0)], 0.0, reg_wt)
+            lp.limit([(coord_var, -1.0)], 0.0, reg_wt)
         nodes[k] = i
         return i
 
     travel: Dict[Tuple[int, str], List[Tuple[int, float]]] = defaultdict(list)
+    net_travel: Dict[int, List[Tuple[int, float]]] = defaultdict(list)
     ends: List[Tuple[Optional[int], Optional[int]]] = []
     sizes: List[float] = []
 
@@ -773,31 +1166,47 @@ def lp_channel_spread_and_pretune(
             lp.limit([(c, -val) for c, val in perp], 0.0)
         change = _proj(v, ux, uy) + _proj(u, -ux, -uy)
         if change:
-            lp.limit([(c, -val) for c, val in change], max(0.0, length - 0.22))
+            min_seg_l = min(0.22, 0.5 * length)
+            lp.limit([(c, -val) for c, val in change], max(0.0, length - min_seg_l))
+            net_travel[s.net_id].extend(change)
             for sink in sinks.get(idx, []):
                 travel[sink].extend(change)
 
-    # Pre-tune sink timing deficits softly
-    for sink, delta in travel.items():
-        mm = need[sink]
-        wt = 14.0 if _is_data_net(board, sink[0]) else 3.0
-        lp.limit(delta, mm + 0.55, wt)
-        lp.limit([(c, -val) for c, val in delta], -mm + 0.55, wt)
+    if eff_pretune:
+        # Pre-tune sink timing deficits softly
+        for sink, delta in travel.items():
+            mm = need[sink]
+            wt = 14.0 if _is_data_net(board, sink[0]) else 3.0
+            lp.limit(delta, mm + 0.55, wt)
+            lp.limit([(c, -val) for c, val in delta], -mm + 0.55, wt)
+    elif lock_meanders:
+        # Post-accordion crosstalk spread: strictly conserve tuned net & sink path lengths!
+        drift = max(0.005, float(max_post_tune_drift_mm) - 1e-4)
+        for _nid, delta in net_travel.items():
+            lp.limit(delta, drift)
+            lp.limit([(c, -val) for c, val in delta], drift)
+        for _sink, delta in travel.items():
+            lp.limit(delta, drift)
+            lp.limit([(c, -val) for c, val in delta], drift)
 
     # Linearized closest-point normal clearance constraints
-    query_d = 2.0 * reach_mm * (2.0 ** 0.5) + max(0.84, xcfg.se_width_mm + xcfg.clock_gap_mm)
+    se_nom = xcfg.se_width_mm
+    c2c_3w = se_nom + xcfg.intra_group_gap_mm
+    c2c_4w = se_nom + xcfg.inter_group_gap_mm
+    c2c_5w = se_nom + xcfg.clock_gap_mm
+    c2c_6w = se_nom + 5.0 * se_nom
+    query_d = 2.0 * reach_mm * (2.0 ** 0.5) + max(0.95, c2c_6w if lock_meanders else c2c_5w)
     q_i, q_j = tree.query(geos_arr[:m], predicate="dwithin", distance=query_d)
-    keep = (q_i < q_j) & ((layers_arr[q_i] == layers_arr[q_j]) | (layers_arr[q_j] == 2))
+    keep = (q_i < q_j) & (
+        ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < 3))
+        | (layers_arr[q_j] == 2)
+    )
     q_i, q_j = q_i[keep], q_j[keep]
 
     if len(q_i) > 0:
         joins = shortest_line(geos_arr[q_i], geos_arr[q_j])
         axes = get_coordinates(joins).reshape((-1, 2, 2))
         inner = np.array([_in_bga_collar(board, s.midpoint) for s in segs], dtype=bool)
-        se_nom = xcfg.se_width_mm
-        c2c_3w = se_nom + xcfg.intra_group_gap_mm
-        c2c_4w = se_nom + xcfg.inter_group_gap_mm
-        c2c_5w = se_nom + xcfg.clock_gap_mm
 
         for a, b, axis in zip(q_i, q_j, axes):
             ua_va = ends[a]
@@ -811,24 +1220,31 @@ def lp_channel_spread_and_pretune(
                 continue
             fixed_obs = b >= m
             same_net = nets_arr[a] == nets_arr[b]
-            edge = 0.10 if layers_arr[b] == 2 else xcfg.min_clearance_mm
-            hard = min(d, float(radii_arr[a] + radii_arr[b] + edge + 0.002))
-            target = hard
+            edge = max(0.10, xcfg.min_clearance_mm + 0.008) if via_arr[b] else (xcfg.min_clearance_mm + 0.004)
+            req_pad = float(radii_arr[a] + radii_arr[b] + edge)
+            req_hole = (
+                float(radii_arr[a] + drill_r_arr[b] + xcfg.min_via_hole_clearance_mm + 0.008)
+                if via_arr[b]
+                else 0.0
+            )
+            req_drc = max(req_pad, req_hole)
+            hard = min(d, req_drc)
+            target = req_drc
             if same_net:
                 hard = target = min(d, 0.40)
             elif not fixed_obs:
                 esc = bool(inner[a] or inner[b])
                 if esc:
-                    target = max(hard, 0.238)
+                    target = max(req_drc, 0.245)
                 elif _is_diff_net(board, int(nets_arr[a])) or _is_diff_net(board, int(nets_arr[b])):
                     sn_a = _net_name(board, int(nets_arr[a])).removeprefix("DDR_")
                     sn_b = _net_name(board, int(nets_arr[b])).removeprefix("DDR_")
                     if sn_a.startswith("CK_") or sn_b.startswith("CK_"):
-                        target = c2c_5w
+                        target = max(req_drc, c2c_5w)
                     else:
-                        target = c2c_4w
+                        target = max(req_drc, c2c_4w)
                 else:
-                    target = c2c_3w
+                    target = max(req_drc, c2c_4w if lock_meanders else c2c_3w)
             if d - target > 2.0 * reach_mm * (2.0 ** 0.5):
                 continue
 
@@ -842,9 +1258,20 @@ def lp_channel_spread_and_pretune(
 
             sep = _side(int(a), 1.0) + _side(int(b), -1.0)
             lp.limit(sep, d - hard)
-            if target > hard + 1e-5:
-                wt_sp = 1.0 + min(4.0, min(sizes[int(a)], sizes[int(b)] if b < m else sizes[int(a)]))
-                lp.limit(sep, d - target, wt_sp)
+            # Active DRC-healing repulsion whenever any track sits inside req_drc (e.g. < 0.308 mm + half_w of via center!)
+            if (not same_net) and d < req_drc - 1e-6:
+                lp.limit(sep, d - (req_drc + 0.004), 2500.0)
+            elif target > hard + 1e-5:
+                esc_flag = bool(inner[a] or (inner[b] if b < m else False))
+                wt_sp = 1.0 + min(5.0, min(sizes[int(a)], sizes[int(b)] if b < m else sizes[int(a)]))
+                if lock_meanders:
+                    # Stronger multi-tier repulsion for post-accordion crosstalk spreading
+                    lp.limit(sep, d - min(target, c2c_3w), wt_sp * 2.5)
+                    lp.limit(sep, d - target, wt_sp * 1.2)
+                    if not esc_flag and target < c2c_5w:
+                        lp.limit(sep, d - c2c_5w, wt_sp * 0.45)
+                else:
+                    lp.limit(sep, d - target, wt_sp)
 
     sol = lp.solve()
     if sol is None:
@@ -859,7 +1286,7 @@ def lp_channel_spread_and_pretune(
             )
 
         out = [
-            TraceSegment(
+            s if s.net_id in locked_set else TraceSegment(
                 net_id=s.net_id,
                 layer=s.layer,
                 start=_shifted(s.start, u),
@@ -872,7 +1299,9 @@ def lp_channel_spread_and_pretune(
         ]
 
     if widen_after:
-        return maximize_safe_trace_widths(out, vias, board, xcfg)
+        return maximize_safe_trace_widths(
+            out, vias, board, xcfg, locked_net_ids=locked_set
+        )
     return out
 
 
@@ -936,7 +1365,6 @@ def save_filled_planes(
         upd_layer = find_child(updated, "layer")
         if not polygons or (orig_layer and upd_layer and orig_layer[1] != upd_layer[1]):
             raise ValueError(f"Missing or mismatched plane fill on zone uuid={uid_node[1]}")
-        # Remove any existing filled_polygon / filled_areas_thickness for idempotency
         zone[:] = [
             child
             for child in zone
@@ -1079,11 +1507,7 @@ def require_connected_dual_drc(
     config: Optional[RouterConfig] = None,
     output_dir: Optional[Union[str, Path]] = None,
 ) -> DualDrcReport:
-    """Enforce ``0`` DRC errors & ``0`` opens BOTH ``as-saved`` AND ``--refill-zones``.
-
-    Also verifies ``100%`` reconstructible ``U1 -> sink`` paths across every high-speed
-    DDR net (automatically expecting ``125/125`` on Zynq-7020 and ``223/223`` on ``7K325T``).
-    """
+    """Enforce ``0`` DRC errors & ``0`` opens BOTH ``as-saved`` AND ``--refill-zones``."""
     path = Path(pcb_path)
     exe = str(kicad_cli) if kicad_cli is not None else find_kicad_cli()
     if not exe:
@@ -1137,6 +1561,7 @@ def require_connected_dual_drc(
 
 __all__ = [
     "DualDrcReport",
+    "compute_em_joint_target_length_mm",
     "lp_channel_spread_and_pretune",
     "maximize_safe_trace_widths",
     "prune_and_merge_barrels",

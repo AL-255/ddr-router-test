@@ -129,6 +129,8 @@ def _infer_meta_from_path(pcb_path: Path) -> Tuple[str, str, str, bool]:
         .replace("zynq7020_ddr3_xp_", "xp_")
         .replace("zynq7020_ddr3_routed_", "")
         .replace("zynq7020_ddr3_", "")
+        .replace("zynq7020_", "compact_")
+        .replace("_routed_", "_")
     )
     return (label, topo, stackup, True)
 
@@ -143,6 +145,8 @@ def _infer_tier_from_path(pcb_path: Path) -> str:
         return "baseline"
     if "kintex7" in pcb_path.stem.lower() or "7k325t" in pcb_path.stem.lower():
         return "kintex7_xp"
+    if "/compact_zynq7020/" in s:
+        return "xp_compact"
     return "zynq7020_xp"
 
 
@@ -437,9 +441,9 @@ def evaluate_board_scorecard(
 
 
 def render_scorecard_markdown(rows: Sequence[BoardScorecardRow]) -> str:
-    """Render clean GitHub-flavored Markdown scorecard table grouped by 6 tiers."""
+    """Render clean GitHub-flavored Markdown scorecard table grouped by benchmark tiers."""
     lines = [
-        "# XP DDR3L Benchmark Scorecard (6-Tier Comparison)",
+        "# XP DDR3L Benchmark Scorecard (7-Tier Comparison)",
         "",
         "## Summary Matrix",
         "",
@@ -560,7 +564,13 @@ def _discover_default_boards() -> List[Tuple[Path, Optional[str], Optional[str],
         for p in sorted(ex_dir.glob(pat)):
             _add(p)
 
-    # Tier 5: Kintex-7 7K325T 4x inline DDR3 XP
+    # Tier 6: Zynq-7020 Compact XP (examples/compact_zynq7020/*_routed*.kicad_pcb)
+    compact_dir = ex_dir / "compact_zynq7020"
+    if compact_dir.exists():
+        for p in sorted(compact_dir.glob("*_routed*.kicad_pcb")):
+            _add(p)
+
+    # Tier 7: Kintex-7 7K325T 4x inline DDR3 XP
     for pat in ("kintex7_7k325t_4x_ddr3_xp_*.kicad_pcb", "kintex7_7k325t_4x_ddr3_routed_*.kicad_pcb"):
         for p in sorted(ex_dir.glob(pat)):
             _add(p)
