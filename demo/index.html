@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#191b1c">
+  <title>DDR Router · Zynq-7020</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./app.mjs"></script>
+</head>
+<body>
+  <header>
+    <h1><i data-icon="CircuitBoard"></i>DDR Router</h1>
+    <div class="project"><span>Zynq-7020</span><span class="memory">DDR3L x32</span></div>
+    <div class="spacer"></div>
+    <button id="undo" aria-label="Undo" data-icon="Undo2" disabled></button>
+    <button id="redo" aria-label="Redo" data-icon="Redo2" disabled></button>
+    <span class="separator"></span>
+    <button id="reset" aria-label="Reset layout" data-icon="RefreshCcw"><span>Reset</span></button>
+    <button id="export" aria-label="Export layout" data-icon="Download" aria-expanded="false"><span>Export</span></button>
+    <div class="menu" id="exports" hidden>
+      <button id="save" data-icon="FileJson">Layout &amp; guides<span>JSON</span></button>
+      <button id="snapshot" data-icon="Image">Board view<span>PNG</span></button>
+    </div>
+  </header>
+  <main>
+    <section id="workspace" aria-label="Board editor">
+      <canvas id="board" tabindex="0" aria-label="Zynq-7020 DDR3L board. Drag chips to move them. Select a group and drag its guide."></canvas>
+      <div class="toolbar" id="tools" role="group" aria-label="Board tools">
+        <button id="select" data-icon="MousePointer2" aria-label="Select or move" aria-pressed="true"></button>
+        <button id="draw" data-icon="Spline" aria-label="Draw guide" aria-pressed="false"></button>
+        <button id="pan" data-icon="Hand" aria-label="Pan board" aria-pressed="false"></button>
+        <span class="separator"></span>
+        <button id="left" data-icon="RotateCcw" aria-label="Rotate selected chip left"></button>
+        <button id="right" data-icon="RotateCw" aria-label="Rotate selected chip right"></button>
+      </div>
+      <div class="toolbar" id="zoom" role="group" aria-label="Board zoom">
+        <button id="minus" data-icon="Minus" aria-label="Zoom out"></button>
+        <button id="scale" aria-label="Reset zoom">100%</button>
+        <button id="plus" data-icon="Plus" aria-label="Zoom in"></button>
+        <span class="separator"></span>
+        <button id="fit" data-icon="Maximize" aria-label="Fit board"></button>
+      </div>
+      <div id="overlay" hidden></div>
+      <div id="toast" role="status" hidden></div>
+      <div id="status">
+        <button id="colorBy" data-icon="Layers" aria-label="Color by layer" aria-pressed="false">
+          <span id="colorLabel">By group</span>
+          <span id="legend" hidden><span id="front">F.Cu</span><span id="back">B.Cu</span><span id="via">Via</span></span>
+        </button>
+        <span class="stackup">4L · JLC04161H-3313</span>
+        <span class="spacer"></span>
+        <span id="coordinates"></span>
+        <button id="dimensions" aria-label="Edit board outline" data-icon="PencilRuler"><span id="boardSize"></span></button>
+      </div>
+    </section>
+    <aside>
+      <div id="signals">
+        <div class="section-title">
+          <h2>Signal groups</h2>
+          <button id="multi" data-icon="SquareDashed" aria-label="Select multiple groups" aria-pressed="false">Select</button>
+          <button id="visible" data-icon="Eye" aria-label="Show all groups" aria-pressed="true"></button>
+        </div>
+        <div id="groups" role="group" aria-label="Signal groups"></div>
+        <div id="counter"><span id="count">0 / 71 nets routed</span><progress id="progress" value="0" max="71"></progress></div>
+      </div>
+      <section id="inspector">
+        <div class="section-title">
+          <h2 id="guideTitle">Routing guide</h2>
+          <button id="drawAction" data-icon="Spline" aria-pressed="false">Draw path</button>
+          <button id="guideReset" data-icon="RotateCcw" aria-label="Reset guide"></button>
+        </div>
+        <div class="sharedRow" id="sharedRow" hidden>
+          <span id="selectionSize"></span>
+          <button id="linkGroups" data-icon="GitBranch">Share guide</button>
+          <button id="unlinkGroups" data-icon="Unlink">Unlink</button>
+        </div>
+        <div class="field"><label for="width">Width</label><input id="width" type="range" min="4.62" max="50" step="0.01"><output id="widthValue" for="width"></output></div>
+        <div class="field">
+          <span>Layer</span>
+          <div role="group" aria-label="Preferred layer" id="layers">
+            <button data-layer="-1">Auto</button><button data-layer="0">Front</button><button data-layer="1">Back</button>
+          </div>
+        </div>
+        <label class="checkRow" id="pairRow"><input type="checkbox" id="differential">Enforce differential<span id="pairName"></span></label>
+      </section>
+      <section id="component" hidden>
+        <div class="section-title"><h2 id="chipTitle">Component</h2><button id="closeChip" data-icon="X" aria-label="Close component"></button></div>
+        <div class="chipFields">
+          <label>X<input id="chipX" type="number" step="0.1" inputmode="decimal"></label>
+          <label>Y<input id="chipY" type="number" step="0.1" inputmode="decimal"></label>
+          <label>Angle<select id="angle"><option value="0">0°</option><option value="1">90°</option><option value="2">180°</option><option value="3">270°</option></select></label>
+        </div>
+        <div id="chipPart"></div>
+      </section>
+      <div class="action">
+        <div id="timing" hidden></div>
+        <div id="details" hidden></div>
+        <div id="buttons">
+          <button id="route" data-icon="Route">Route group</button>
+          <button id="routeAll" data-icon="Zap" aria-label="Route all groups with guides" disabled>Route All</button>
+          <button id="ripup" data-icon="Trash2" aria-label="Remove selected route" hidden></button>
+        </div>
+        <div id="adjustment" hidden></div>
+        <button id="info" data-icon="Info">Routing preview</button>
+      </div>
+    </aside>
+  </main>
+  <dialog id="outline" aria-labelledby="outlineTitle">
+    <form id="outlineForm">
+      <div class="section-title"><h2 id="outlineTitle">Board outline</h2><button type="button" id="closeOutline" data-icon="X" aria-label="Close"></button></div>
+      <div class="chipFields">
+        <label>Width (mm)<input id="boardWidth" type="number" step="0.1" min="0.1" required inputmode="decimal"></label>
+        <label>Height (mm)<input id="boardHeight" type="number" step="0.1" min="0.1" required inputmode="decimal"></label>
+      </div>
+      <div class="outlineButtons">
+        <button type="button" id="fitContents" data-icon="Maximize">Fit to contents</button>
+        <button id="applySize" data-icon="Check">Apply</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="about">
+    <div class="section-title"><h2>Routing preview</h2><button id="closeInfo" data-icon="X" aria-label="Close"></button></div>
+    <dl>
+      <dt>Controller</dt><dd>XC7Z020-CLG400</dd>
+      <dt>Memory</dt><dd>2 × MT41K256M16TW</dd>
+      <dt>Stackup</dt><dd>JLC04161H-3313</dd>
+      <dt>Signal layers</dt><dd>F.Cu and B.Cu</dd>
+      <dt>Grid</dt><dd>0.1 mm</dd>
+      <dt>Scope</dt><dd>71 IC nets, 98 paths</dd>
+    </dl>
+    <p>These are preview paths between IC pads. Terminations, power routing, electrical signoff and KiCad DRC are outside this preview.</p>
+    <a href="https://github.com/AL-255/ddr-router-test" target="_blank" rel="noopener">Project on GitHub</a>
+  </dialog>
+  <div id="tooltip" role="tooltip" hidden></div>
+</body>
+</html>
