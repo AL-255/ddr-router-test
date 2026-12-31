@@ -972,6 +972,7 @@ def test_training_artifacts_kintex7_winner_and_renders_integrity() -> None:
         "rl_4layer_min_area_comparison.png",
         "rl_4layer_progress_series.png",
         "rl_4layer_kintex7_progress_series.png",
+        "xp_routing_guides_best_cases.png",
     ):
         plot_path = EVAL_PLOTS_DIR / plot_name
         assert plot_path.is_file(), f"Missing RL 4L evaluation plot: {plot_path}"
@@ -983,6 +984,7 @@ def test_training_artifacts_kintex7_winner_and_renders_integrity() -> None:
     for audit_name in (
         "diff_audit_zynq7020_0201_ck_dqs.png",
         "diff_audit_kintex7_0201_ck_dqs.png",
+        "xp_routing_guides_best_cases.png",
     ):
         audit_png = RENDERS_DIR / audit_name
         assert audit_png.is_file() and audit_png.stat().st_size > 80_000, (

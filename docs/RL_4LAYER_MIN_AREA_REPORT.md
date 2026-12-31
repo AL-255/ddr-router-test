@@ -102,4 +102,5 @@ Verified metadata from [benchmarks/rl_4layer_kintex7/stage0_coupled_diff_flyby_m
   - `benchmarks/eval_plots/rl_4layer_progress_series.png` & `rl_4layer_training_curves.png`
   - `benchmarks/renders/diff_audit_kintex7_0201_ck_dqs.png` & `benchmarks/renders/kintex7_stage0_coupled_diff_layer_vs_group.png`
   - `benchmarks/renders/rl_kintex7_progress_series/all_steps_same_scale_overview.png` (`1:1` scale `[0..110]×[0..82] mm`)
+  - `benchmarks/renders/xp_routing_guides_best_cases.png` & `benchmarks/eval_plots/xp_routing_guides_best_cases.png` (2×4 multi-stage XP routing-guides gallery across all 4 best `0201` cases, rendered by `benchmarks/render_xp_routing_guides.py`)
 - **Automated Verification:** `pytest tests/test_rl_4layer_planner.py` (`10/10` passed) and `pytest tests/test_xp_accordion.py tests/test_em_uncontrolled_via_tuning.py -q` (`31/31` passed).

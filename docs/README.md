@@ -92,6 +92,7 @@ Welcome to the **XP DDR Router for KiCad** documentation index and **new-compute
 - `benchmark_scorecard.{md,json}` / `generate_xp_scorecard.py` — 7-tier 30-board routing scorecard.
 - `run_eval_task1_zynq7020.py`, `run_eval_task2_kintex7.py`, `run_rl_database_passes.py` — Reproducible eval & dataset runners.
 - `run_rl_4layer_min_area.py` / `run_rl_4layer_kintex7.py` / `render_rl_4layer_progress_series.py` — Online 4L `0201` RL runners & progress-series renderer.
+- `render_xp_routing_guides.py` — Multi-stage XP routing-guides renderer (`CDT` mesh, `OER` escape portals, `SketchCorridor` ribbons & `M0` T-hub, coupled `CK/DQS` trombone bays, BGA neckdown collars, `softbox`, and `+2.50/+6.55 mm` anti-loop barrier) producing `renders/xp_routing_guides_best_cases.png` & `eval_plots/xp_routing_guides_best_cases.png`.
 - `rl_4layer_min_area/` — Saved Zynq-7020 `0201` checkpoints (`policy_checkpoint.{npz,json}`), `training_history.json`, `rollouts.jsonl`, `leaderboard.csv`, best PCBs.
 - `rl_4layer_kintex7/` — Kintex-7 `0201` Stage-0 coupled-diff PCB & metadata JSON.
 - `perf_prototypes/` — Preserved standalone C++17 / ARM64 NEON prototypes from the performance audit:

@@ -39,7 +39,7 @@ import numpy as np
 from matplotlib.collections import LineCollection, PatchCollection
 from matplotlib.gridspec import GridSpec, GridSpecFromSubplotSpec
 from matplotlib.lines import Line2D
-from matplotlib.patches import FancyBboxPatch, Polygon as MplPolygon, Rectangle
+from matplotlib.patches import FancyBboxPatch, Patch, Polygon as MplPolygon, Rectangle
 from shapely.geometry import Polygon
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -470,7 +470,7 @@ def draw_uniform_scale_pcb(
         if not compact_labels:
             ax.text(
                 gx0 + 1.1,
-                gy0 + 2.3,
+                gy0 + 1.3,
                 f"{full_w:.0f}×{full_h:.0f} mm Baseline ({full_w * full_h:,.0f} mm²)",
                 fontsize=6.9,
                 color="#6e7681",
@@ -501,13 +501,13 @@ def draw_uniform_scale_pcb(
             if is_smaller:
                 ax.text(
                     fx0 + 0.8,
-                    fy0 - 0.9,
+                    min(frame_h_mm - 1.4, fy0 + fl_h + 0.9),
                     f"{fl_w:.0f}×{fl_h:.0f} Prior 4L Floor",
                     fontsize=6.2 if compact_labels else 6.8,
                     fontweight="bold",
                     color=ACCENT_GOLD,
                     ha="left",
-                    va="bottom",
+                    va="top",
                     zorder=9,
                 )
 
@@ -534,15 +534,16 @@ def draw_uniform_scale_pcb(
         )
     )
 
-    # 3. Component courtyards + BGA pad texture + U1..U5 labels
+    # 3. Component courtyards + BGA pad texture + shifted IC package bounds
     fcu_patches = []
     bcu_patches = []
     pad_xs: List[float] = []
     pad_ys: List[float] = []
-    ic_labels: List[Tuple[str, float, float]] = []
+    ic_boxes: List[Tuple[str, float, float, float, float]] = []
 
     for ref, fp in sorted(board.footprints.items()):
         c_poly = fp.courtyard
+        is_ic = ref.upper().startswith("U")
         if c_poly is not None and not c_poly.is_empty and isinstance(c_poly, Polygon):
             c_xy = np.asarray(c_poly.exterior.coords, dtype=float)
             c_sh = np.column_stack([c_xy[:, 0] + tx, c_xy[:, 1] + ty])
@@ -550,10 +551,14 @@ def draw_uniform_scale_pcb(
                 bcu_patches.append(MplPolygon(c_sh, closed=True))
             else:
                 fcu_patches.append(MplPolygon(c_sh, closed=True))
-            if ref.upper().startswith("U"):
-                pt_c = c_poly.centroid
-                ic_labels.append((ref, float(pt_c.x) + tx, float(pt_c.y) + ty))
-        if ref.upper().startswith("U"):
+            if is_ic:
+                c_minx, c_miny, c_maxx, c_maxy = c_poly.bounds
+                ic_boxes.append((ref, float(c_minx) + tx, float(c_miny) + ty, float(c_maxx) + tx, float(c_maxy) + ty))
+        elif is_ic and fp.pads:
+            pxs_i = [float(p.pos.x) + tx for p in fp.pads]
+            pys_i = [float(p.pos.y) + ty for p in fp.pads]
+            ic_boxes.append((ref, min(pxs_i) - 0.8, min(pys_i) - 0.8, max(pxs_i) + 0.8, max(pys_i) + 0.8))
+        if is_ic:
             for pad in fp.pads:
                 pad_xs.append(float(pad.pos.x) + tx)
                 pad_ys.append(float(pad.pos.y) + ty)
@@ -695,19 +700,176 @@ def draw_uniform_scale_pcb(
                 zorder=9,
             )
 
-    # 6. IC designator labels + bottom-right VTT package badge pill (0402 VTT vs 0201 VTT)
-    for ref, ix, iy in ic_labels:
+    # 6. High-visibility IC package outlines above copper + easy-to-read callout pill badges & leader arrows
+    cu_top_samples: List[Tuple[float, float]] = []
+    for seg in board.segments:
+        if seg.net_id not in hs_ids or seg.length_mm <= 1e-5:
+            continue
+        x0s, y0s = float(seg.start.x) + tx, float(seg.start.y) + ty
+        x1s, y1s = float(seg.end.x) + tx, float(seg.end.y) + ty
+        cu_top_samples.append((x0s, y0s))
+        cu_top_samples.append((x1s, y1s))
+        cu_top_samples.append((0.5 * (x0s + x1s), 0.5 * (y0s + y1s)))
+    if alpha_out.rings:
+        for ring in alpha_out.rings:
+            for rx_i, ry_i in ring:
+                cu_top_samples.append((float(rx_i) + tx, float(ry_i) + ty))
+
+    ctrl_entries = [b for b in ic_boxes if b[0].upper() == "U1"]
+    if not ctrl_entries and ic_boxes:
+        # Fallback to largest-area IC as controller
+        ctrl_entries = [max(ic_boxes, key=lambda b: (b[3] - b[1]) * (b[4] - b[2]))]
+    ctrl_refs_set = {b[0] for b in ctrl_entries}
+    dram_entries = sorted(
+        [b for b in ic_boxes if b[0] not in ctrl_refs_set],
+        key=lambda b: 0.5 * (b[1] + b[3]),
+    )
+    is_4dram = len(dram_entries) >= 4
+
+    # 6A. Controller IC (U1) halo + Sky-Cyan frame + lower-BGA pill badge
+    for c_ref, ix0, iy0, ix1, iy1 in ctrl_entries:
+        ax.add_patch(
+            Rectangle(
+                (ix0, iy0),
+                ix1 - ix0,
+                iy1 - iy0,
+                fill=False,
+                edgecolor="#05080d",
+                linewidth=2.8 if compact_labels else 3.4,
+                zorder=10.3,
+            )
+        )
+        ax.add_patch(
+            Rectangle(
+                (ix0, iy0),
+                ix1 - ix0,
+                iy1 - iy0,
+                fill=False,
+                edgecolor="#38bdf8",
+                linewidth=1.45 if compact_labels else 1.85,
+                zorder=10.4,
+            )
+        )
+        u1_lbl = f"{c_ref} · 7K325T" if is_4dram else f"{c_ref} · Zynq-7020"
+        ux = 0.5 * (ix0 + ix1)
+        uy = iy0 + 0.73 * (iy1 - iy0)
         ax.text(
-            ix,
-            iy,
-            ref,
+            ux,
+            uy,
+            u1_lbl,
             ha="center",
             va="center",
-            fontsize=6.7 if compact_labels else 8.2,
+            fontsize=7.3 if compact_labels else 9.4,
             fontweight="bold",
-            color="#f8fafc",
-            zorder=10,
-            path_effects=[pe.withStroke(linewidth=2.2, foreground="#090d12")],
+            color="#f0f9ff",
+            zorder=11.5,
+            bbox=dict(
+                boxstyle="round,pad=0.24",
+                facecolor="#070d16",
+                edgecolor="#38bdf8",
+                linewidth=1.25 if compact_labels else 1.5,
+                alpha=0.94,
+            ),
+        )
+
+    # 6B. DDR3L DRAM ICs (U2..U5) halo + Gold-White frame + top callout pills with leader arrows
+    pill_targets: List[Tuple[str, float, float, float, float, float, float]] = []
+    pill_positions: List[Tuple[float, float]] = []
+    for d_idx, (d_ref, ix0, iy0, ix1, iy1) in enumerate(dram_entries):
+        ax.add_patch(
+            Rectangle(
+                (ix0, iy0),
+                ix1 - ix0,
+                iy1 - iy0,
+                fill=False,
+                edgecolor="#05080d",
+                linewidth=2.7 if compact_labels else 3.3,
+                zorder=10.3,
+            )
+        )
+        ax.add_patch(
+            Rectangle(
+                (ix0, iy0),
+                ix1 - ix0,
+                iy1 - iy0,
+                fill=False,
+                edgecolor="#fde047",
+                linewidth=1.40 if compact_labels else 1.80,
+                zorder=10.4,
+            )
+        )
+        # Compact corner designator inside bottom-left of DRAM frame
+        ax.text(
+            ix0 + 0.55,
+            iy1 - 0.45,
+            d_ref,
+            ha="left",
+            va="bottom",
+            fontsize=6.1 if compact_labels else 7.4,
+            fontweight="bold",
+            color="#fef9c3",
+            zorder=11.2,
+            path_effects=[pe.withStroke(linewidth=2.2, foreground="#05080d")],
+        )
+
+        dcx = 0.5 * (ix0 + ix1)
+        near_ys = [sy for sx, sy in cu_top_samples if (ix0 - 3.2) <= sx <= (ix1 + 3.2)]
+        y_cu_top = min(near_ys) if near_ys else iy0
+        y_clear_gap = 2.8 if compact_labels else 3.5
+
+        if not is_4dram and y_cu_top < 8.4:
+            # Full-frame 72x64 baseline where central ACC arch peaks near top border: place symmetrically in empty outer top corners
+            is_left_dram = d_idx == 0
+            px = max(8.8, ix0 - 5.2) if is_left_dram else min(frame_w_mm - 8.8, ix1 + 5.2)
+            py = 5.4
+        else:
+            px = dcx
+            py = max(3.1, min(iy0 - 3.0, y_cu_top - y_clear_gap))
+
+        pill_targets.append((d_ref, ix0, iy0, ix1, iy1, dcx, iy0))
+        pill_positions.append((px, py))
+
+    min_pill_dx = (13.4 if is_4dram else 16.0) if compact_labels else (15.0 if is_4dram else 18.0)
+    if len(pill_positions) >= 2:
+        xs_p = [p[0] for p in pill_positions]
+        for _ in range(4):
+            for idx_p in range(1, len(xs_p)):
+                gap = xs_p[idx_p] - xs_p[idx_p - 1]
+                if gap < min_pill_dx:
+                    push = 0.5 * (min_pill_dx - gap)
+                    xs_p[idx_p - 1] -= push
+                    xs_p[idx_p] += push
+        margin_x = 7.4 if compact_labels else 8.6
+        xs_p = [min(frame_w_mm - margin_x, max(margin_x, xv)) for xv in xs_p]
+        pill_positions = [(xs_p[i], pill_positions[i][1]) for i in range(len(pill_positions))]
+
+    for (d_ref, _ix0, _iy0, _ix1, _iy1, tx_anc, ty_anc), (px, py) in zip(pill_targets, pill_positions):
+        pill_txt = f"{d_ref} · DDR3" if (is_4dram and compact_labels) else f"{d_ref} · DDR3L"
+        ax.annotate(
+            pill_txt,
+            xy=(tx_anc, ty_anc - 0.10),
+            xytext=(px, py),
+            ha="center",
+            va="center",
+            fontsize=(6.5 if is_4dram else 7.1) if compact_labels else 8.8,
+            fontweight="bold",
+            color="#fefce8",
+            zorder=11.5,
+            bbox=dict(
+                boxstyle="round,pad=0.22",
+                facecolor="#090d14",
+                edgecolor="#fde047",
+                linewidth=1.15 if compact_labels else 1.4,
+                alpha=0.95,
+            ),
+            arrowprops=dict(
+                arrowstyle="-|>,head_length=0.44,head_width=0.25",
+                color="#fde047",
+                lw=1.25 if compact_labels else 1.55,
+                shrinkA=1.5,
+                shrinkB=0.8,
+                path_effects=[pe.withStroke(linewidth=2.6 if compact_labels else 3.1, foreground="#05080d")],
+            ),
         )
 
     vtt_pkg = detect_vtt_package_badge(board)
@@ -782,18 +944,20 @@ def render_single_step_card(step: StepFrameInfo, output_path: Path, *, dpi: int 
             figure=fig,
             left=0.048,
             right=0.978,
-            top=0.800,
+            top=0.784,
             bottom=0.035,
             height_ratios=[6.0, 1.15],
             wspace=0.11,
             hspace=0.16,
         )
 
-        fig.text(0.5, 0.958, t_lines[0], ha="center", va="center", fontsize=13.8, fontweight="bold", color=step.accent_color)
-        fig.text(0.5, 0.918, t_lines[1], ha="center", va="center", fontsize=10.0, fontweight="bold", color=TEXT_PRIMARY)
-        fig.text(0.5, 0.883, t_lines[2], ha="center", va="center", fontsize=9.3, color=TEXT_MUTED)
+        fig.text(0.5, 0.960, t_lines[0], ha="center", va="center", fontsize=13.8, fontweight="bold", color=step.accent_color)
+        fig.text(0.5, 0.922, t_lines[1], ha="center", va="center", fontsize=10.0, fontweight="bold", color=TEXT_PRIMARY)
+        fig.text(0.5, 0.888, t_lines[2], ha="center", va="center", fontsize=9.3, color=TEXT_MUTED)
 
         legend_handles = [
+            Patch(facecolor="#070d16", edgecolor="#38bdf8", linewidth=1.4, label="U1 SoC/FPGA IC"),
+            Patch(facecolor="#090d14", edgecolor="#fde047", linewidth=1.4, label="U2..Un DDR3L IC"),
             Line2D([0], [0], color="#E04644", lw=2.3, label="F.Cu"),
             Line2D([0], [0], color="#3B82F6", lw=2.3, label="B.Cu"),
             Line2D([0], [0], marker="o", color="none", markerfacecolor="#D4AF37", markersize=5.5, label="Via"),
@@ -811,13 +975,13 @@ def render_single_step_card(step: StepFrameInfo, output_path: Path, *, dpi: int 
         fig.legend(
             handles=legend_handles,
             loc="upper center",
-            bbox_to_anchor=(0.5, 0.855),
-            ncol=len(legend_handles),
-            fontsize=7.9,
+            bbox_to_anchor=(0.5, 0.862),
+            ncol=7,
+            fontsize=7.7,
             facecolor=PANEL_COLOR,
             edgecolor=BORDER_COLOR,
             framealpha=0.95,
-            handlelength=1.5,
+            handlelength=1.45,
             columnspacing=0.95,
         )
 
@@ -1479,6 +1643,8 @@ def plot_all_steps_same_scale_overview(
         )
 
         legend_handles = [
+            Patch(facecolor="#070d16", edgecolor="#38bdf8", linewidth=1.4, label="U1 SoC/FPGA IC"),
+            Patch(facecolor="#090d14", edgecolor="#fde047", linewidth=1.4, label="U2..Un DDR3L IC"),
             Line2D([0], [0], color="#00F5FF", lw=2.3, label="CK Diff"),
             Line2D([0], [0], color="#FF2E93", lw=2.3, label="DQS Diff"),
             Line2D([0], [0], color="#FFB800", lw=2.1, label="ACC+RST"),
@@ -1502,12 +1668,12 @@ def plot_all_steps_same_scale_overview(
             loc="upper center",
             bbox_to_anchor=(0.5, 1.0 - (0.94 / fig_h)),
             ncol=len(legend_handles),
-            fontsize=8.2,
+            fontsize=7.9 if is_k7 else 8.1,
             facecolor=PANEL_COLOR,
             edgecolor=BORDER_COLOR,
             framealpha=0.96,
-            handlelength=1.55,
-            columnspacing=0.98,
+            handlelength=1.4,
+            columnspacing=0.82,
         )
 
         for idx in range(nrows * ncols):
@@ -2122,6 +2288,8 @@ def plot_rl_4layer_training_curves_and_comparison() -> Tuple[Path, Path]:
         )
 
         handles_all = [
+            Patch(facecolor="#070d16", edgecolor="#38bdf8", linewidth=1.4, label="U1 SoC/FPGA IC"),
+            Patch(facecolor="#090d14", edgecolor="#fde047", linewidth=1.4, label="U2..Un DDR3L IC"),
             Line2D([0], [0], color="#E04644", lw=2.4, label="F.Cu"),
             Line2D([0], [0], color="#3B82F6", lw=2.4, label="B.Cu"),
             Line2D([0], [0], marker="o", color="none", markerfacecolor="#D4AF37", markersize=5.8, label="Via"),
