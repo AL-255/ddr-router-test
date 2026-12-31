@@ -2416,7 +2416,7 @@ def search_vectorized_accordion_bay(
     normal = np.array([-unit[1], unit[0]], dtype=float)
     w = seg.width_mm
     half_w = 0.5 * w
-    eff_self = max(0.180, space.self_gap_mm if self_gap_mm is None else float(self_gap_mm))
+    eff_self = max(0.125, space.self_gap_mm if self_gap_mm is None else float(self_gap_mm))
     hp = w + eff_self
     lead = 0.16 if length < 1.45 else (0.22 if length < 2.20 else 0.28)
     avail_span = length - 2.0 * lead
@@ -2665,11 +2665,11 @@ def run_shared_branch_vectorized_tuning(
     eff_self_tiers = (
         list(self_gap_tiers)
         if self_gap_tiers is not None
-        else [0.46, 0.38, 0.30, 0.22]
+        else [0.46, 0.38, 0.30, 0.22, 0.165]
     )
-    ext_list = list(gap_tiers) if gap_tiers else [0.28, 0.19, 0.14]
+    ext_list = list(gap_tiers) if gap_tiers else [0.28, 0.19, 0.13, 0.108, 0.108]
     while len(ext_list) < len(eff_self_tiers):
-        ext_list.append(max(0.115, ext_list[-1]))
+        ext_list.append(max(0.108, ext_list[-1]))
 
     # Two macro-epochs: Epoch 0 distributes bulk deficits at wide spacing,
     # Epoch 1 rebuilds exact EM net graphs and runs sub-mm 45° trapezoid fine-trim down to 1.15 mm!

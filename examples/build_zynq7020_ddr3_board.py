@@ -208,8 +208,19 @@ def _via(nid: int, x: float, y: float, tag: str, size: float = 0.40, drill: floa
     )
 
 
-def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
+def build_real_zynq7020_ddr3_unrouted_board(
+    out_pcb: Path,
+    *,
+    termination_package: str = "0201",
+) -> None:
     """Emit the real official-footprint 71-net Zynq-7020 + 2x DDR3L board + `.kicad_pro`."""
+    if termination_package not in ("0201", "0402"):
+        raise ValueError(
+            f"Unsupported termination_package={termination_package!r}; expected '0201' or '0402'"
+        )
+    is_0201 = termination_package == "0201"
+    term_fp_name = "R_0201_0603Metric" if is_0201 else "R_0402_1005Metric"
+    term_pad_dx = 0.32 if is_0201 else 0.51
     all_hs = sorted(set(U1_BANK502_SIGNALS.values()))
     assert len(all_hs) == 71
     net_names = [
@@ -319,31 +330,59 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
     _fanout_bga_non_ddr("U3", U3_POS, u3_map, is_u1=False)
 
     # 3. 26x VTT 49.9-ohm termination resistors around U3 (zero-cage 4-layer split F.Cu/B.Cu):
-    #   - 5x F.Cu West (x=41.3, y=14.2..19.0)
-    #   - 6x F.Cu East-upper (x=56.3, y=14.2..20.2)
-    #   - 2x F.Cu East-lower (x=56.3, y=22.8..24.0, B.Cu VTT tie -> 2.6mm open F.Cu window!)
-    #   - 2x F.Cu NW + 2x F.Cu NE (y=11.5, x=45.2/46.4 and x=51.2/52.4, leaving center alley 47.4..50.2 open!)
-    #   - 9x B.Cu North (y=9.6, x=43.8..53.4) for FB nets (U2->U3->VTT on B.Cu!)
-    vtt_rail_w = 40.79
-    vtt_rail_e = 56.81
-    vtt_y_w0 = 14.2
-    vtt_y_wl0 = 20.2
-    vtt_y_et0 = 11.4
-    vtt_y_e0 = 15.0
-    vtt_y_el0 = 22.8
-    vtt_step = 1.20
-    vtt_tie_y = 7.89
+    if is_0201:
+        rx_west = 43.28
+        rx_east = 54.58
+        vtt_rail_w = 42.96
+        vtt_rail_e = 54.90
+        vtt_y_w0 = 14.6
+        vtt_y_wl0 = 20.0
+        vtt_step_w = 0.90
+        vtt_y_et0 = 11.4
+        vtt_y_e0 = 14.6
+        vtt_y_el0 = 21.6
+        vtt_step_e = 0.95
+        north_xs = (44.8, 45.7, 51.9, 52.8)
+        north_ry = 10.68
+        north_p2_y = round(north_ry - term_pad_dx, 4)  # 10.36
+        north_via_y = 9.70
+        w_top_via_y = 13.8
+        wl_via_y = 19.2
+        et_via_y = 10.70
+        eu_via_y = 13.85
+        el_via_y = 20.85
+    else:
+        rx_west = 41.3
+        rx_east = 56.3
+        vtt_rail_w = 40.79
+        vtt_rail_e = 56.81
+        vtt_y_w0 = 14.2
+        vtt_y_wl0 = 20.2
+        vtt_step_w = 1.20
+        vtt_y_et0 = 11.4
+        vtt_y_e0 = 15.0
+        vtt_y_el0 = 22.8
+        vtt_step_e = 1.20
+        north_xs = (44.6, 45.8, 51.8, 53.0)
+        north_ry = 10.4
+        north_p2_y = 9.89
+        north_via_y = 9.1
+        w_top_via_y = 13.2
+        wl_via_y = round(vtt_y_wl0 - 0.8, 4)
+        et_via_y = round(vtt_y_et0 - 0.8, 4)
+        eu_via_y = round(vtt_y_e0 - 0.8, 4)
+        el_via_y = round(vtt_y_el0 - 0.8, 4)
+
     r_idx = 1
     for i, tnet in enumerate(VTT_WEST_NETS):
-        rx = 41.3
-        ry = round(vtt_y_w0 + i * vtt_step, 4)
+        ry = round(vtt_y_w0 + i * vtt_step_w, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 180.0),
+                at_xy_rot=(rx_west, ry, 180.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
@@ -351,15 +390,14 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         )
         r_idx += 1
     for i, tnet in enumerate(VTT_WEST_LOWER_NETS):
-        rx = 41.3
-        ry = round(vtt_y_wl0 + i * vtt_step, 4)
+        ry = round(vtt_y_wl0 + i * vtt_step_w, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 180.0),
+                at_xy_rot=(rx_west, ry, 180.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
@@ -367,15 +405,14 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         )
         r_idx += 1
     for i, tnet in enumerate(VTT_EAST_TOP_NETS):
-        rx = 56.3
-        ry = round(vtt_y_et0 + i * vtt_step, 4)
+        ry = round(vtt_y_et0 + i * vtt_step_e, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 0.0),
+                at_xy_rot=(rx_east, ry, 0.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
@@ -383,15 +420,14 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         )
         r_idx += 1
     for i, tnet in enumerate(VTT_EAST_UPPER_NETS):
-        rx = 56.3
-        ry = round(vtt_y_e0 + i * vtt_step, 4)
+        ry = round(vtt_y_e0 + i * vtt_step_e, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 0.0),
+                at_xy_rot=(rx_east, ry, 0.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
@@ -399,50 +435,45 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         )
         r_idx += 1
     for i, tnet in enumerate(VTT_EAST_LOWER_NETS):
-        rx = 56.3
-        ry = round(vtt_y_el0 + i * vtt_step, 4)
+        ry = round(vtt_y_el0 + i * vtt_step_e, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 0.0),
+                at_xy_rot=(rx_east, ry, 0.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
             )
         )
         r_idx += 1
-    # 2 NW + 2 NE F.Cu pairs at y=10.4 (clear of U3 courtyard y=11.45! rot=90: pad 1 south y=10.91, pad 2 north y=9.89)
-    # Center gap x=46.4..51.2 (4.8mm wide -> 13 parallel 3W F.Cu tracks!)
-    for tnet, rx in zip(VTT_NW_NETS + VTT_NE_NETS, (44.6, 45.8, 51.8, 53.0)):
+    # 2 NW + 2 NE F.Cu pairs north of U3 courtyard
+    for tnet, rx in zip(VTT_NW_NETS + VTT_NE_NETS, north_xs):
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, 10.4, 90.0),
+                at_xy_rot=(rx, north_ry, 90.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 hide_ref=True,
                 hide_val=True,
             )
         )
         r_idx += 1
-    # 9x B.Cu East R_VTT18..26 at x=56.3, y=11.4..21.0: pad 1 WEST (x=55.79) facing U3:E,
-    # pad 2 EAST (x=56.81) sitting directly on vtt_bcu_e! Every FB+CK net flows monotonically
-    # left-to-right on B.Cu: U2 -> inter-DRAM corridor -> U3:W -> U3 via -> U3:E -> R_VTT!
+    # 9x B.Cu East R_VTT18..26: pad 1 WEST facing U3:E, pad 2 EAST on vtt_bcu_e
     for i, tnet in enumerate(VTT_BCU_NETS):
-        rx = 56.3
-        ry = round(11.4 + i * vtt_step, 4)
+        ry = round(11.4 + i * vtt_step_e, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="49.9",
-                at_xy_rot=(rx, ry, 180.0),  # B.Cu flipped: pad 1 west x=55.79, pad 2 east x=56.81 on vtt_bcu_e
+                at_xy_rot=(rx_east, ry, 180.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
                 layer="B.Cu",
                 hide_ref=True,
@@ -450,68 +481,68 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
             )
         )
         r_idx += 1
-    y_bot_w = round(vtt_y_w0 + (len(VTT_WEST_NETS) - 1) * vtt_step, 4)
-    y_bot_wl = round(vtt_y_wl0 + (len(VTT_WEST_LOWER_NETS) - 1) * vtt_step, 4)
-    y_bot_et = round(vtt_y_et0 + (len(VTT_EAST_TOP_NETS) - 1) * vtt_step, 4)
-    y_bot_eu = round(vtt_y_e0 + (len(VTT_EAST_UPPER_NETS) - 1) * vtt_step, 4)
-    y_bot_el = round(vtt_y_el0 + (len(VTT_EAST_LOWER_NETS) - 1) * vtt_step, 4)
-    # Short local bank bus bars on F.Cu + B.Cu East, united cleanly via In2.Cu (ZERO F.Cu VTT walls,
-    # ZERO B.Cu perimeter/north VTT walls blocking high-speed XP ribbons!)
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, 13.2, vtt_rail_w, y_bot_w, 0.30, "vtt_rail_w"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, round(vtt_y_wl0 - 0.8, 4), vtt_rail_w, y_bot_wl, 0.30, "vtt_rail_wl"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_et0 - 0.8, 4), vtt_rail_e, y_bot_et, 0.30, "vtt_rail_et"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_e0 - 0.8, 4), vtt_rail_e, y_bot_eu, 0.30, "vtt_rail_eu"))
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, round(vtt_y_el0 - 0.8, 4), vtt_rail_e, y_bot_el, 0.30, "vtt_rail_el"))
-    # Local B.Cu East pad-2 spine uniting R_VTT18..26 (y=11.4..21.0) -> shares East vias on x=56.81
-    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_e, round(vtt_y_et0 - 0.8, 4), vtt_rail_e, round(vtt_y_el0 - 0.8, 4), 0.30, "vtt_bcu_e"))
-    _add_via(nid["VTT"], vtt_rail_w, 13.2, "vtt_tie_w")
-    _add_via(nid["VTT"], vtt_rail_w, round(vtt_y_wl0 - 0.8, 4), "vtt_tie_wl")
-    _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_et0 - 0.8, 4), "vtt_tie_et")
-    _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_e0 - 0.8, 4), "vtt_tie_eu")
-    _add_via(nid["VTT"], vtt_rail_e, round(vtt_y_el0 - 0.8, 4), "vtt_tie_el")
-    # NW/NE F.Cu pair VTT bridges -> local vias right north of pad-2s, tied on In2.Cu!
-    segs.append(_seg(nid["VTT"], "F.Cu", 44.6, 9.89, 45.8, 9.89, 0.25, "vtt_nw_f"))
-    segs.append(_seg(nid["VTT"], "F.Cu", 44.6, 9.89, 44.6, 9.1, 0.25, "vtt_nw_f2"))
-    _add_via(nid["VTT"], 44.6, 9.1, "vtt_nw_via")
-    segs.append(_seg(nid["VTT"], "F.Cu", 51.8, 9.89, 53.0, 9.89, 0.25, "vtt_ne_f"))
-    segs.append(_seg(nid["VTT"], "F.Cu", 53.0, 9.89, 53.0, 9.1, 0.25, "vtt_ne_f2"))
-    _add_via(nid["VTT"], 53.0, 9.1, "vtt_ne_via")
-    # Clean DC VTT spine on In2.Cu uniting all VTT banks (KiCad refills VDD_DDR zone cleanly around it!)
+    y_bot_w = max(round(vtt_y_w0 + (len(VTT_WEST_NETS) - 1) * vtt_step_w, 4), 17.8 if is_0201 else 0.0)
+    y_bot_wl = round(vtt_y_wl0 + (len(VTT_WEST_LOWER_NETS) - 1) * vtt_step_w, 4)
+    y_bot_et = round(vtt_y_et0 + (len(VTT_EAST_TOP_NETS) - 1) * vtt_step_e, 4)
+    y_bot_eu = max(round(vtt_y_e0 + (len(VTT_EAST_UPPER_NETS) - 1) * vtt_step_e, 4), 18.6 if is_0201 else 0.0)
+    y_bot_el = round(vtt_y_el0 + (len(VTT_EAST_LOWER_NETS) - 1) * vtt_step_e, 4)
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, w_top_via_y, vtt_rail_w, y_bot_w, 0.25 if is_0201 else 0.30, "vtt_rail_w"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_w, wl_via_y, vtt_rail_w, y_bot_wl, 0.25 if is_0201 else 0.30, "vtt_rail_wl"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, et_via_y, vtt_rail_e, y_bot_et, 0.25 if is_0201 else 0.30, "vtt_rail_et"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, eu_via_y, vtt_rail_e, y_bot_eu, 0.25 if is_0201 else 0.30, "vtt_rail_eu"))
+    segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, el_via_y, vtt_rail_e, y_bot_el, 0.25 if is_0201 else 0.30, "vtt_rail_el"))
+    segs.append(_seg(nid["VTT"], "B.Cu", vtt_rail_e, et_via_y, vtt_rail_e, el_via_y, 0.25 if is_0201 else 0.30, "vtt_bcu_e"))
+    _add_via(nid["VTT"], vtt_rail_w, w_top_via_y, "vtt_tie_w")
+    _add_via(nid["VTT"], vtt_rail_w, wl_via_y, "vtt_tie_wl")
+    _add_via(nid["VTT"], vtt_rail_e, et_via_y, "vtt_tie_et")
+    _add_via(nid["VTT"], vtt_rail_e, eu_via_y, "vtt_tie_eu")
+    _add_via(nid["VTT"], vtt_rail_e, el_via_y, "vtt_tie_el")
+    segs.append(_seg(nid["VTT"], "F.Cu", north_xs[0], north_p2_y, north_xs[1], north_p2_y, 0.22 if is_0201 else 0.25, "vtt_nw_f"))
+    segs.append(_seg(nid["VTT"], "F.Cu", north_xs[0], north_p2_y, north_xs[0], north_via_y, 0.22 if is_0201 else 0.25, "vtt_nw_f2"))
+    _add_via(nid["VTT"], north_xs[0], north_via_y, "vtt_nw_via")
+    segs.append(_seg(nid["VTT"], "F.Cu", north_xs[2], north_p2_y, north_xs[3], north_p2_y, 0.22 if is_0201 else 0.25, "vtt_ne_f"))
+    segs.append(_seg(nid["VTT"], "F.Cu", north_xs[3], north_p2_y, north_xs[3], north_via_y, 0.22 if is_0201 else 0.25, "vtt_ne_f2"))
+    _add_via(nid["VTT"], north_xs[3], north_via_y, "vtt_ne_via")
     aux_in2_links: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = [
-        ("VTT", (vtt_rail_w, round(vtt_y_wl0 - 0.8, 4)), (vtt_rail_w, 13.2)),
-        ("VTT", (vtt_rail_w, 13.2), (44.6, 9.1)),
-        ("VTT", (44.6, 9.1), (53.0, 9.1)),
-        ("VTT", (53.0, 9.1), (vtt_rail_e, round(vtt_y_et0 - 0.8, 4))),
-        ("VTT", (vtt_rail_e, round(vtt_y_et0 - 0.8, 4)), (vtt_rail_e, round(vtt_y_e0 - 0.8, 4))),
-        ("VTT", (vtt_rail_e, round(vtt_y_e0 - 0.8, 4)), (vtt_rail_e, round(vtt_y_el0 - 0.8, 4))),
+        ("VTT", (vtt_rail_w, wl_via_y), (vtt_rail_w, w_top_via_y)),
+        ("VTT", (vtt_rail_w, w_top_via_y), (north_xs[0], north_via_y)),
+        ("VTT", (north_xs[0], north_via_y), (north_xs[3], north_via_y)),
+        ("VTT", (north_xs[3], north_via_y), (vtt_rail_e, et_via_y)),
+        ("VTT", (vtt_rail_e, et_via_y), (vtt_rail_e, eu_via_y)),
+        ("VTT", (vtt_rail_e, eu_via_y), (vtt_rail_e, el_via_y)),
     ]
 
-    # 4. R_RST (4.7k pull-down on DDR_DRST_B to GND) tucked tightly NE of U3 (<=3mm!)
+    # 4. R_RST (4.7k pull-down on DDR_DRST_B to GND) tucked tightly NE of U3
+    rst_rx = 54.58 if is_0201 else 56.3
+    rst_ry = 9.80 if is_0201 else 9.2
+    rst_gnd_vx = 55.56 if is_0201 else 57.5
     footprints.append(
         embed_official_footprint(
             "Resistor_SMD",
-            "R_0402_1005Metric",
+            term_fp_name,
             reference="R_RST",
             value="4.7k",
-            at_xy_rot=(56.3, 9.2, 0.0),
+            at_xy_rot=(rst_rx, rst_ry, 0.0),
             pad_nets={"1": (nid["DDR_DRST_B"], "DDR_DRST_B"), "2": (nid["GND"], "GND")},
             hide_ref=False,
             hide_val=True,
         )
     )
-    _add_via(nid["GND"], 57.5, 9.2, "rst_gnd_via")
-    segs.append(_seg(nid["GND"], "F.Cu", 56.81, 9.2, 57.5, 9.2, 0.20, "rst_gnd_seg"))
+    _add_via(nid["GND"], rst_gnd_vx, rst_ry, "rst_gnd_via")
+    segs.append(_seg(nid["GND"], "F.Cu", round(rst_rx + term_pad_dx, 4), rst_ry, rst_gnd_vx, rst_ry, 0.20, "rst_gnd_seg"))
 
-    # 5. R_ZQ1 (240 ohm on U2_ZQ) & R_ZQ2 (240 ohm on U3_ZQ) tucked <= 3.0mm from DRAM courtyards!
+    # 5. R_ZQ1 (240 ohm on U2_ZQ) & R_ZQ2 (240 ohm on U3_ZQ) tucked tightly beside DRAM courtyards
     aux_bcu_links: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
-    for rref, zqnet, rx, ry, rrot in (
-        ("R_ZQ1", "U2_ZQ", 16.2, 16.2, 180.0),
-        ("R_ZQ2", "U3_ZQ", 41.8, 22.8, 0.0),
-    ):
+    zq_specs = (
+        (("R_ZQ1", "U2_ZQ", 16.70, 16.2, 180.0), ("R_ZQ2", "U3_ZQ", 43.28, 22.8, 0.0))
+        if is_0201
+        else (("R_ZQ1", "U2_ZQ", 16.2, 16.2, 180.0), ("R_ZQ2", "U3_ZQ", 41.8, 22.8, 0.0))
+    )
+    for rref, zqnet, rx, ry, rrot in zq_specs:
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=rref,
                 value="240",
                 at_xy_rot=(rx, ry, rrot),
@@ -521,18 +552,23 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
             )
         )
         sx = 1.0 if rrot == 180.0 else -1.0
-        r1x = round(rx + sx * 0.51, 4)
-        rvx, rvy = round(r1x, 4), round(ry + 1.0, 4)
+        r1x = round(rx + sx * term_pad_dx, 4)
+        r2x = round(rx - sx * term_pad_dx, 4)
+        if is_0201 and zqnet == "U3_ZQ":
+            # Drop U3_ZQ via north (21.9) and GND via south (23.7) to keep >= 1.2 mm from U3 (44.8) power vias!
+            rvx, rvy = r1x, round(ry - 0.90, 4)
+            gvx, gvy = r2x, round(ry + 0.90, 4)
+        else:
+            rvx, rvy = r1x, round(ry + 1.0, 4)
+            gvx, gvy = round(rx - sx * (0.98 if is_0201 else 1.2), 4), ry
         _add_via(nid[zqnet], rvx, rvy, f"{rref}_pad_via")
         segs.append(_seg(nid[zqnet], "F.Cu", rvx, rvy, r1x, ry, 0.14, f"{rref}_f1"))
         if zqnet == "U3_ZQ":
-            # Route DC U3_ZQ cleanly on In2.Cu so B.Cu U3:W stays 100% open for all DDR signals!
             aux_in2_links.append((zqnet, non_ddr_bga_vias[zqnet][0], (rvx, rvy)))
         else:
             aux_bcu_links.append((zqnet, non_ddr_bga_vias[zqnet][0], (rvx, rvy)))
-        gvx = round(rx - sx * 1.2, 4)
-        _add_via(nid["GND"], gvx, ry, f"{rref}_gnd_via")
-        segs.append(_seg(nid["GND"], "F.Cu", round(rx - sx * 0.51, 4), ry, gvx, ry, 0.20, f"{rref}_gnd"))
+        _add_via(nid["GND"], gvx, gvy, f"{rref}_gnd_via")
+        segs.append(_seg(nid["GND"], "F.Cu", r2x, ry, gvx, gvy, 0.20, f"{rref}_gnd"))
 
     # 6. R_VRN (80.6 ohm to VDD_DDR) & R_VRP (80.6 ohm to GND) tucked <= 2mm below U1 south courtyard!
     for rref, vnet, pwr_net, rx, ry in (
@@ -542,7 +578,7 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
-                "R_0402_1005Metric",
+                term_fp_name,
                 reference=rref,
                 value="80.6",
                 at_xy_rot=(rx, ry, 0.0),
@@ -551,12 +587,12 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
                 hide_val=True,
             )
         )
-        r1x = round(rx - 0.51, 4)
+        r1x = round(rx - term_pad_dx, 4)
         rvx, rvy = r1x, round(ry - 0.95, 4)
         _add_via(nid[vnet], rvx, rvy, f"{rref}_pad_via")
         segs.append(_seg(nid[vnet], "F.Cu", rvx, rvy, r1x, ry, 0.14, f"{rref}_f1"))
         aux_bcu_links.append((vnet, non_ddr_bga_vias[vnet][0], (rvx, rvy)))
-        r2x = round(rx + 0.51, 4)
+        r2x = round(rx + term_pad_dx, 4)
         pvx, pvy = r2x, round(ry + 0.95, 4)
         _add_via(nid[pwr_net], pvx, pvy, f"{rref}_pwr_via")
         segs.append(_seg(nid[pwr_net], "F.Cu", r2x, ry, pvx, pvy, 0.20, f"{rref}_pwr"))
@@ -624,14 +660,14 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         ("C8", "100nF", 16.2, 22.0, "VDD_DDR"),
         ("C9", "100nF", 16.2, 13.4, "VDD_DDR"),
         ("C10", "4.7uF", 16.2, 24.8, "VDD_DDR"),
-        ("C11", "100nF", 59.0, 22.8, "VDD_DDR"),
-        ("C12", "100nF", 59.0, 25.4, "VDD_DDR"),
-        ("C13", "100nF", 59.0, 28.0, "VDD_DDR"),
-        ("C14", "4.7uF", 59.0, 30.6, "VDD_DDR"),
-        ("C15", "100nF", 38.8, 14.2, "VTT"),
-        ("C16", "100nF", 38.8, 17.8, "VTT"),
-        ("C17", "100nF", 58.8, 15.0, "VTT"),
-        ("C18", "4.7uF", 58.8, 18.6, "VTT"),
+        ("C11", "100nF", 56.25 if is_0201 else 59.0, 11.8 if is_0201 else 22.8, "VDD_DDR"),
+        ("C12", "100nF", 56.25 if is_0201 else 59.0, 21.2 if is_0201 else 25.4, "VDD_DDR"),
+        ("C13", "100nF", 56.25 if is_0201 else 59.0, 23.4 if is_0201 else 28.0, "VDD_DDR"),
+        ("C14", "4.7uF", 56.25 if is_0201 else 59.0, 25.6 if is_0201 else 30.6, "VDD_DDR"),
+        ("C15", "100nF", 41.55 if is_0201 else 38.8, 14.2, "VTT"),
+        ("C16", "100nF", 41.55 if is_0201 else 38.8, 17.8, "VTT"),
+        ("C17", "100nF", 56.25 if is_0201 else 58.8, 15.0, "VTT"),
+        ("C18", "4.7uF", 56.25 if is_0201 else 58.8, 18.6, "VTT"),
     ]
     for cref, cval, cx, cy, pnet in decap_specs:
         is_west_vtt = (pnet == "VTT" and cx < U3_POS[0])
@@ -651,15 +687,25 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
         )
         if is_west_vtt:
             p1x, p2x = round(cx + 0.48, 4), round(cx - 0.48, 4)
-            gvx = round(cx - 1.25, 4)
-            _add_via(nid["GND"], gvx, cy, f"{cref}_gnd_via")
-            segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, gvx, cy, 0.20, f"{cref}_gnd_s"))
+            if is_0201:
+                gvy = round(cy + 0.95, 4)
+                _add_via(nid["GND"], p2x, gvy, f"{cref}_gnd_via")
+                segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, p2x, gvy, 0.20, f"{cref}_gnd_s"))
+            else:
+                gvx = round(cx - 1.25, 4)
+                _add_via(nid["GND"], gvx, cy, f"{cref}_gnd_via")
+                segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, gvx, cy, 0.20, f"{cref}_gnd_s"))
             segs.append(_seg(nid["VTT"], "F.Cu", p1x, cy, vtt_rail_w, cy, 0.25, f"{cref}_vtt_s"))
         elif is_east_vtt:
             p1x, p2x = round(cx - 0.48, 4), round(cx + 0.48, 4)
-            gvx = round(cx + 1.25, 4)
-            _add_via(nid["GND"], gvx, cy, f"{cref}_gnd_via")
-            segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, gvx, cy, 0.20, f"{cref}_gnd_s"))
+            if is_0201:
+                gvy = round(cy + 0.95, 4)
+                _add_via(nid["GND"], p2x, gvy, f"{cref}_gnd_via")
+                segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, p2x, gvy, 0.20, f"{cref}_gnd_s"))
+            else:
+                gvx = round(cx + 1.25, 4)
+                _add_via(nid["GND"], gvx, cy, f"{cref}_gnd_via")
+                segs.append(_seg(nid["GND"], "F.Cu", p2x, cy, gvx, cy, 0.20, f"{cref}_gnd_s"))
             segs.append(_seg(nid["VTT"], "F.Cu", vtt_rail_e, cy, p1x, cy, 0.25, f"{cref}_vtt_s"))
         else:
             # Compact symmetric vertical-drop vias (0.96mm apart, zero horizontal neighbor clash!)
@@ -937,6 +983,34 @@ def build_real_zynq7020_ddr3_unrouted_board(out_pcb: Path) -> None:
 
 
 if __name__ == "__main__":
-    target = Path("examples/zynq7020_ddr3_unrouted.kicad_pcb")
-    build_real_zynq7020_ddr3_unrouted_board(target)
-    print(f"Generated {target} ({target.stat().st_size} bytes)")
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Build the 71-net Zynq-7020 CLG400 + 2x DDR3L unrouted KiCad 10 PCB."
+    )
+    parser.add_argument(
+        "--termination-package",
+        choices=("0201", "0402"),
+        default="0201",
+        help="SMD package size for termination/calibration resistors (default: 0201).",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="Output .kicad_pcb path (defaults to compact_zynq7020/zynq7020_0201_unrouted.kicad_pcb for 0201).",
+    )
+    args = parser.parse_args()
+    default_out = (
+        Path("examples/compact_zynq7020/zynq7020_0201_unrouted.kicad_pcb")
+        if args.termination_package == "0201"
+        else Path("examples/zynq7020_ddr3_unrouted.kicad_pcb")
+    )
+    target = args.out if args.out is not None else default_out
+    build_real_zynq7020_ddr3_unrouted_board(
+        target,
+        termination_package=args.termination_package,
+    )
+    print(
+        f"Generated {target} ({target.stat().st_size} bytes, termination_package={args.termination_package})"
+    )

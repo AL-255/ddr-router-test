@@ -1358,11 +1358,11 @@ def _coupled_trombone_wave_points(
 
     tangent, normal, span_mm = _unit_frame(origin, end)
     d_miter = half_c2c_mm * _TAN_22_5
-    # Keep >= 0.35 mm straight baseline flats at BOTH ends so offset_polyline_mitered
-    # preserves exact pure normal offset (+/-half_c2c * normal) at origin and end!
-    min_lead = max(0.36, d_miter + 0.24)
+    # Keep straight baseline flats at BOTH ends so offset_polyline_mitered preserves
+    # exact pure normal offset (+/-half_c2c * normal) at origin and end.
+    min_lead = max(0.26, d_miter + 0.14) if use_u_lobes else max(0.36, d_miter + 0.24)
     usable = span_mm - 2.0 * min_lead
-    if usable <= 0.50:
+    if usable <= 0.42:
         return None
 
     amp_pos = amplitude_mm
@@ -1427,36 +1427,81 @@ def _coupled_trombone_wave_points(
         pts[-1] = end
         return _dedup_points(pts)
 
-    # Wide-pitch 45-deg-mitered U-lobe fallback (spaced >= 1.55 mm E2E so cross-lobe gap > 1.50 mm EM cutoff!)
-    wide_hp = max(half_pitch_mm, 2.0 * half_c2c_mm + 1.62)
-    m = min(0.38 * wide_hp, 0.5 * (wide_hp - 2.0 * d_miter - 0.14))
+    # Coupled 45-deg-mitered U-lobe fallback (wide >= 1.55 mm gap first, then compact 3.5W-4.5W
+    # >= 0.54 mm gap + bilateral alternating U-lobes for high extra length in >= 1.90 mm spans).
     m_min = (2.0 * d_miter + 0.12) / _SQRT2
-    if m < m_min or amp_pos < 2.0 * m + 0.14:
-        return None
-    base_between = max(2.0 * d_miter + 0.18, wide_hp - 2.0 * m)
-    lobe_span = wide_hp + 2.0 * m
-    total_w = num_lobes * lobe_span + (num_lobes - 1) * base_between
-    if total_w > usable + 1e-6:
-        return None
-    s = min_lead + 0.5 * (usable - total_w)
-    _emit(s, 0.0)
-    for k in range(num_lobes):
-        if k > 0:
-            s += base_between
+    wide_hp = max(half_pitch_mm, 2.0 * half_c2c_mm + 1.62)
+    compact_hp = max(half_pitch_mm, 2.0 * half_c2c_mm + 0.54)
+    hp_candidates = (wide_hp,) if abs(wide_hp - compact_hp) < 0.05 else (wide_hp, compact_hp)
+    for hp_u in hp_candidates:
+        m = min(0.38 * hp_u, 0.5 * (hp_u - 2.0 * d_miter - 0.14))
+        if m < m_min:
+            continue
+        base_between = max(2.0 * d_miter + 0.18, hp_u - 2.0 * m)
+        lobe_span = hp_u + 2.0 * m
+        if bilateral and num_lobes >= 2:
+            # Bilateral alternating U-lobes share the horizontal baseline crossing cleanly
+            step_between = max(2.0 * d_miter + 0.16, hp_u - 2.0 * m)
+            total_w = num_lobes * lobe_span + (num_lobes - 1) * step_between
+            if total_w > usable + 1e-6:
+                continue
+            ok_amps = True
+            cur_s = side
+            for k in range(num_lobes):
+                ak = amp_pos if cur_s == side else amp_neg
+                if ak < 2.0 * m + 0.12:
+                    ok_amps = False
+                    break
+                cur_s = -cur_s
+            if not ok_amps:
+                continue
+            s = min_lead + 0.5 * (usable - total_w)
             _emit(s, 0.0)
-        x_l = s + m
-        x_r = x_l + wide_hp
-        _emit(x_l, side * m)
-        _emit(x_l, side * (amp_pos - m))
-        _emit(x_l + m, side * amp_pos)
-        _emit(x_r - m, side * amp_pos)
-        _emit(x_r, side * (amp_pos - m))
-        _emit(x_r, side * m)
-        _emit(x_r + m, 0.0)
-        s = x_r + m
-    _emit(span_mm, 0.0)
-    pts[-1] = end
-    return _dedup_points(pts)
+            cur_s = side
+            for k in range(num_lobes):
+                ak = amp_pos if cur_s == side else amp_neg
+                if k > 0:
+                    s += step_between
+                    _emit(s, 0.0)
+                x_l = s + m
+                x_r = x_l + hp_u
+                _emit(x_l, cur_s * m)
+                _emit(x_l, cur_s * (ak - m))
+                _emit(x_l + m, cur_s * ak)
+                _emit(x_r - m, cur_s * ak)
+                _emit(x_r, cur_s * (ak - m))
+                _emit(x_r, cur_s * m)
+                _emit(x_r + m, 0.0)
+                s = x_r + m
+                cur_s = -cur_s
+            _emit(span_mm, 0.0)
+            pts[-1] = end
+            return _dedup_points(pts)
+        if amp_pos < 2.0 * m + 0.14:
+            continue
+        total_w = num_lobes * lobe_span + (num_lobes - 1) * base_between
+        if total_w > usable + 1e-6:
+            continue
+        s = min_lead + 0.5 * (usable - total_w)
+        _emit(s, 0.0)
+        for k in range(num_lobes):
+            if k > 0:
+                s += base_between
+                _emit(s, 0.0)
+            x_l = s + m
+            x_r = x_l + hp_u
+            _emit(x_l, side * m)
+            _emit(x_l, side * (amp_pos - m))
+            _emit(x_l + m, side * amp_pos)
+            _emit(x_r - m, side * amp_pos)
+            _emit(x_r, side * (amp_pos - m))
+            _emit(x_r, side * m)
+            _emit(x_r + m, 0.0)
+            s = x_r + m
+        _emit(span_mm, 0.0)
+        pts[-1] = end
+        return _dedup_points(pts)
+    return None
 
 
 def _solve_coupled_trombone_for_extra_mm(
@@ -1555,10 +1600,12 @@ def _solve_coupled_trombone_for_extra_mm(
         modes.append((False, -hop.bay_side, amp_cap_neg, False))
     if not use_bilat and amp_cap_pos >= 0.40 and amp_cap_neg >= 0.40:
         modes.append((True, hop.bay_side, max(amp_cap_pos, amp_cap_neg), False))
-    # 2. Wide-pitch (>1.55 mm gap) U-lobe fallback only if trapezoids saturate
-    if amp_cap_pos >= 1.20:
+    # 2. High-capacity coupled U-lobe fallback (bilateral & unilateral, wide -> compact 3.5W-4.5W)
+    if amp_cap_pos >= 0.45 and amp_cap_neg >= 0.45:
+        modes.append((True, hop.bay_side, max(amp_cap_pos, amp_cap_neg), True))
+    if amp_cap_pos >= 0.65:
         modes.append((False, hop.bay_side, amp_cap_pos, True))
-    if amp_cap_neg >= 1.20:
+    if amp_cap_neg >= 0.65:
         modes.append((False, -hop.bay_side, amp_cap_neg, True))
 
     max_possible_lobes = max(1, int(base_span / 0.85) + 1)
@@ -1826,11 +1873,11 @@ def _probe_max_safe_bay_amplitudes(
             )
             if not ok:
                 break
-            if hop.layer == "B.Cu" and checker.in2_solid_poly is not None and amp > 1.20:
+            if hop.layer == "B.Cu" and checker.in2_solid_poly is not None and amp > 2.20:
                 ls = LineString([(pa.x, pa.y), (pb.x, pb.y)])
                 if not checker.in2_solid_poly.covers(ls):
                     inside = ls.intersection(checker.in2_solid_poly)
-                    if ls.length - float(inside.length) > 0.25 * ls.length:
+                    if ls.length - float(inside.length) > 0.45 * ls.length:
                         break
             best = amp
         return round(best, 4)
@@ -2331,6 +2378,7 @@ def _build_dqs_pair_scaffold(
     u1_bbox: Tuple[float, float, float, float],
     dram_bboxes: Mapping[str, Tuple[float, float, float, float]],
     ctrl_ref: str,
+    topology_mode: str = "fly_by",
 ) -> _PairScaffold:
     """Build exact pad-relative continuous-mm B.Cu trunk + trombone bay scaffold for one DQS pair."""
     u1_pad_p = next(p for p in board.get_pads_by_net(pair.pos_net_id) if p.footprint_ref == ctrl_ref)
@@ -2408,15 +2456,22 @@ def _build_dqs_pair_scaffold(
         dr_v_mid_y = 0.5 * (v_dr_p_pt.y + v_dr_n_pt.y)
         half_v_dr = 0.5 * abs(v_dr_p_pt.y - v_dr_n_pt.y)
         flare_dx_dr = max(0.22, half_v_dr - half_c2c)
+        dr_east_of_ctrl = dr_cx >= 0.5 * (u1_x0 + u1_x1)
         if dr_on_right_alley:
             c_dr_end = _pt(v_dr_p_pt.x - flare_dx_dr, dr_v_mid_y)
             alley_x = round(min(dr_cx + 0.44, c_dr_end.x - 0.24), 4)
-            alley_entry_y = round(dr_y1 + min(0.78, 0.16 * y_gap), 4)
+            alley_entry_y = round(
+                dr_y1 + (min(1.52, 0.28 * y_gap) if dr_east_of_ctrl else min(0.78, 0.16 * y_gap)),
+                4,
+            )
             bay_side = 1.0
         else:
             c_dr_end = _pt(v_dr_p_pt.x + flare_dx_dr, dr_v_mid_y)
             alley_x = round(max(dr_cx - 0.56, c_dr_end.x + 0.24), 4)
-            alley_entry_y = round(dr_y1 + min(1.42, 0.27 * y_gap), 4)
+            alley_entry_y = round(
+                dr_y1 + (min(0.78, 0.16 * y_gap) if dr_east_of_ctrl else min(1.42, 0.27 * y_gap)),
+                4,
+            )
             bay_side = -1.0
     else:
         # DQS2: place Via 2 (B.Cu -> F.Cu) SE of U2 at (dr_cx + 1.65, dr_y1 + 1.25) [EAST of DQS3 on B.Cu
@@ -2425,8 +2480,8 @@ def _build_dqs_pair_scaffold(
         dv_dqs2 = max(half_c2c + 0.15, 0.28, 0.5 * xcfg.min_via_pitch_mm + 0.02)
         v2_y_base = round(dr_y1 + min(1.42, max(1.16, 0.20 * y_gap)), 4)
         placed_v2 = False
-        for dx_try in (1.65, 1.85, 1.45, 2.05, 1.25):
-            for dy_try in (0.0, 0.18, -0.14, 0.35):
+        for dx_try in (1.65, 1.85, 1.45, 2.05, 1.25, 2.30, 1.05, 2.55):
+            for dy_try in (0.0, 0.18, -0.14, 0.35, -0.28, 0.55, 0.75, -0.42):
                 vx = round(dr_cx + dx_try, 4)
                 vy = round(v2_y_base + dy_try, 4)
                 vp_cand = _pt(vx, round(vy - dv_dqs2, 4))
@@ -2657,6 +2712,29 @@ def _build_dqs_pair_scaffold(
             )
             bay_origin, bay_end = pre_pts[-1], post_pts[0]
 
+    # Promote the longest straight octilinear segment (>= 1.90 mm) from pre/post into the bay
+    # whenever the initial bay span is too short (e.g. DQS1) for coupled trombone loops.
+    # Keep t_topology bay placement unchanged so Stage 1.5 keepouts stay identical to validated plans.
+    if topology_mode != "t_topology" and bay_origin.distance_to(bay_end) < 1.90:
+        full_cl: List[Point2D] = []
+        for seq in (pre_pts, [bay_origin, bay_end], post_pts):
+            for pt_c in seq:
+                if not full_cl or full_cl[-1].distance_to(pt_c) > 1e-4:
+                    full_cl.append(pt_c)
+        best_seg_i = -1
+        best_seg_len = bay_origin.distance_to(bay_end)
+        for si in range(len(full_cl) - 1):
+            sa, sb = full_cl[si], full_cl[si + 1]
+            sl = sa.distance_to(sb)
+            if sl >= 1.90 and sl > best_seg_len and _is_octilinear_dir(sb.x - sa.x, sb.y - sa.y):
+                best_seg_len = sl
+                best_seg_i = si
+        if best_seg_i >= 0:
+            pre_pts = full_cl[: best_seg_i + 1]
+            bay_origin = full_cl[best_seg_i]
+            bay_end = full_cl[best_seg_i + 1]
+            post_pts = full_cl[best_seg_i + 1 :]
+
     init_extra = _resolve_extra_slack(extra_slack_mm, pname, default_slack)
 
     hop = _CoupledHopScaffold(
@@ -2679,8 +2757,8 @@ def _build_dqs_pair_scaffold(
         bay_side=bay_side,
         bay_bilateral=False,
         reserved_amp_pos_mm=desired_amp,
-        reserved_amp_neg_mm=0.0,
-        max_probe_amp_mm=max(4.5, desired_amp + 2.0),
+        reserved_amp_neg_mm=desired_amp,
+        max_probe_amp_mm=max(6.5, desired_amp + 3.5),
         guard_clearance_mm=guard_4w,
         half_pitch_mm=hp_dqs,
         initial_extra_mm=init_extra,
@@ -2689,11 +2767,14 @@ def _build_dqs_pair_scaffold(
     )
 
     safe_pos, safe_neg = _probe_max_safe_bay_amplitudes(
-        hop, checker, desired_pos_mm=desired_amp, desired_neg_mm=0.0
+        hop, checker, desired_pos_mm=desired_amp, desired_neg_mm=desired_amp
     )
+    if topology_mode != "t_topology" and safe_pos < 0.45 and safe_neg >= 0.65:
+        hop.bay_side = -hop.bay_side
+        safe_pos, safe_neg = safe_neg, safe_pos
     hop.reserved_amp_pos_mm = max(0.35, safe_pos)
-    hop.reserved_amp_neg_mm = 0.0
-    hop.bay_bilateral = False
+    hop.reserved_amp_neg_mm = safe_neg if (safe_pos >= 0.45 and safe_neg >= 0.45) else 0.0
+    hop.bay_bilateral = bool(safe_pos >= 0.45 and safe_neg >= 0.45)
 
     return _PairScaffold(
         pair_name=pname,
@@ -2969,6 +3050,7 @@ def _build_ck_pair_scaffold(
         bay0_origin, bay0_end = pre0[-1], post0[0]
 
         init_ck0 = _resolve_extra_slack(extra_slack_mm, "CK_HOP0", 0.0)
+        hop0_des = min(3.6, 0.36 * y_gap)
         hop0 = _CoupledHopScaffold(
             pair_name="CK",
             hop_id="HOP_0",
@@ -2988,21 +3070,24 @@ def _build_ck_pair_scaffold(
             end_flare_neg=v1_n_pt,
             bay_side=-1.0,
             bay_bilateral=False,
-            reserved_amp_pos_mm=min(3.2, 0.34 * y_gap),
-            reserved_amp_neg_mm=0.0,
-            max_probe_amp_mm=6.2,
+            reserved_amp_pos_mm=hop0_des,
+            reserved_amp_neg_mm=hop0_des,
+            max_probe_amp_mm=max(6.5, hop0_des + 3.5),
             guard_clearance_mm=guard_5w,
             half_pitch_mm=hp_ck,
             initial_extra_mm=init_ck0,
             current_extra_mm=init_ck0,
             sink_refs_affected=tuple(dram_refs),
         )
-        sp0, _ = _probe_max_safe_bay_amplitudes(
-            hop0, checker, desired_pos_mm=hop0.reserved_amp_pos_mm, desired_neg_mm=0.0
+        sp0, sn0 = _probe_max_safe_bay_amplitudes(
+            hop0, checker, desired_pos_mm=hop0_des, desired_neg_mm=hop0_des
         )
+        if sp0 < 0.45 and sn0 >= 0.65:
+            hop0.bay_side = -hop0.bay_side
+            sp0, sn0 = sn0, sp0
         hop0.reserved_amp_pos_mm = max(0.35, sp0)
-        hop0.reserved_amp_neg_mm = 0.0
-        hop0.bay_bilateral = False
+        hop0.reserved_amp_neg_mm = sn0 if (sp0 >= 0.45 and sn0 >= 0.45) else 0.0
+        hop0.bay_bilateral = bool(sp0 >= 0.45 and sn0 >= 0.45)
         hops.append(hop0)
 
         # B.Cu CW wrap from V_CK1 (going WEST: P north, N south) around U2 SW corner on B.Cu
@@ -3096,21 +3181,24 @@ def _build_ck_pair_scaffold(
                 end_flare_neg=None,
                 bay_side=1.0,
                 bay_bilateral=False,
-                reserved_amp_pos_mm=min(3.2, max(1.4, 0.35 * y_gap)),
-                reserved_amp_neg_mm=0.0,
-                max_probe_amp_mm=6.0,
+                reserved_amp_pos_mm=min(3.6, max(1.4, 0.36 * y_gap)),
+                reserved_amp_neg_mm=min(3.6, max(1.4, 0.36 * y_gap)),
+                max_probe_amp_mm=max(6.5, min(3.6, max(1.4, 0.36 * y_gap)) + 3.5),
                 guard_clearance_mm=guard_5w,
                 half_pitch_mm=hp_ck,
                 initial_extra_mm=init_ck_k,
                 current_extra_mm=init_ck_k,
                 sink_refs_affected=tuple(dram_refs[h_idx:]),
             )
-            spk, _ = _probe_max_safe_bay_amplitudes(
-                hop_k, checker, desired_pos_mm=hop_k.reserved_amp_pos_mm, desired_neg_mm=0.0
+            spk, snk = _probe_max_safe_bay_amplitudes(
+                hop_k, checker, desired_pos_mm=hop_k.reserved_amp_pos_mm, desired_neg_mm=hop_k.reserved_amp_neg_mm
             )
+            if spk < 0.45 and snk >= 0.65:
+                hop_k.bay_side = -hop_k.bay_side
+                spk, snk = snk, spk
             hop_k.reserved_amp_pos_mm = max(0.35, spk)
-            hop_k.reserved_amp_neg_mm = 0.0
-            hop_k.bay_bilateral = False
+            hop_k.reserved_amp_neg_mm = snk if (spk >= 0.45 and snk >= 0.45) else 0.0
+            hop_k.bay_bilateral = bool(spk >= 0.45 and snk >= 0.45)
             hops.append(hop_k)
 
             prev_exit_c = exit_k
@@ -3172,21 +3260,21 @@ def _build_ck_pair_scaffold(
             end_flare_neg=vm0_n_pt,
             bay_side=-1.0,
             bay_bilateral=False,
-            reserved_amp_pos_mm=min(3.0, 0.34 * y_gap),
-            reserved_amp_neg_mm=0.0,
-            max_probe_amp_mm=6.0,
+            reserved_amp_pos_mm=min(3.4, 0.36 * y_gap),
+            reserved_amp_neg_mm=min(3.4, 0.36 * y_gap),
+            max_probe_amp_mm=max(6.5, min(3.4, 0.36 * y_gap) + 3.5),
             guard_clearance_mm=guard_5w,
             half_pitch_mm=hp_ck,
             initial_extra_mm=init_stem,
             current_extra_mm=init_stem,
             sink_refs_affected=tuple(dram_refs),
         )
-        sps, _ = _probe_max_safe_bay_amplitudes(
-            hop_stem, checker, desired_pos_mm=hop_stem.reserved_amp_pos_mm, desired_neg_mm=0.0
+        sps, sns = _probe_max_safe_bay_amplitudes(
+            hop_stem, checker, desired_pos_mm=hop_stem.reserved_amp_pos_mm, desired_neg_mm=hop_stem.reserved_amp_neg_mm
         )
         hop_stem.reserved_amp_pos_mm = max(0.35, sps)
-        hop_stem.reserved_amp_neg_mm = 0.0
-        hop_stem.bay_bilateral = False
+        hop_stem.reserved_amp_neg_mm = sns if (sps >= 0.45 and sns >= 0.45) else 0.0
+        hop_stem.bay_bilateral = bool(sps >= 0.45 and sns >= 0.45)
         hops.append(hop_stem)
 
         # Left Arm on B.Cu: V_M0 going WEST (-1, 0) [N north, P south => pos_sign = -1.0]
@@ -3290,22 +3378,19 @@ def _build_ck_pair_scaffold(
             end_flare_neg=vn_u2,
             bay_side=-1.0,
             bay_bilateral=False,
-            reserved_amp_pos_mm=min(2.6, max(1.2, 0.30 * y_gap)),
-            reserved_amp_neg_mm=0.0,
-            max_probe_amp_mm=5.2,
+            reserved_amp_pos_mm=min(3.0, max(1.2, 0.32 * y_gap)),
+            reserved_amp_neg_mm=min(3.0, max(1.2, 0.32 * y_gap)),
+            max_probe_amp_mm=max(6.5, min(3.0, max(1.2, 0.32 * y_gap)) + 3.5),
             guard_clearance_mm=guard_5w,
             half_pitch_mm=hp_ck,
             initial_extra_mm=init_br,
             current_extra_mm=init_br,
             sink_refs_affected=(first_dram,),
         )
-        spl, snl = _probe_max_safe_bay_amplitudes(hop_left, checker, desired_pos_mm=hop_left.reserved_amp_pos_mm, desired_neg_mm=1.6)
-        if spl < 0.40 and snl >= 0.60:
-            hop_left.bay_side = -hop_left.bay_side
-            hop_left.reserved_amp_pos_mm = snl
-        else:
-            hop_left.reserved_amp_pos_mm = max(0.40, spl)
-            hop_left.reserved_amp_neg_mm = snl
+        spl, snl = _probe_max_safe_bay_amplitudes(hop_left, checker, desired_pos_mm=hop_left.reserved_amp_pos_mm, desired_neg_mm=hop_left.reserved_amp_neg_mm)
+        hop_left.reserved_amp_pos_mm = max(0.40, spl)
+        hop_left.reserved_amp_neg_mm = snl if (spl >= 0.45 and snl >= 0.45) else 0.0
+        hop_left.bay_bilateral = bool(spl >= 0.45 and snl >= 0.45)
         hops.append(hop_left)
 
         # Right Arm on B.Cu: V_M0 going EAST (+1, 0) -> U3 SW entry_r (tangent EAST (+1, 0)!)
@@ -3361,40 +3446,44 @@ def _build_ck_pair_scaffold(
             end_flare_neg=None,
             bay_side=1.0,
             bay_bilateral=False,
-            reserved_amp_pos_mm=min(2.6, max(1.2, 0.30 * y_gap)),
-            reserved_amp_neg_mm=0.0,
-            max_probe_amp_mm=5.2,
+            reserved_amp_pos_mm=min(3.0, max(1.2, 0.32 * y_gap)),
+            reserved_amp_neg_mm=min(3.0, max(1.2, 0.32 * y_gap)),
+            max_probe_amp_mm=max(6.5, min(3.0, max(1.2, 0.32 * y_gap)) + 3.5),
             guard_clearance_mm=guard_5w,
             half_pitch_mm=hp_ck,
             initial_extra_mm=init_br,
             current_extra_mm=init_br,
             sink_refs_affected=(last_dram,),
         )
-        spr, snr = _probe_max_safe_bay_amplitudes(hop_right, checker, desired_pos_mm=hop_right.reserved_amp_pos_mm, desired_neg_mm=1.6)
-        if spr < 0.40 and snr >= 0.60:
-            hop_right.bay_side = -hop_right.bay_side
-            hop_right.reserved_amp_pos_mm = snr
-        else:
-            hop_right.reserved_amp_pos_mm = max(0.40, spr)
-            hop_right.reserved_amp_neg_mm = snr
+        spr, snr = _probe_max_safe_bay_amplitudes(hop_right, checker, desired_pos_mm=hop_right.reserved_amp_pos_mm, desired_neg_mm=hop_right.reserved_amp_neg_mm)
+        hop_right.reserved_amp_pos_mm = max(0.40, spr)
+        hop_right.reserved_amp_neg_mm = snr if (spr >= 0.45 and snr >= 0.45) else 0.0
+        hop_right.bay_bilateral = bool(spr >= 0.45 and snr >= 0.45)
         hops.append(hop_right)
 
         prev_exit_c = exit_r
         prev_cx, prev_cy = cxr, cyr
 
-    # Coupled B.Cu VTT Tail from prev_exit_c (tangent EAST (+1, 0)) -> R_VTT25/26
+    # Coupled B.Cu VTT Tail from prev_exit_c (tangent EAST (+1, 0)) -> R_VTT25/26 (supports both 0402 & 0201 banks!)
     if vtt_pads_p and vtt_pads_n:
         vtt_p = vtt_pads_p[0]
         vtt_n = vtt_pads_n[0]
         vtt_mid_y = 0.5 * (vtt_p.pos.y + vtt_n.pos.y)
         vtt_x = min(vtt_p.pos.x, vtt_n.pos.x)
         half_vtt = 0.5 * abs(vtt_p.pos.y - vtt_n.pos.y)
-        flare_vtt = max(0.24, half_vtt - half_c2c)
+        flare_vtt = max(0.22, half_vtt - half_c2c)
         c_vtt_end = _pt(vtt_x - flare_vtt, vtt_mid_y)
-        c_vtt_pre = _pt(c_vtt_end.x - 0.26, vtt_mid_y)
+        pre_lead = 0.26 if (vtt_x - dlast_cx) >= 6.0 else 0.20
+        c_vtt_pre = _pt(c_vtt_end.x - pre_lead, vtt_mid_y)
         gw_last_top = _pt(dlast_cx + 3.20, prev_exit_c.y)
-        x_vtt_corr = round(min(dlast_cx + 5.40, c_vtt_pre.x - 0.55), 4)
+        if c_vtt_pre.x - gw_last_top.x >= 1.75:
+            x_vtt_corr = round(min(dlast_cx + 5.40, c_vtt_pre.x - 0.55), 4)
+        else:
+            # Packed 0201 East bank (vtt_x ~ dlast_cx + 5.20): ride the 3.20 mm via-free window
+            # (y = dlast_cy - 2.60 .. dlast_cy + 0.20) cleanly at dlast_cx + 4.30!
+            x_vtt_corr = round(max(gw_last_top.x + 0.55, min(dlast_cx + 4.32, c_vtt_pre.x - 0.24)), 4)
         y_vtt_diag = round(prev_exit_c.y + max(0.30, x_vtt_corr - gw_last_top.x), 4)
+        vtt_chamfer = 0.30 if (vtt_x - dlast_cx) >= 6.0 else 0.20
         vtt_center = _chamfer_octilinear_polyline(
             [
                 prev_exit_c,
@@ -3404,9 +3493,9 @@ def _build_ck_pair_scaffold(
                 c_vtt_pre,
                 c_vtt_end,
             ],
-            chamfer_mm=0.30,
-            preserve_first_seg_mm=0.24,
-            preserve_last_seg_mm=0.22,
+            chamfer_mm=vtt_chamfer,
+            preserve_first_seg_mm=0.20,
+            preserve_last_seg_mm=0.18,
         )
         p_vtt_pts = _chamfer_octilinear_polyline(
             offset_polyline_mitered(vtt_center, +half_c2c) + [vtt_p.pos], chamfer_mm=0.20
@@ -4352,7 +4441,7 @@ def _extract_hop_from_universal_route(
         bay_bilateral=bilat,
         reserved_amp_pos_mm=max(0.35, a_pos),
         reserved_amp_neg_mm=a_neg if bilat else 0.0,
-        max_probe_amp_mm=max(5.5, desired_amp_mm + 2.5),
+        max_probe_amp_mm=max(6.5, desired_amp_mm + 3.5),
         guard_clearance_mm=guard_clearance_mm,
         half_pitch_mm=half_pitch_mm,
         initial_extra_mm=initial_extra_mm,
@@ -6691,7 +6780,7 @@ def _assemble_backbone_plan(
                 max_pos = hop.max_probe_amp_mm if probe_beyond_reserved else hop.reserved_amp_pos_mm
                 max_neg = (
                     hop.max_probe_amp_mm
-                    if (probe_beyond_reserved and hop.reserved_amp_neg_mm > 0.10)
+                    if probe_beyond_reserved
                     else hop.reserved_amp_neg_mm
                 )
                 req_extra = hop_target_map.get(hop.hop_id, hop.current_extra_mm)
@@ -7091,6 +7180,7 @@ def synthesize_coupled_diff_backbones(
                     u1_bbox=ctrl_bbox,
                     dram_bboxes=dram_bboxes,
                     ctrl_ref=ctrl_ref,
+                    topology_mode=topology_mode,
                 )
                 for h in dqs_sc.hops:
                     ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
@@ -7118,7 +7208,12 @@ def synthesize_coupled_diff_backbones(
                 fast_scaffolds.append(ck_sc)
 
             fast_scaffolds.sort(
-                key=lambda s: (0 if s.pair_name == "CK" else 1, s.byte_lane_id or 0, s.pair_name)
+                key=lambda s: (
+                    1 if s.pair_name == "CK" else 0,
+                    0 if s.byte_lane_id in (1, 3) else 1,
+                    s.byte_lane_id or 0,
+                    s.pair_name,
+                )
             )
             fast_mat_checker = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
             for sc in fast_scaffolds:

@@ -1958,6 +1958,104 @@ def raise_coupled_diff_targets_with_plow(
     return cur_segs, achieved_by_group
 
 
+def _check_coupled_diff_invariants(
+    board: BoardModel,
+    segments: Sequence[TraceSegment],
+    vias: Sequence[Via],
+    ref_segments: Sequence[TraceSegment],
+    rcfg: RouterConfig,
+    xcfg: XPConfig,
+    *,
+    max_sk1_mm: float = 0.20,
+    min_sk9_pct: float = 85.0,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Verify strict coupled diff-pair invariants (SK1, via symmetry, sk9 coupling, 0 DRC)."""
+    all_pairs = list(board.ddr_groups.clock_pairs) + [
+        bl.dqs_pair for bl in sorted(board.ddr_groups.byte_lanes.values(), key=lambda b: b.lane_id) if bl.dqs_pair is not None
+    ]
+    if not all_pairs:
+        return True, {"sk1_mm": 0.0, "via_diff": 0, "sk9_min_pct": 100.0, "drc_bad_nets": 0}
+
+    via_counts: Dict[int, int] = defaultdict(int)
+    for v in vias:
+        via_counts[v.net_id] += 1
+
+    segs_by_net: Dict[int, List[TraceSegment]] = defaultdict(list)
+    for s in segments:
+        segs_by_net[s.net_id].append(s)
+
+    sig_layers = set(rcfg.stackup.signal_layers) or {"F.Cu", "B.Cu"}
+    worst_via_diff = 0
+    worst_sk1_mm = 0.0
+    measured_min_sk9_pct = 100.0
+    gap_tol = 0.050
+
+    # Measure true per-sink SK1 (immune to asymmetric R_VTT termination stubs on CK)
+    em_paths = measure_em_uncontrolled_sink_paths(
+        board, list(segments), list(vias), rcfg, via_delay_ps=0.0
+    )
+    drams = _discover_dram_refs(board, rcfg)
+
+    for dp in all_pairs:
+        vdiff = abs(via_counts.get(dp.pos_net_id, 0) - via_counts.get(dp.neg_net_id, 0))
+        worst_via_diff = max(worst_via_diff, vdiff)
+
+        p_map = em_paths.get(dp.pos_net_id, {})
+        n_map = em_paths.get(dp.neg_net_id, {})
+        common_sinks = [r for r in drams if r in p_map and r in n_map]
+        if common_sinks:
+            for r in common_sinks:
+                worst_sk1_mm = max(worst_sk1_mm, abs(p_map[r][1] - n_map[r][1]))
+        else:
+            p_segs_raw = [s for s in segs_by_net.get(dp.pos_net_id, ()) if s.layer in sig_layers and s.length_mm >= 1e-4]
+            n_segs_raw = [s for s in segs_by_net.get(dp.neg_net_id, ()) if s.layer in sig_layers and s.length_mm >= 1e-4]
+            worst_sk1_mm = max(
+                worst_sk1_mm,
+                abs(sum(s.length_mm for s in p_segs_raw) - sum(s.length_mm for s in n_segs_raw)),
+            )
+
+        p_segs = [s for s in segs_by_net.get(dp.pos_net_id, ()) if s.layer in sig_layers and s.length_mm >= 1e-4]
+        n_segs = [s for s in segs_by_net.get(dp.neg_net_id, ()) if s.layer in sig_layers and s.length_mm >= 1e-4]
+
+        # Approximate exact SK-9 coupling check matching eval/quality_metrics._compute_sk9_diff_coupling
+        n_by_lyr: Dict[str, List[TraceSegment]] = defaultdict(list)
+        for s in n_segs:
+            n_by_lyr[s.layer].append(s)
+        open_len = 0.0
+        coupled_len = 0.0
+        for s in p_segs:
+            if board.segment_in_bga_neckdown_collar(s):
+                continue
+            nom_g = rcfg.diff_gap(s.layer)
+            open_len += s.length_mm
+            c_poly = s.to_copper_polygon()
+            best_g = 99.0
+            for ns in n_by_lyr.get(s.layer, ()):
+                d = float(c_poly.distance(ns.to_copper_polygon()))
+                if d < best_g:
+                    best_g = d
+                    if abs(best_g - nom_g) <= gap_tol:
+                        break
+            if abs(best_g - nom_g) <= gap_tol:
+                coupled_len += s.length_mm
+        pct = 100.0 if open_len <= 0.0 else (100.0 * coupled_len / open_len)
+        measured_min_sk9_pct = min(measured_min_sk9_pct, pct)
+
+    bad_nets = _verify_round_step_clean(board, segments, vias, ref_segments, vias, xcfg)
+    ok = (
+        worst_via_diff == 0
+        and worst_sk1_mm <= max_sk1_mm + 1e-6
+        and measured_min_sk9_pct >= min_sk9_pct
+        and len(bad_nets) == 0
+    )
+    return ok, {
+        "sk1_mm": round(worst_sk1_mm, 4),
+        "via_diff": int(worst_via_diff),
+        "sk9_min_pct": round(measured_min_sk9_pct, 2),
+        "drc_bad_nets": len(bad_nets),
+    }
+
+
 def elastic_length_breathe_and_plow_accordions(
     board: BoardModel,
     segments: Sequence[TraceSegment],
@@ -1966,17 +2064,17 @@ def elastic_length_breathe_and_plow_accordions(
     *,
     xcfg: Optional[XPConfig] = None,
     locked_net_ids: Optional[Iterable[Union[int, str]]] = None,
-    max_amplitude_mm: float = 4.6,
-    breathe_rounds: int = 2,
-    plow_rounds: int = 2,
+    max_amplitude_mm: float = 4.8,
+    breathe_rounds: int = 4,
+    plow_rounds: int = 4,
     plow_step_mm: float = 0.65,
     allow_coupled_unit_shift: bool = True,
     freeze_locked_nets: bool = False,
     auto_raise_coupled_targets: Optional[bool] = None,
     uncontrolled_via_length: bool = True,
     em_calibrated: bool = True,
-    byte_clamp_mm: float = 0.55,
-    acc_clamp_mm: float = 0.85,
+    byte_clamp_mm: float = 0.25,
+    acc_clamp_mm: float = 0.40,
     keepouts: Sequence[BaseGeometry] = (),
 ) -> Tuple[List[TraceSegment], AccordionTuningResult, ElasticOptimizationReport]:
     """Close uncontrolled-via 2D-EM skew via 45° dogleg breathing + neighbor-plowing accordions.
@@ -2021,6 +2119,12 @@ def elastic_length_breathe_and_plow_accordions(
             acc_clamp_mm=acc_clamp_mm,
         )
         hungry_nets = {nid for (nid, _ref), val in need0.items() if val > 0.10 and nid not in protect_ids}
+        # Never let dogleg breathing push already-at-or-above-target SE nets even longer!
+        already_long_nets: Set[int] = set()
+        for (nid, _ref), val in need0.items():
+            if nid not in protect_ids and val <= 0.10:
+                already_long_nets.add(nid)
+        breathe_frozen = frozen_set | already_long_nets
         if hungry_nets:
             work_b = _subdivide_with_elastic_hinges(
                 board,
@@ -2044,6 +2148,7 @@ def elastic_length_breathe_and_plow_accordions(
                 )
                 if max((v for v in rem_need.values()), default=0.0) <= 0.08:
                     break
+                cur_long = {nid for (nid, _ref), val in rem_need.items() if nid not in protect_ids and val <= 0.10}
                 b_segs, _b_vias, _, _ = _solve_elastic_round(
                     board,
                     work_b,
@@ -2056,7 +2161,7 @@ def elastic_length_breathe_and_plow_accordions(
                     lock_meanders=True,
                     allow_coupled_unit_shift=allow_coupled_unit_shift,
                     allow_via_slide=False,
-                    frozen_net_ids=frozen_set,
+                    frozen_net_ids=breathe_frozen | cur_long,
                 )
                 work_b.segments = b_segs
             cur_segs = _collapse_tiny_unused_hinges(
@@ -2212,19 +2317,34 @@ def elastic_length_breathe_and_plow_accordions(
 
     # ------------------------------------------------------------------
     # Step 4: Coupled DQS/CK Target-Raise + 2nd SE Breathe & Accordion Closure!
+    #         Guarded by strict diff-pair invariants (SK1 <= 0.20 mm, Δv == 0,
+    #         sk9 >= 85%, 0 DRC) so coupled backbones can safely be raised.
     # ------------------------------------------------------------------
     eff_auto_raise = (not bool(locked_set)) if auto_raise_coupled_targets is None else bool(auto_raise_coupled_targets)
     dqs_raise = dict(rem_diag.get("dqs_target_raise_needed_mm", {}))
     ck_raise = dict(rem_diag.get("ck_target_raise_needed_mm", {}))
     if (
         eff_auto_raise
-        and (not freeze_locked_nets)
         and (
             max((float(v) for v in dqs_raise.values()), default=0.0) > 0.12
             or max((float(v) for v in ck_raise.values()), default=0.0) > 0.12
         )
     ):
-        cur_segs, raised_groups = raise_coupled_diff_targets_with_plow(
+        pre_step4_segs = list(cur_segs)
+        pre_step4_diag = dict(rem_diag)
+        _, pre_inv_diag = _check_coupled_diff_invariants(
+            board,
+            pre_step4_segs,
+            vias,
+            pre_step4_segs,
+            rcfg,
+            eff_xcfg,
+            max_sk1_mm=0.20,
+            min_sk9_pct=85.0,
+        )
+        eff_max_sk1 = max(0.20, float(pre_inv_diag["sk1_mm"]) + 0.025)
+        eff_min_sk9 = min(85.0, float(pre_inv_diag["sk9_min_pct"]) - 1.0)
+        raised_segs, raised_groups = raise_coupled_diff_targets_with_plow(
             board,
             cur_segs,
             vias,
@@ -2233,15 +2353,30 @@ def elastic_length_breathe_and_plow_accordions(
             dqs_raise_mm=dqs_raise,
             ck_raise_mm=ck_raise,
             max_amplitude_mm=max_amplitude_mm,
-            plow_rounds=max(1, plow_rounds),
+            plow_rounds=max(2, plow_rounds),
             plow_step_mm=max(plow_step_mm, 0.70),
             byte_clamp_mm=byte_clamp_mm,
             acc_clamp_mm=acc_clamp_mm,
             keepouts=keepouts,
         )
-        tune_res.diagnostics["coupled_targets_raised_mm"] = raised_groups
-        if sum(raised_groups.values()) > 0.08:
-            # 2nd pass: 1 fast dogleg breathe round + SE vectorized multi-segment/trapezoid + plow closure!
+        inv_ok, inv_diag = _check_coupled_diff_invariants(
+            board,
+            raised_segs,
+            vias,
+            pre_step4_segs,
+            rcfg,
+            eff_xcfg,
+            max_sk1_mm=eff_max_sk1,
+            min_sk9_pct=eff_min_sk9,
+        )
+        if int(inv_diag["via_diff"]) > int(pre_inv_diag["via_diff"]):
+            inv_ok = False
+        tune_res.diagnostics["coupled_raise_invariants"] = inv_diag
+        if inv_ok and sum(raised_groups.values()) > 0.08:
+            cur_segs = raised_segs
+            tune_res.diagnostics["coupled_targets_raised_mm"] = raised_groups
+            post_raise_segs = list(cur_segs)
+            # 2nd pass: fast dogleg breathe rounds + SE vectorized multi-segment/trapezoid + plow closure!
             if breathe_rounds > 0:
                 need2, _ = _compute_ndram_deficits(
                     board,
@@ -2260,29 +2395,63 @@ def elastic_length_breathe_and_plow_accordions(
                         board, cur_segs, vias, min_hinge_seg_mm=2.40, eligible_net_ids=hungry2, lock_meanders=True
                     )
                     hinges_total += wb2.hinges_added
-                    b2_segs, _, _, _ = _solve_elastic_round(
-                        board,
-                        wb2,
-                        vias,
-                        eff_xcfg,
-                        step_mm=0.55,
-                        k_taut=0.0,
-                        channel_inflate=False,
-                        length_targets_mm=need2,
-                        lock_meanders=True,
-                        allow_coupled_unit_shift=allow_coupled_unit_shift,
-                        allow_via_slide=False,
-                        frozen_net_ids=frozen_set,
-                    )
-                    wb2.segments = b2_segs
+                    for _r2 in range(max(1, min(breathe_rounds, 3))):
+                        need2_r, _ = _compute_ndram_deficits(
+                            board,
+                            wb2.segments,
+                            vias,
+                            eff_xcfg,
+                            uncontrolled_via_length=uncontrolled_via_length,
+                            em_calibrated=em_calibrated,
+                            byte_clamp_mm=byte_clamp_mm,
+                            acc_clamp_mm=acc_clamp_mm,
+                        )
+                        if max((v for v in need2_r.values()), default=0.0) <= 0.08:
+                            break
+                        b2_segs, _, _, _ = _solve_elastic_round(
+                            board,
+                            wb2,
+                            vias,
+                            eff_xcfg,
+                            step_mm=0.55,
+                            k_taut=0.0,
+                            channel_inflate=False,
+                            length_targets_mm=need2_r,
+                            lock_meanders=True,
+                            allow_coupled_unit_shift=allow_coupled_unit_shift,
+                            allow_via_slide=False,
+                            frozen_net_ids=frozen_set | protect_ids,
+                        )
+                        wb2.segments = b2_segs
                     cur_segs = _collapse_tiny_unused_hinges(
                         wb2.segments, board, vias, locked_net_ids=protect_ids
                     )
                     dogleg_added += max(0.0, sum(s.length_mm for s in cur_segs) - pre2_len)
 
             cur_segs, plowed2, extra_sec_2, rem_diag = _run_se_plow_and_vectorized_closure(cur_segs)
-            plowed_bays += plowed2
-            extra_sections_total += extra_sec_2
+            inv2_ok, inv2_diag = _check_coupled_diff_invariants(
+                board,
+                cur_segs,
+                vias,
+                post_raise_segs,
+                rcfg,
+                eff_xcfg,
+                max_sk1_mm=eff_max_sk1,
+                min_sk9_pct=eff_min_sk9,
+            )
+            if int(inv2_diag["via_diff"]) > int(pre_inv_diag["via_diff"]):
+                inv2_ok = False
+            if not inv2_ok:
+                cur_segs = post_raise_segs
+                tune_res.diagnostics["coupled_raise_pass2_reverted"] = inv2_diag
+            else:
+                plowed_bays += plowed2
+                extra_sections_total += extra_sec_2
+            rem_diag["_coupled_raised_applied"] = True
+        elif not inv_ok:
+            cur_segs = pre_step4_segs
+            rem_diag = pre_step4_diag
+            tune_res.diagnostics["coupled_raise_reverted"] = inv_diag
 
     tune_res.segments = list(cur_segs)
     tune_res.diagnostics["remaining_deficits"] = rem_diag

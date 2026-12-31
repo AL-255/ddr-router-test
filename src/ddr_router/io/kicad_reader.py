@@ -154,6 +154,12 @@ def _parse_footprint(node: SexpList, nets: Dict[int, NetInfo]) -> Footprint:
                     drill_mm = float(item)
                     break
 
+        is_tht_pad = (ptype in ("thru_hole", "np_thru_hole")) or (drill_mm > 0.0)
+        has_cu_layer = any(lyr == "*.Cu" or lyr.endswith(".Cu") for lyr in pad_layers)
+        if not is_tht_pad and net_id == 0 and pad_layers and not has_cu_layer:
+            # Skip non-copper, non-drilled auxiliary stencil/mask apertures (e.g. R_0201 F.Paste splits)
+            continue
+
         pads.append(
             Pad(
                 footprint_ref=ref,

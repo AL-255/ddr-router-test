@@ -158,13 +158,25 @@ class XPPipelineOptions:
     backbone_extra_slack_mm: Optional[Union[float, Dict[str, float]]] = None
     reserve_bay_keepouts: bool = True
     dqs_margin_mm: float = 0.55
-    ck_margin_mm: Optional[float] = None  # None = auto (1.10 for 7628, 0.85 for 3313)
-    byte_clamp_mm: float = 0.55
-    acc_clamp_mm: Optional[float] = None  # None = auto (1.10 for 7628, 0.85 for 3313)
+    ck_margin_mm: Optional[float] = None  # None = auto (1.10 for 7628, 0.40 for 3313)
+    byte_clamp_mm: float = 0.25
+    acc_clamp_mm: Optional[float] = None  # None = auto (1.10 for 7628, 0.40 for 3313)
     elastic_tauten_rounds: int = 4
-    elastic_breathe_rounds: int = 2
-    elastic_plow_rounds: int = 2
+    elastic_breathe_rounds: int = 4
+    elastic_plow_rounds: int = 4
     elastic_xtalk_rounds: int = 4
+
+    # RL Channel-Planning & Fan-Out Strategy Hooks (all backward-compatible defaults)
+    softbox_pad_lateral_mm: Optional[float] = None
+    softbox_pad_far_mm: Optional[float] = None
+    softbox_out_penalty: int = 8
+    hub_normal_offset_ratio: float = 0.50
+    corridor_penalty_scale: float = 1.0
+    neck_collar_scale: float = 1.0
+    fanout_strategy: Optional[str] = None
+    enable_two_phase_length_matching: bool = False
+    enable_auto_dqs_pre_expansion: bool = False
+    enable_joint_per_net_corridors: bool = False
 
 
 @dataclass
@@ -1285,6 +1297,92 @@ def _flip_clean_same_layer_via_bridges(
     return _deduplicate_segments(cur_segs), _deduplicate_vias(cur_vias), vias_removed_total
 
 
+def _auto_compute_dqs_pre_expansion_slack(
+    board: BoardModel,
+    *,
+    max_slack_mm: float = 4.0,
+    pad_over_octi_mm: float = 2.0,
+) -> Dict[str, float]:
+    """Pre-expand DQS0..K trombones slightly above max(DQ_octi) in Stage 1.5 while keeping CK unexpanded."""
+    out: Dict[str, float] = {"CK_HOP0": 0.0, "CK_HOP1": 0.0}
+    ctrl_ref = resolve_source_ref(board)
+    for lid, bl in sorted(board.ddr_groups.byte_lanes.items()):
+        if bl.dqs_pair is None:
+            continue
+        dref = bl.dram_ref
+        dp_c = next((p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == ctrl_ref), None)
+        dp_d = next((p for p in board.get_pads_by_net(bl.dqs_pair.pos_net_id) if p.footprint_ref == dref), None)
+        if dp_c is None or dp_d is None:
+            continue
+        dqs_octi = max(abs(dp_c.pos.x - dp_d.pos.x), abs(dp_c.pos.y - dp_d.pos.y)) + 0.4142 * min(abs(dp_c.pos.x - dp_d.pos.x), abs(dp_c.pos.y - dp_d.pos.y))
+        max_dq_octi = dqs_octi
+        for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else []):
+            pc = next((p for p in board.get_pads_by_net(nid) if p.footprint_ref == ctrl_ref), None)
+            pd = next((p for p in board.get_pads_by_net(nid) if p.footprint_ref == dref), None)
+            if pc is None or pd is None:
+                continue
+            dx, dy = abs(pc.pos.x - pd.pos.x), abs(pc.pos.y - pd.pos.y)
+            max_dq_octi = max(max_dq_octi, max(dx, dy) + 0.4142 * min(dx, dy))
+        want = min(max_slack_mm, max(0.0, (max_dq_octi + pad_over_octi_mm) - dqs_octi))
+        if want >= 0.40:
+            out[f"DQS{lid}"] = round(want, 3)
+    return out
+
+
+def _build_byte_lane_corridors(
+    board: BoardModel,
+    backbone_plan: DiffBackbonePlan,
+    *,
+    pad_mm: float = 2.4,
+    penalty: int = 36,
+) -> Dict[int, List[Tuple[float, float, float, float, int, int]]]:
+    """Tight per-byte-lane corridors: (ctrl byte pads U DQS trunk U DRAM byte pads) + pad_mm."""
+    out: Dict[int, List[Tuple[float, float, float, float, int, int]]] = {}
+    for lid, bl in sorted(board.ddr_groups.byte_lanes.items()):
+        xs: List[float] = []
+        ys: List[float] = []
+        members = [nid for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else []) if nid in board.nets]
+        if not members:
+            continue
+        for nid in members:
+            for p in board.get_pads_by_net(nid):
+                xs.append(float(p.pos.x))
+                ys.append(float(p.pos.y))
+        if bl.dqs_pair is not None:
+            dqs_ids = {bl.dqs_pair.pos_net_id, bl.dqs_pair.neg_net_id}
+            for s in backbone_plan.segments:
+                if s.net_id in dqs_ids:
+                    xs.extend([float(s.start.x), float(s.end.x)])
+                    ys.extend([float(s.start.y), float(s.end.y)])
+        if not xs or not ys:
+            continue
+        box = (min(xs) - pad_mm, min(ys) - pad_mm, max(xs) + pad_mm, max(ys) + pad_mm, -1, int(penalty))
+        for nid in members:
+            out[nid] = [box]
+    return out
+
+
+def _build_acc_anti_wrap_corridors(
+    board: BoardModel,
+    *,
+    pad_mm: float = 3.2,
+    penalty: int = 30,
+) -> Dict[int, List[Tuple[float, float, float, float, int, int]]]:
+    """Per-net ACC/RST anti-wrap corridors: (ctrl pad U DRAM pads U R_VTT) + pad_mm."""
+    out: Dict[int, List[Tuple[float, float, float, float, int, int]]] = {}
+    acc_ids = set(board.ddr_groups.acc_net_ids) | set(board.ddr_groups.reset_net_ids)
+    for nid in sorted(acc_ids):
+        if nid not in board.nets:
+            continue
+        pads = board.get_pads_by_net(nid)
+        if not pads:
+            continue
+        xs = [float(p.pos.x) for p in pads]
+        ys = [float(p.pos.y) for p in pads]
+        out[nid] = [(min(xs) - pad_mm, min(ys) - pad_mm, max(xs) + pad_mm, max(ys) + pad_mm, -1, int(penalty))]
+    return out
+
+
 def _compute_minimax_diff_targets(
     board: BoardModel,
     se_segments: Sequence[TraceSegment],
@@ -1310,11 +1408,14 @@ def _compute_minimax_diff_targets(
             continue
         vmin, vmax = min(vals), max(vals)
         if post_accordion_midpoint:
-            tgt = (vmax + 0.20) if (vmax - vmin <= 1.50) else (0.5 * (vmin + vmax))
+            # True minimax midpoint after Stage 5A accordions minimizes max(|DQ - DQS|)
+            tgt = 0.5 * (vmin + vmax)
+        elif vmax - vmin > 3.2:
+            # Pre-accordion target when spread > 3.2 mm: center DQS near midpoint before Stage 5A
+            tgt = min(vmax + 0.15, 0.5 * (vmin + vmax) + 0.75)
         else:
-            # Pre-accordion: allow up to +5.5 mm above midpoint so SE breathe/plow can lift vmin,
-            # without letting a single long DQ strand starved pins 11+ mm below DQS.
-            tgt = min(vmax + dqs_margin_mm, 0.5 * (vmin + vmax) + 5.50)
+            # Pre-accordion target: leave room for SE accordions without stranding long DQ outliers
+            tgt = (vmax + 0.15) if (vmax - vmin <= 2.8) else max(vmin + 0.40, vmax - 0.85)
         dqs_targets[lid] = round(tgt, 4)
         dqs_by_dram[dref].append(tgt)
 
@@ -1338,12 +1439,11 @@ def _compute_minimax_diff_targets(
         wl_floor = max(dqs_by_dram.get(dref, [0.0])) + 0.60
         wl_ceil = min(dqs_by_dram.get(dref, [110.0])) + 83.00
         if post_accordion_midpoint:
-            atgt = (amax + 0.25) if (amax - amin <= 1.60) else (0.5 * (amin + amax))
+            # True minimax midpoint after Stage 5A accordions minimizes max(|ACC - CK|)
+            atgt = 0.5 * (amin + amax)
         else:
-            # Pre-accordion: trim outlier influence using 2nd-longest ACC + midpoint cap
-            asorted = sorted(avals)
-            a_rep = min(amax, asorted[-2] + 3.50) if len(asorted) >= 4 else amax
-            atgt = min(a_rep + ck_margin_mm, 0.5 * (amin + amax) + 8.50)
+            # Pre-accordion target clamped to WL window balancing JEDEC ±20 mm window
+            atgt = max(amin + 18.0, amax - 17.5)
         ck_targets[dref] = round(max(wl_floor, min(wl_ceil, atgt)), 4)
 
     return dqs_targets, ck_targets
@@ -3911,7 +4011,7 @@ def _guard_accordions_against_drc(
                             return False, nsegs
                         continue
                     e2e = d_center - 0.5 * (si.width_mm + sj.width_mm)
-                    if e2e < 0.138:
+                    if e2e < xcfg.min_clearance_mm + 0.008:
                         return False, nsegs
         return True, adjusted
 
@@ -4453,6 +4553,34 @@ def run_xp_pipeline(
     in_path = Path(input_pcb)
     out_path = Path(output_pcb)
     opts = options if options is not None else XPPipelineOptions()
+    if opts.fanout_strategy is not None:
+        if opts.fanout_strategy == "coupled_2via":
+            opts = replace(
+                opts,
+                enable_coupled_diff_backbones=True,
+                exact_data_vias=2,
+            )
+        elif opts.fanout_strategy == "coupled_flex0via":
+            opts = replace(
+                opts,
+                enable_coupled_diff_backbones=True,
+                exact_data_vias=0,
+            )
+        elif opts.fanout_strategy == "oer_pinswap":
+            opts = replace(
+                opts,
+                enable_coupled_diff_backbones=False,
+                enable_pin_swap=True,
+                use_sketch_guidance=True,
+                exact_data_vias=(0 if opts.exact_data_vias is None else opts.exact_data_vias),
+            )
+        else:
+            raise ValueError(
+                f"Unsupported fanout_strategy: {opts.fanout_strategy!r}; expected one of "
+                f"('coupled_2via', 'coupled_flex0via', 'oer_pinswap') or None"
+            )
+    if isinstance(opts.elastic_tauten_rounds, float):
+        opts = replace(opts, elastic_tauten_rounds=int(round(opts.elastic_tauten_rounds)))
     timings: Dict[str, float] = {}
     elastic_reports: Dict[str, ElasticOptimizationReport] = {}
 
@@ -4500,16 +4628,23 @@ def run_xp_pipeline(
     # Stage 1: Target-Aware Ordered BGA Escape + Joint Intra-Byte DQ Pin-Swap
     t0 = time.perf_counter()
     if use_diff_backbones:
-        # Leave pad assignments planar around coupled DQS dogbones so Stage 3/4 with
-        # refine_rounds=4 converges deterministically to conf=0, bad_dv=0, acc_pv=4, 0/25 revs.
-        pin_swap_map = PinSwapMap()
+        # Leave 2-DRAM pad assignments planar around coupled DQS dogbones; enable
+        # intra-byte DQ pin-swap (never touching CK/DQS) for 4+-DRAM boards.
+        do_dq_swap = bool(opts.enable_pin_swap and len(resolved_drams) > 2)
         esc = run_ordered_escape(
             board,
             cfg,
             xcfg,
-            optimize_pin_swap=False,
+            optimize_pin_swap=do_dq_swap,
             extend_to_courtyard_width=True,
         )
+        pin_swap_map = (
+            PinSwapMap(pad_net_swaps=dict(esc.pin_swaps))
+            if (do_dq_swap and esc.pin_swaps)
+            else PinSwapMap()
+        )
+        if do_dq_swap and esc.pin_swaps:
+            board = apply_pin_swaps_to_board(board, pin_swap_map)
     else:
         esc = run_ordered_escape(
             board,
@@ -4537,6 +4672,15 @@ def run_xp_pipeline(
 
     # Stage 1.5: Continuous-mm Atomic Coupled Differential-Pair Backbones (CK + DQSx)
     backbone_plan: Optional[DiffBackbonePlan] = None
+    eff_backbone_slack = opts.backbone_extra_slack_mm
+    if (
+        eff_backbone_slack is None
+        and use_diff_backbones
+        and opts.enable_accordions
+        and opts.enable_auto_dqs_pre_expansion
+        and not is_7628
+    ):
+        eff_backbone_slack = _auto_compute_dqs_pre_expansion_slack(board)
     if use_diff_backbones:
         t0 = time.perf_counter()
         try:
@@ -4545,7 +4689,7 @@ def run_xp_pipeline(
                 xcfg,
                 topology_mode=topo,
                 stackup_preset=cfg.stackup.preset,
-                extra_slack_mm=opts.backbone_extra_slack_mm,
+                extra_slack_mm=eff_backbone_slack,
                 reserve_bay_keepouts=opts.reserve_bay_keepouts,
             )
             if cand_bb is not None and cand_bb.locked_net_ids:
@@ -4588,7 +4732,14 @@ def run_xp_pipeline(
 
     # Stage 2: CDT Free-Space Graph & Multi-Topology Sketch Corridors
     t0 = time.perf_counter()
-    sketch = plan_sketch_corridors(board, cfg, xcfg, esc, topology_mode=topo)
+    sketch = plan_sketch_corridors(
+        board,
+        cfg,
+        xcfg,
+        esc,
+        topology_mode=topo,
+        hub_normal_offset_ratio=opts.hub_normal_offset_ratio,
+    )
     timings["stage_2_sketch_cdt"] = time.perf_counter() - t0
     if opts.verbose:
         print(
@@ -4653,6 +4804,9 @@ def run_xp_pipeline(
         )
 
     best_native: Optional[NativeRouteResult] = None
+    used_two_phase = False
+    p1_tuned_byte_ids: Set[int] = set()
+    p1_locked_dqs_targets: Dict[int, float] = {}
     wide_open_pitch = eff_open_r2 >= 12
     # When wide-pitch open-channel stamping (open_r2 >= 12, e.g. 7628) is active, try wide pitch
     # first; if dense BGA escape corridors jam, fall back cleanly to fine escape + Stage 4.5 inflation.
@@ -4687,7 +4841,277 @@ def run_xp_pipeline(
         or opts.native_spread != 6
     )
     user_overrode_via_cost = opts.native_via_cost != 420
+    eff_ck_margin = opts.ck_margin_mm if opts.ck_margin_mm is not None else (1.10 if is_7628 else 0.85)
+    eff_acc_clamp = opts.acc_clamp_mm if opts.acc_clamp_mm is not None else (1.10 if is_7628 else 0.40)
+
+    use_two_phase_lm = bool(
+        backbone_plan is not None
+        and opts.enable_accordions
+        and opts.enable_two_phase_length_matching
+        and not is_7628
+        and not wide_open_pitch
+    )
+    if use_two_phase_lm and backbone_plan is not None:
+        t_2p = time.perf_counter()
+        bb_locked_ids = set(backbone_plan.locked_net_ids)
+        acc_and_rst_ids = (
+            set(board.ddr_groups.acc_net_ids) | set(board.ddr_groups.reset_net_ids)
+        ) - bb_locked_ids
+        byte_se_ids = {
+            nid
+            for bl in board.ddr_groups.byte_lanes.values()
+            for nid in list(bl.dq_net_ids) + ([bl.dm_net_id] if bl.dm_net_id is not None else [])
+        } - bb_locked_ids
+        byte_corridors = _build_byte_lane_corridors(board, backbone_plan, pad_mm=2.4, penalty=36)
+        acc_corridors = _build_acc_anti_wrap_corridors(board, pad_mm=3.2, penalty=30)
+        p1_is_univ = not backbone_plan.diagnostics.get("used_fast_zynq_scaffold", True)
+        p1_exact_dv = (
+            opts.exact_data_vias
+            if opts.exact_data_vias is not None
+            else (0 if p1_is_univ else 2)
+        )
+        p1_via_cost = eff_via_cost if user_overrode_via_cost else min(eff_via_cost, 340)
+        p1_best: Optional[NativeRouteResult] = None
+        for p1_seed, p1_sp in ((retry_schedule[0][0], min(3, retry_schedule[0][1])), (7, 2)):
+            try:
+                cand_p1 = route_with_native_octilinear(
+                    board,
+                    signal_layers=cfg.stackup.signal_layers,
+                    ortho_bias=opts.native_ortho_bias,
+                    inner_bonus=opts.native_inner_bonus,
+                    xcfg=xcfg,
+                    locked_segments=backbone_plan.segments,
+                    locked_vias=backbone_plan.vias,
+                    locked_net_ids=bb_locked_ids,
+                    exclude_net_ids=acc_and_rst_ids,
+                    per_net_corridors=byte_corridors,
+                    topology_mode=topo,
+                    style="compact",
+                    seed=p1_seed,
+                    via_cost=p1_via_cost,
+                    spread=p1_sp,
+                    max_iters=min(eff_iters, 145),
+                    refine_rounds=min(eff_refine_rounds, 3),
+                    max_data_vias=xcfg.max_vias_byte_lane,
+                    max_acc_vias=eff_max_acc_vias,
+                    exact_data_vias=p1_exact_dv,
+                    open_r2=min(eff_open_r2, 4) if not p1_is_univ else eff_open_r2,
+                    avoid_in2_voids=eff_avoid_in2_voids,
+                    in2_void_penalty=opts.in2_void_penalty,
+                    softbox_pad_lateral_mm=opts.softbox_pad_lateral_mm,
+                    softbox_pad_far_mm=opts.softbox_pad_far_mm,
+                    softbox_out_penalty=opts.softbox_out_penalty,
+                    hub_normal_offset_ratio=opts.hub_normal_offset_ratio,
+                    corridor_penalty_scale=opts.corridor_penalty_scale,
+                    neck_collar_scale=opts.neck_collar_scale,
+                    timeout_sec=min(eff_timeout_sec, 110.0),
+                )
+            except Exception:
+                continue
+            if p1_best is None or _native_rank_key(cand_p1) > _native_rank_key(p1_best):
+                p1_best = cand_p1
+            if (
+                cand_p1.success
+                and cand_p1.conflict_count == 0
+                and not cand_p1.unrouted_net_ids
+                and int(cand_p1.diagnostics.get("bad_data_via_count", 0) or 0) == 0
+            ):
+                break
+
+        if (
+            p1_best is not None
+            and p1_best.success
+            and p1_best.conflict_count == 0
+            and not p1_best.unrouted_net_ids
+        ):
+            # Phase 1B: Retune DQS0..K trombones to vmax + 0.20 mm on the empty Phase-1 board
+            p1_se_segs = [s for s in p1_best.segments if s.net_id not in bb_locked_ids]
+            p1_se_vias = [v for v in p1_best.vias if v.net_id not in bb_locked_ids]
+            p1_se_segs = _pin_terminal_endpoints_to_pads(p1_se_segs, board, locked_net_ids=bb_locked_ids)
+            p1_dqs_tgts, _ = _compute_minimax_diff_targets(
+                board,
+                p1_se_segs,
+                p1_se_vias,
+                cfg,
+                dqs_margin_mm=max(0.20, opts.dqs_margin_mm),
+                ck_margin_mm=eff_ck_margin,
+                post_accordion_midpoint=False,
+            )
+            p1_dqs_tgts = {k: round(v + 0.05, 4) for k, v in p1_dqs_tgts.items()}
+            try:
+                p1_bb_retuned = retune_coupled_diff_backbones(
+                    board,
+                    backbone_plan,
+                    p1_se_segs,
+                    p1_se_vias,
+                    xcfg,
+                    dqs_targets_mm=p1_dqs_tgts or None,
+                    ck_targets_mm=None,
+                    dqs_margin_mm=max(0.20, opts.dqs_margin_mm),
+                    ck_margin_mm=eff_ck_margin,
+                    phase_trim_tol_mm=0.018,
+                )
+            except Exception:
+                p1_bb_retuned = backbone_plan
+            p1_all_segs = list(p1_bb_retuned.segments) + p1_se_segs
+            p1_all_vias = list(p1_bb_retuned.vias) + p1_se_vias
+
+            # Phase 1C: Tune DQ+DM SE dogleg breathing + plowed accordions directly to actual L_DQS
+            p1_pre_tune = list(p1_all_segs)
+            try:
+                p1_via_kos = _build_via_keepouts_for_accordions(board, p1_all_vias, xcfg)
+                p1_eff_amp = min(opts.max_accordion_amplitude_mm, round(11.5 * 3.0 * xcfg.se_width_mm, 4))
+                p1_tuned, _p1_tr, p1_rep = elastic_length_breathe_and_plow_accordions(
+                    board,
+                    p1_all_segs,
+                    p1_all_vias,
+                    config=cfg,
+                    xcfg=xcfg,
+                    locked_net_ids=bb_locked_ids,
+                    max_amplitude_mm=p1_eff_amp,
+                    breathe_rounds=max(4, opts.elastic_breathe_rounds),
+                    plow_rounds=max(4, opts.elastic_plow_rounds),
+                    allow_coupled_unit_shift=False,
+                    freeze_locked_nets=True,
+                    auto_raise_coupled_targets=True,
+                    uncontrolled_via_length=True,
+                    em_calibrated=True,
+                    byte_clamp_mm=min(0.25, opts.byte_clamp_mm),
+                    acc_clamp_mm=eff_acc_clamp,
+                    keepouts=p1_via_kos,
+                )
+                p1_tuned = _heal_broken_same_layer_micro_gaps(
+                    p1_tuned, p1_all_vias, board, xcfg, locked_net_ids=bb_locked_ids
+                )
+                p1_tuned = _enforce_pairwise_clearance_widths(
+                    p1_tuned, p1_all_vias, board, xcfg, locked_net_ids=bb_locked_ids, width_step_mm=0.005
+                )
+                p1_tuned = _nudge_segments_clear_of_via_holes(
+                    p1_tuned, p1_all_vias, board, xcfg, locked_net_ids=bb_locked_ids
+                )
+                p1_guarded, p1_rev = _guard_accordions_against_drc(
+                    p1_pre_tune, p1_tuned, p1_all_vias, board, xcfg, locked_net_ids=bb_locked_ids
+                )
+                if opts.verbose:
+                    rd1 = p1_rep.remaining_deficits or {}
+                    print(
+                        f"[XP-HYBRID] Phase-1 Byte Closure: SK2={rd1.get('max_byte_residual_mm', -1)}mm "
+                        f"({rd1.get('ug586_byte_pass_count', 0)}/{rd1.get('byte_signal_total', 0)}<=0.83), "
+                        f"dogleg={p1_rep.dogleg_extra_mm:.1f}mm, acc={p1_rep.accordions_inserted}, rev={p1_rev} "
+                        f"({time.perf_counter() - t_2p:.1f}s)",
+                        flush=True,
+                    )
+            except Exception as exc:
+                p1_guarded = p1_pre_tune
+                if opts.verbose:
+                    print(f"[XP-HYBRID] Phase-1 Byte Closure tune skipped ({exc})", flush=True)
+
+            # Record achieved DQS lengths so Stage 4.5B does not shrink/overwrite them
+            from .accordion_tuner import measure_em_uncontrolled_sink_paths as _meas_sp
+
+            p1_sp = _meas_sp(board, p1_guarded, p1_all_vias, cfg, via_delay_ps=0.0)
+            for lid_p1, bl_p1 in sorted(board.ddr_groups.byte_lanes.items()):
+                if bl_p1.dqs_pair is None:
+                    continue
+                pp_l = p1_sp.get(bl_p1.dqs_pair.pos_net_id, {}).get(bl_p1.dram_ref)
+                pn_l = p1_sp.get(bl_p1.dqs_pair.neg_net_id, {}).get(bl_p1.dram_ref)
+                if pp_l and pn_l:
+                    p1_locked_dqs_targets[lid_p1] = round(0.5 * (pp_l[1] + pn_l[1]), 4)
+
+            # Phase 2: Lock DRC-clean CK+DQS+tuned DQ+DM and route ACC+RST with anti-wrap corridors
+            p2_locked_ids = bb_locked_ids | (set(p1_best.routed_net_ids) & byte_se_ids)
+            p2_best: Optional[NativeRouteResult] = None
+            for p2_seed, p2_sp in ((retry_schedule[0][0], min(3, retry_schedule[0][1])), (7, 2), (19, 2)):
+                try:
+                    cand_p2 = route_with_native_octilinear(
+                        board,
+                        signal_layers=cfg.stackup.signal_layers,
+                        ortho_bias=opts.native_ortho_bias,
+                        inner_bonus=opts.native_inner_bonus,
+                        xcfg=xcfg,
+                        locked_segments=p1_guarded,
+                        locked_vias=p1_all_vias,
+                        locked_net_ids=p2_locked_ids,
+                        per_net_corridors=acc_corridors,
+                        topology_mode=topo,
+                        style=opts.native_style,
+                        seed=p2_seed,
+                        via_cost=p1_via_cost,
+                        spread=p2_sp,
+                        max_iters=eff_iters,
+                        refine_rounds=eff_refine_rounds,
+                        max_data_vias=xcfg.max_vias_byte_lane,
+                        max_acc_vias=eff_max_acc_vias,
+                        exact_data_vias=p1_exact_dv,
+                        open_r2=min(eff_open_r2, 4) if not p1_is_univ else eff_open_r2,
+                        avoid_in2_voids=eff_avoid_in2_voids,
+                        in2_void_penalty=opts.in2_void_penalty,
+                        softbox_pad_lateral_mm=opts.softbox_pad_lateral_mm,
+                        softbox_pad_far_mm=opts.softbox_pad_far_mm,
+                        softbox_out_penalty=opts.softbox_out_penalty,
+                        hub_normal_offset_ratio=opts.hub_normal_offset_ratio,
+                        corridor_penalty_scale=opts.corridor_penalty_scale,
+                        neck_collar_scale=opts.neck_collar_scale,
+                        timeout_sec=eff_timeout_sec,
+                    )
+                except Exception:
+                    continue
+                if p2_best is None or _native_rank_key(cand_p2) > _native_rank_key(p2_best):
+                    p2_best = cand_p2
+                if (
+                    cand_p2.success
+                    and cand_p2.conflict_count == 0
+                    and not cand_p2.unrouted_net_ids
+                    and int(cand_p2.diagnostics.get("acc_max_path_vias", 0) or 0) <= eff_max_acc_vias
+                ):
+                    break
+
+            if (
+                p2_best is not None
+                and p2_best.success
+                and p2_best.conflict_count == 0
+                and not p2_best.unrouted_net_ids
+            ):
+                best_native = p2_best
+                backbone_plan = p1_bb_retuned
+                locked_net_ids = bb_locked_ids
+                eff_exact_data_vias = p1_exact_dv
+                p1_tuned_byte_ids = set(p1_best.routed_net_ids) & byte_se_ids
+                used_two_phase = True
+                if opts.verbose:
+                    print(
+                        f"[XP-HYBRID] Phase-2 ACC Closure OK: routed={len(p2_best.routed_net_ids)}/"
+                        f"{len(board.ddr_groups.all_ddr_net_ids)}, conflicts=0, vias={p2_best.via_count} "
+                        f"({time.perf_counter() - t_2p:.1f}s total)",
+                        flush=True,
+                    )
+            elif opts.verbose:
+                print(
+                    f"[XP-HYBRID] Phase-2 ACC jammed (conflicts={p2_best.conflict_count if p2_best else -1}); "
+                    f"falling back to joint corridor-guided Stage 3/4...",
+                    flush=True,
+                )
+        elif opts.verbose:
+            print(
+                f"[XP-HYBRID] Phase-1 Byte jammed (conflicts={p1_best.conflict_count if p1_best else -1}); "
+                f"falling back to joint corridor-guided Stage 3/4...",
+                flush=True,
+            )
+
+    joint_corridors: Optional[Dict[int, List[Tuple[float, float, float, float, int, int]]]] = None
+    if (
+        not used_two_phase
+        and backbone_plan is not None
+        and opts.enable_accordions
+        and opts.enable_joint_per_net_corridors
+    ):
+        joint_corridors = {}
+        joint_corridors.update(_build_byte_lane_corridors(board, backbone_plan, pad_mm=2.8, penalty=20))
+        joint_corridors.update(_build_acc_anti_wrap_corridors(board, pad_mm=3.6, penalty=18))
+
     for tr_idx, (tr_bb, tr_r2, tr_schedule, tr_iters, tr_rr, tr_timeout) in enumerate(stage34_trials):
+        if used_two_phase:
+            break
         tr_locked_ids = set(tr_bb.locked_net_ids) if tr_bb is not None else set()
         tr_is_universal_bb = bool(
             tr_bb is not None
@@ -4737,6 +5161,8 @@ def run_xp_pipeline(
                         locked_net_ids=tr_locked_ids if tr_locked_ids else None,
                         extra_fixed_segments=eff_extra_fixed,
                         extra_soft_penalties=perimeter_penalties,
+                        per_net_corridors=joint_corridors,
+                        enable_cpp_length_match=bool(tr_bb is not None and opts.enable_accordions),
                         topology_mode=topo,
                         style=opts.native_style,
                         seed=seed,
@@ -4750,6 +5176,12 @@ def run_xp_pipeline(
                         open_r2=tr_r2,
                         avoid_in2_voids=eff_avoid_in2_voids,
                         in2_void_penalty=opts.in2_void_penalty,
+                        softbox_pad_lateral_mm=opts.softbox_pad_lateral_mm,
+                        softbox_pad_far_mm=opts.softbox_pad_far_mm,
+                        softbox_out_penalty=opts.softbox_out_penalty,
+                        hub_normal_offset_ratio=opts.hub_normal_offset_ratio,
+                        corridor_penalty_scale=opts.corridor_penalty_scale,
+                        neck_collar_scale=opts.neck_collar_scale,
                         timeout_sec=tr_timeout,
                     )
                 except Exception as exc:
@@ -4829,26 +5261,27 @@ def run_xp_pipeline(
     signal_segs = list(best_native.segments)
     signal_vias = list(best_native.vias)
     eff_ck_margin = opts.ck_margin_mm if opts.ck_margin_mm is not None else (1.10 if is_7628 else 0.85)
-    eff_acc_clamp = opts.acc_clamp_mm if opts.acc_clamp_mm is not None else (1.10 if is_7628 else 0.85)
+    eff_acc_clamp = opts.acc_clamp_mm if opts.acc_clamp_mm is not None else (1.10 if is_7628 else 0.40)
 
     if signal_segs:
+        eff_s45_lock = (locked_net_ids | p1_tuned_byte_ids) if used_two_phase else locked_net_ids
         # Step E0: Prune breakout barrels while preserving 2-via data nets & continuous-mm diff backbones
         try:
             se_path_map = _segments_vias_to_path_map(
-                [s for s in signal_segs if s.net_id not in locked_net_ids],
-                [v for v in signal_vias if v.net_id not in locked_net_ids],
+                [s for s in signal_segs if s.net_id not in eff_s45_lock],
+                [v for v in signal_vias if v.net_id not in eff_s45_lock],
             )
-            locked_segs_init = [s for s in signal_segs if s.net_id in locked_net_ids]
-            locked_vias_init = [v for v in signal_vias if v.net_id in locked_net_ids]
+            locked_segs_init = [s for s in signal_segs if s.net_id in eff_s45_lock]
+            locked_vias_init = [v for v in signal_vias if v.net_id in eff_s45_lock]
             pruned_segs, pruned_vias = prune_and_merge_barrels(
                 se_path_map,
                 board,
                 xcfg=xcfg,
                 via_cost=30.0,
                 preserve_data_vias=(eff_exact_data_vias > 0),
-                locked_net_ids=locked_net_ids if locked_net_ids else None,
-                locked_segments=locked_segs_init if locked_net_ids else None,
-                locked_vias=locked_vias_init if locked_net_ids else None,
+                locked_net_ids=eff_s45_lock if eff_s45_lock else None,
+                locked_segments=locked_segs_init if eff_s45_lock else None,
+                locked_vias=locked_vias_init if eff_s45_lock else None,
             )
             if pruned_segs:
                 signal_segs, signal_vias = _preserve_exact_data_via_nets_on_prune(
@@ -4858,7 +5291,7 @@ def run_xp_pipeline(
                     pruned_segs,
                     pruned_vias,
                     exact_data_vias=eff_exact_data_vias,
-                    locked_net_ids=locked_net_ids,
+                    locked_net_ids=eff_s45_lock,
                 )
         except Exception as exc:
             if opts.verbose:
@@ -4911,9 +5344,9 @@ def run_xp_pipeline(
         )
 
         # Step E1: Pre-Target Elastic Tautening & Channel Opening (vias fixed to preserve 100% connectivity)
-        # Keep reserved trombone bay keepouts as temporary static board obstacles so SE nets
-        # pull taut without encroaching into reserved diff-pair bays prior to Step E2 retune!
-        if opts.enable_elastic_opt and opts.enable_lp_spread and opts.elastic_tauten_rounds > 0:
+        # Skip completely when C++17 atomic length matching ran so 0.00 mm of byte-lane detours shrink!
+        cpp_lm_active = bool(backbone_plan is not None and opts.enable_accordions)
+        if opts.enable_elastic_opt and opts.enable_lp_spread and opts.elastic_tauten_rounds > 0 and not cpp_lm_active:
             orig_board_segs = list(board.segments)
             try:
                 if backbone_plan is not None and backbone_plan.reserved_keepout_segments:
@@ -4929,6 +5362,31 @@ def run_xp_pipeline(
                     ]
                     board.segments = orig_board_segs + temp_keepout_segs
                 pre_taut_segs = list(signal_segs)
+                # Freeze any SE net below its lane/DRAM vmax - 0.50 mm so k_taut never pulls short-net detours flat
+                from .accordion_tuner import measure_em_uncontrolled_sink_paths as _meas_sp_taut
+
+                taut_lock_ids = set(eff_s45_lock)
+                if opts.enable_accordions:
+                    sp_taut = _meas_sp_taut(board, signal_segs, signal_vias, cfg, via_delay_ps=0.0)
+                    for bl_t in board.ddr_groups.byte_lanes.values():
+                        ms_t = [
+                            nid for nid in list(bl_t.dq_net_ids) + ([bl_t.dm_net_id] if bl_t.dm_net_id is not None else [])
+                            if bl_t.dram_ref in sp_taut.get(nid, {})
+                        ]
+                        if len(ms_t) >= 2:
+                            vmax_t = max(sp_taut[nid][bl_t.dram_ref][1] for nid in ms_t)
+                            for nid in ms_t:
+                                if sp_taut[nid][bl_t.dram_ref][1] < vmax_t - 0.50:
+                                    taut_lock_ids.add(nid)
+                    rst_t = set(board.ddr_groups.reset_net_ids)
+                    acc_t = [nid for nid in board.ddr_groups.acc_net_ids if nid not in rst_t]
+                    for dr_t in resolved_drams:
+                        vals_a = [(nid, sp_taut[nid][dr_t][1]) for nid in acc_t if dr_t in sp_taut.get(nid, {})]
+                        if len(vals_a) >= 2:
+                            amax_t = max(v for _, v in vals_a)
+                            for nid, lv in vals_a:
+                                if lv < amax_t - 0.50:
+                                    taut_lock_ids.add(nid)
                 taut_segs, _taut_vias, taut_rep = elastic_tauten_and_open_channels(
                     board,
                     signal_segs,
@@ -4937,8 +5395,8 @@ def run_xp_pipeline(
                     rounds=opts.elastic_tauten_rounds,
                     k_taut=0.35,
                     allow_coupled_unit_shift=(backbone_plan is None),
-                    freeze_locked_nets=(backbone_plan is not None),
-                    locked_net_ids=locked_net_ids if locked_net_ids else None,
+                    freeze_locked_nets=(backbone_plan is not None or used_two_phase or len(taut_lock_ids) > 0),
+                    locked_net_ids=taut_lock_ids if taut_lock_ids else None,
                     allow_via_slide=False,
                     open_gnd_pockets=True,
                     widen_after=True,
@@ -5154,6 +5612,8 @@ def run_xp_pipeline(
                     ck_margin_mm=eff_ck_margin,
                     post_accordion_midpoint=False,
                 )
+                if used_two_phase and p1_locked_dqs_targets:
+                    mm_dqs_targets = dict(p1_locked_dqs_targets)
                 backbone_plan = retune_coupled_diff_backbones(
                     board,
                     backbone_plan,
@@ -5202,25 +5662,48 @@ def run_xp_pipeline(
     t0 = time.perf_counter()
     tuning_result: Optional[AccordionTuningResult] = None
     pitch_3w = 3.0 * xcfg.se_width_mm
-    eff_max_amp = min(opts.max_accordion_amplitude_mm, round(10.5 * pitch_3w, 4))
+    eff_max_amp = min(opts.max_accordion_amplitude_mm, round(11.5 * pitch_3w, 4))
     if opts.enable_accordions and solution.segments:
         pre_accordion_segs = list(solution.segments)
         via_keepouts = _build_via_keepouts_for_accordions(board, solution.vias, xcfg)
 
         if opts.enable_elastic_opt:
+            allow_guarded_step4 = bool(backbone_plan is None or use_diff_backbones)
+            stage5_lock_ids = set(locked_net_ids)
+            if used_two_phase and p1_tuned_byte_ids:
+                # Preserve already-closed Phase-1 byte lanes unless a lane still exceeds 1.50 mm SK2
+                from .accordion_tuner import measure_em_uncontrolled_sink_paths as _meas_sp5
+
+                sp5 = _meas_sp5(board, solution.segments, solution.vias, cfg, via_delay_ps=0.0)
+                for bl5 in board.ddr_groups.byte_lanes.values():
+                    if bl5.dqs_pair is None:
+                        continue
+                    pp5 = sp5.get(bl5.dqs_pair.pos_net_id, {}).get(bl5.dram_ref)
+                    if pp5 is None:
+                        continue
+                    l_dqs5 = pp5[1]
+                    mems5 = [
+                        nid for nid in list(bl5.dq_net_ids) + ([bl5.dm_net_id] if bl5.dm_net_id is not None else [])
+                        if nid in p1_tuned_byte_ids
+                    ]
+                    if mems5 and max(
+                        (abs(sp5[nid][bl5.dram_ref][1] - l_dqs5) for nid in mems5 if bl5.dram_ref in sp5.get(nid, {})),
+                        default=99.0,
+                    ) <= 1.50:
+                        stage5_lock_ids.update(mems5)
             breathed_segs, tuning_result, breathe_rep = elastic_length_breathe_and_plow_accordions(
                 board,
                 solution.segments,
                 solution.vias,
                 config=cfg,
                 xcfg=xcfg,
-                locked_net_ids=locked_net_ids if locked_net_ids else None,
+                locked_net_ids=stage5_lock_ids if stage5_lock_ids else None,
                 max_amplitude_mm=eff_max_amp,
                 breathe_rounds=opts.elastic_breathe_rounds,
                 plow_rounds=opts.elastic_plow_rounds,
                 allow_coupled_unit_shift=(backbone_plan is None),
                 freeze_locked_nets=(backbone_plan is not None),
-                auto_raise_coupled_targets=(backbone_plan is None),
+                auto_raise_coupled_targets=allow_guarded_step4,
                 uncontrolled_via_length=True,
                 em_calibrated=True,
                 byte_clamp_mm=opts.byte_clamp_mm,
@@ -5272,9 +5755,44 @@ def run_xp_pipeline(
                 locked_net_ids=locked_net_ids,
             )
 
-            # Pass-2 Minimax Midpoint Coupled Diff Retune AFTER Pass-1 SE guard is finalized
-            if backbone_plan is not None and not used_7628_escape_fallback and reverted_cnt == 0:
+            # Pass-2 TRUE Minimax Midpoint Coupled Diff Retune — ALWAYS run after Stage 5A SE accordions,
+            # verifying 0 collisions and strict worst-spec improvement (never overwrite with full-target SE pass!).
+            if (
+                backbone_plan is not None
+                and not used_7628_escape_fallback
+                and not used_two_phase
+            ):
                 try:
+                    from .accordion_tuner import measure_em_uncontrolled_sink_paths as _meas_sp_p2
+                    from .diff_pair_backbone import _BackboneCollisionChecker
+
+                    def _lm_obj_key(segs_eval: Sequence[TraceSegment]) -> Tuple[float, float, float, float]:
+                        sp_e = _meas_sp_p2(board, list(segs_eval), solution.vias, cfg, via_delay_ps=0.0)
+                        w_sk2 = 0.0
+                        for bl_e in board.ddr_groups.byte_lanes.values():
+                            if bl_e.dqs_pair is None:
+                                continue
+                            pe = sp_e.get(bl_e.dqs_pair.pos_net_id, {}).get(bl_e.dram_ref)
+                            if pe is None:
+                                continue
+                            for nid_e in list(bl_e.dq_net_ids) + ([bl_e.dm_net_id] if bl_e.dm_net_id is not None else []):
+                                if bl_e.dram_ref in sp_e.get(nid_e, {}):
+                                    w_sk2 = max(w_sk2, abs(sp_e[nid_e][bl_e.dram_ref][1] - pe[1]))
+                        w_acc = 0.0
+                        if board.ddr_groups.clock_pairs:
+                            ck_e = board.ddr_groups.clock_pairs[0]
+                            rst_e = set(board.ddr_groups.reset_net_ids)
+                            acc_e = [nid_e for nid_e in board.ddr_groups.acc_net_ids if nid_e not in rst_e]
+                            for dr_e in resolved_drams:
+                                ce = sp_e.get(ck_e.pos_net_id, {}).get(dr_e)
+                                if ce is None:
+                                    continue
+                                for nid_e in acc_e:
+                                    if dr_e in sp_e.get(nid_e, {}):
+                                        w_acc = max(w_acc, abs(sp_e[nid_e][dr_e][1] - ce[1]))
+                        return (max(0.0, w_sk2 - 1.65), max(0.0, w_acc - 20.0), w_sk2, w_acc)
+
+                    pre_p2_key = _lm_obj_key(guarded_segs)
                     se_final1 = [s for s in guarded_segs if s.net_id not in locked_net_ids]
                     se_v_final1 = [v for v in solution.vias if v.net_id not in locked_net_ids]
                     dqs_mid, ck_mid = _compute_minimax_diff_targets(
@@ -5286,7 +5804,7 @@ def run_xp_pipeline(
                         ck_margin_mm=eff_ck_margin,
                         post_accordion_midpoint=True,
                     )
-                    backbone_plan = retune_coupled_diff_backbones(
+                    cand_bb2 = retune_coupled_diff_backbones(
                         board,
                         backbone_plan,
                         se_final1,
@@ -5298,49 +5816,36 @@ def run_xp_pipeline(
                         ck_margin_mm=eff_ck_margin,
                         phase_trim_tol_mm=0.018,
                     )
-                    pre_pass2_segs = list(backbone_plan.segments) + se_final1
-                    tuned2_sol, tuning_result = tune_em_uncontrolled_via_accordions(
-                        board,
-                        RoutingSolution(
-                            routed_net_ids=routed_net_ids,
-                            segments=pre_pass2_segs,
-                            vias=solution.vias,
-                            pin_swaps=pin_swap_map,
-                            topologies=topologies,
-                        ),
-                        config=cfg,
-                        xp_config=xcfg,
-                        keepouts=via_keepouts,
-                        max_amplitude_mm=eff_max_amp,
-                        uncontrolled_via_length=True,
-                        em_calibrated=True,
-                        locked_net_ids=locked_net_ids,
-                        byte_clamp_mm=opts.byte_clamp_mm,
-                        acc_clamp_mm=eff_acc_clamp,
-                    )
-                    p2_segs = _enforce_pairwise_clearance_widths(
-                        list(tuned2_sol.segments),
-                        solution.vias,
+                    chk_p2 = _BackboneCollisionChecker(
                         board,
                         xcfg,
-                        locked_net_ids=locked_net_ids,
-                        width_step_mm=0.005,
+                        extra_segments=se_final1,
+                        extra_vias=se_v_final1,
+                        exclude_net_ids=locked_net_ids,
                     )
-                    p2_segs = _clamp_same_net_meander_widths(
-                        p2_segs,
-                        min_e2e_mm=0.145,
-                        min_width_mm=max(0.090, xcfg.dram_neck_width_mm),
-                        locked_net_ids=locked_net_ids,
-                    )
-                    guarded_segs, rev2 = _guard_accordions_against_drc(
-                        pre_pass2_segs,
-                        p2_segs,
-                        solution.vias,
-                        board,
-                        xcfg,
-                        locked_net_ids=locked_net_ids,
-                    )
-                    reverted_cnt += rev2
+                    bb2_clean = True
+                    for pr2 in cand_bb2.pairs.values():
+                        ps2 = [s for s in pr2.segments if s.net_id == pr2.pos_net_id]
+                        ns2 = [s for s in pr2.segments if s.net_id == pr2.neg_net_id]
+                        if (
+                            not chk_p2.segments_are_clean(ps2, partner_net_id=pr2.neg_net_id)[0]
+                            or not chk_p2.segments_are_clean(ns2, partner_net_id=pr2.pos_net_id)[0]
+                        ):
+                            bb2_clean = False
+                            break
+                    if bb2_clean:
+                        cand_p2_segs = list(cand_bb2.segments) + se_final1
+                        cand_p2_key = _lm_obj_key(cand_p2_segs)
+                        if cand_p2_key <= pre_p2_key:
+                            backbone_plan = cand_bb2
+                            guarded_segs = cand_p2_segs
+                            if opts.verbose:
+                                print(
+                                    f"[XP-HYBRID] Pass-2 Midpoint Retune ACCEPTED: "
+                                    f"SK2 {pre_p2_key[2]:.2f}->{cand_p2_key[2]:.2f}mm, "
+                                    f"ACC {pre_p2_key[3]:.2f}->{cand_p2_key[3]:.2f}mm",
+                                    flush=True,
+                                )
                 except Exception:
                     pass
             if opts.verbose:

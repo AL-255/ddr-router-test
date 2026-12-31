@@ -1,0 +1,123 @@
+{
+  "pcb_path": "C:\\Users\\andy1\\github\\ddr-router-test\\benchmarks\\rl_4layer_kintex7\\stage0_coupled_diff_flyby.kicad_pcb",
+  "board_w_mm": 69.7,
+  "board_h_mm": 70.5,
+  "board_area_mm2": 4913.85,
+  "alpha_outline_area_mm2": 2268.892,
+  "term_0201": "35/35",
+  "courtyard_overlap_mm2": 0.0,
+  "nets": 115,
+  "paths": 223,
+  "drc_errors": 12,
+  "drc_unconnected": 0,
+  "drc_as_saved_errors": 12,
+  "drc_as_saved_unconnected": 0,
+  "err_types": {
+    "hole_clearance": 5,
+    "shorting_items": 3,
+    "clearance": 2,
+    "tracks_crossing": 2
+  },
+  "se_within_10pct_pct": 81.35,
+  "diff_within_10pct_pct": 97.31,
+  "diff_mean_zdiff_ohm": 99.504,
+  "se_mean_z0_ohm": 54.552,
+  "sk1_worst_diff_pair_ps": 0.0,
+  "sk1_worst_diff_pair_mm": 0.0,
+  "sk1_max_via_diff": 0,
+  "sk9_min_diff_coupled_pct": 98.8,
+  "sk9_mean_diff_coupled_pct": 99.87,
+  "sk2_worst_byte_dq_dqs_mm": 19.503,
+  "acc_ck_worst_mm": 82.117,
+  "wl_mig_capture_pass": true,
+  "meets_jedec_ddr3l_1066_window": false,
+  "total_hs_vias": 526,
+  "byte_max_vias": 6,
+  "acc_max_vias": 14,
+  "em_si_score_100": 73.229,
+  "composite_score_100": 63.129,
+  "backside_overshoot_mm": 5.5922,
+  "diff_pairs": [
+    {
+      "pair": "CK",
+      "len_p_mm": 154.751,
+      "len_n_mm": 155.767,
+      "skew_mm": 1.0164,
+      "vias_p": 7,
+      "vias_n": 7,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE0_DQS",
+      "len_p_mm": 34.356,
+      "len_n_mm": 34.806,
+      "skew_mm": 0.45,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE1_DQS",
+      "len_p_mm": 34.29,
+      "len_n_mm": 34.588,
+      "skew_mm": 0.2979,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE2_DQS",
+      "len_p_mm": 20.546,
+      "len_n_mm": 20.996,
+      "skew_mm": 0.45,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE3_DQS",
+      "len_p_mm": 23.214,
+      "len_n_mm": 23.274,
+      "skew_mm": 0.06,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE4_DQS",
+      "len_p_mm": 17.889,
+      "len_n_mm": 17.969,
+      "skew_mm": 0.08,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE5_DQS",
+      "len_p_mm": 24.365,
+      "len_n_mm": 24.127,
+      "skew_mm": 0.2379,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE6_DQS",
+      "len_p_mm": 32.401,
+      "len_n_mm": 32.303,
+      "skew_mm": 0.0979,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    },
+    {
+      "pair": "BYTE7_DQS",
+      "len_p_mm": 20.304,
+      "len_n_mm": 20.422,
+      "skew_mm": 0.1179,
+      "vias_p": 2,
+      "vias_n": 2,
+      "via_diff": 0
+    }
+  ]
+}

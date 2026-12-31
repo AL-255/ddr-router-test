@@ -278,3 +278,19 @@ See [../benchmarks/RL_TESTCASE_DATABASE_REPORT.md](../benchmarks/RL_TESTCASE_DAT
   - **Kintex-7 (`115` HS nets):** `108.0×80.0 mm` (`8640 mm²`, 4L Full) -> `71.0×73.5 mm` (`5218.5 mm²`, `-39.6%`, 4L Compact) -> `64.5×68.0 mm` (`4386 mm²`, `-49.2%`, 6L Condensed) -> **`60.0×66.5 mm` (`3990 mm²`, `-53.8%`, 8L Ultra-Condensed)**.
 - **Pass-1 Baseline vs. 7-Regime Fine-Tuned Pass-2 (`176` JSONL Trajectories in `rl_routing_dataset.jsonl`):**
   - Across all `26` testcases (`16` `JLC02161H-2L` bus-to-bus permutations with `enable_pin_swap=False` + `10` condensed `4L/6L/8L` subsystems), single-shot Pass-2 policy fine-tuning lifts net completion from **`25/26 (96.2%) -> 26/26 (100.0%)`**, DRC-clean boards from **`20/26 -> 21/26`** (`16/16` DRC-clean on `2L`, `0`-via planar river routing on all `8` `2L_same` + `2L_rot90` boards), `6L/8L` inner-stripline utilization from **`39.01% -> 44.26%`**, and mean scalar RL reward from **`111.68 -> 127.92 (+16.25)`**.
+
+---
+
+## 8. 4-Layer (`JLC04161H-3313`) `0201` Neural Actor-Critic RL Planner & Coupled-Diff Length-Matching Architecture
+
+See [RL_4LAYER_MIN_AREA_REPORT.md](file:///C:/Users/andy1/github/ddr-router-test/docs/RL_4LAYER_MIN_AREA_REPORT.md) for the full 4-layer minimum-area benchmark tables and visual galleries (`src/ddr_router/rl_planner/`):
+
+1. **Multi-Head Neural Actor-Critic (`rl_planner/policy_net.py:MLPActorCritic`)**:
+   - Maps a `22-D` physical/channel observation vector through a shared `tanh` trunk (`64` hidden units) into 3 factored policy heads (`PlacementHead` over `dram_c2c_mm, ctrl_to_dram_dy_mm, ctrl_lateral_dx_mm, dram_stagger_dy_mm, edge_clearance_mm`; `ChannelPlanHead` over `softbox` & `corridor` weights; `FanoutRouteHead` over `{coupled_2via, coupled_flex0via, oer_pinswap}` + native router forces) and a scalar `ValueHead` (`7,210` parameters, analytical vs. central finite-difference `max_abs_err = 2.79e-9 < 1e-5`, clipped PPO + CEM elite sampling).
+2. **Continuous 2D SoC-Relative `0201` Placement Synthesis & Anti-Loop Wall (`xp/placement_compactor.py`, `xp/native_router.py`)**:
+   - `synthesize_4layer_soc_ddr_placement(...)` compacts termination/calibration passives to official KiCad 10 `Resistor_SMD:R_0201_0603Metric` (`31/31` on Zynq-7020, `35/35` on Kintex-7 at `0.90 mm` grid pitch), snaps BGA clusters to `0.10 mm` (`0.0000 mm²` courtyard overlap, `< 0.05 s` fast overlap early-reject), and pairs with a 2D backside anti-loop barrier enforcing `backside_overshoot_mm <= 6.35 mm` (`0` outside-BGA wrap loops).
+3. **Edge-Coupled `100 Ω` `CK + DQS` Backbones & C++17 Atomic Trapezoid Length Matching (`xp/diff_pair_backbone.py`, `xp/native_octilinear.cpp`)**:
+   - Routes all `CK` and `DQS` pairs (`5/5` on Zynq-7020, `9/9` on Kintex-7) as locked `0.120 / 0.180 mm` edge-coupled pairs with paired dogbone vias (`Δv = 0`, `SK1 <= 0.25 mm`, `91.3%–100.0%` open-board coupling, 2D-Laplace `Zdiff = 99.5–100.0 Ω`), bilateral compact U-lobe trombones, and an opt-in post-convergence C++17 atomic 2-point trapezoid rip-up length-matching pass (`enable_cpp_length_match`).
+4. **Verified 4-Layer `0201` Milestones**:
+   - **Zynq-7020 (`71` HS nets, `125` paths):** **`35.3 × 42.4 mm = 1,496.72 mm²`** (`-19.05%` vs `43×43` `0402` floor, `-67.52%` vs `72×64` baseline, `0/0` dual KiCad 10 DRC in both `fly_by` [`alpha = 900.40 mm²`] and `t_topology` [`alpha = 861.59 mm²`], beating even the 8-layer `0402` condensed `1,498.50 mm²` outline!), plus a `0/0`-DRC C++17 LM Pareto point at **`36.9 × 44.0 mm = 1,623.60 mm²`** (`99.5%` min coupled diff, `47/48` `ACC-CK <= 20.0 mm`, `19/36` `SK2 <= 1.65 mm`).
+   - **Kintex-7 `XC7K325T` + 4× DDR3L (`115` HS nets, `223` paths):** **`69.7 × 70.5 mm = 4,913.85 mm²`** (`-43.13%` vs `108×80`, `alpha = 2,268.89 mm²`, `9/9` coupled diff pairs `Δv = 0`, `98.8%–100.0%` coupled, `Diff±10% = 97.31%`, `Zdiff = 99.50 Ω`).

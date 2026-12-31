@@ -1600,6 +1600,7 @@ def _plan_t_topology_2level(
     xcfg: XPConfig,
     cdt_b: CDTFreeSpaceGraph,
     accordion_slack_width_mm: float,
+    hub_normal_offset_ratio: float = 0.50,
 ) -> Tuple[List[SketchCorridor], List[str], Dict[str, object]]:
     """2-Level Balanced Binary T-Tree / H-Tree for 4 inline DRAMs (``U2..U5``).
 
@@ -1616,8 +1617,16 @@ def _plan_t_topology_2level(
     x_m0 = round(0.5 * (x_ml + x_mr), 4)
 
     north_span = max(3.0, anchors.dram_top_y - (ob[1] + 0.5))
+    ratio_scale = float(hub_normal_offset_ratio) / 0.50
     # Level-1 crossbar higher north; Level-2 sub-bars slightly closer to DRAMs
-    y_m0 = round(_clamp(anchors.dram_top_y - min(7.8, 0.58 * north_span), ob[1] + 2.2, anchors.dram_top_y - 3.6), 4)
+    y_m0 = round(
+        _clamp(
+            anchors.dram_top_y - min(7.8 * ratio_scale, (0.58 * ratio_scale) * north_span),
+            ob[1] + 2.2,
+            anchors.dram_top_y - 3.6,
+        ),
+        4,
+    )
     y_m2 = round(_clamp(y_m0 + min(3.4, 0.25 * north_span), y_m0 + 1.6, anchors.dram_top_y - 1.4), 4)
     m0 = Point2D(x_m0, y_m0)
     ml_top = Point2D(x_ml, y_m0)
@@ -1798,10 +1807,18 @@ def _plan_t_topology(
     xcfg: XPConfig,
     cdt_b: CDTFreeSpaceGraph,
     accordion_slack_width_mm: float,
+    hub_normal_offset_ratio: float = 0.50,
 ) -> Tuple[List[SketchCorridor], List[str], Dict[str, object]]:
     """Centered balanced T-junction (1-level for 2 DRAMs; 2-level binary H/T-tree for 4+)."""
     if len(anchors.dram_refs) >= 4:
-        return _plan_t_topology_2level(anchors, members, xcfg, cdt_b, accordion_slack_width_mm)
+        return _plan_t_topology_2level(
+            anchors,
+            members,
+            xcfg,
+            cdt_b,
+            accordion_slack_width_mm,
+            hub_normal_offset_ratio=hub_normal_offset_ratio,
+        )
     corridors: List[SketchCorridor] = []
     warnings: List[str] = []
     ob = anchors.outline_bounds
@@ -1816,7 +1833,15 @@ def _plan_t_topology(
 
     x_m = round(0.5 * (xl + xr), 4)
     north_span = max(2.0, anchors.dram_top_y - (ob[1] + 0.5))
-    y_m = round(_clamp(anchors.dram_top_y - min(4.8, 0.42 * north_span), ob[1] + 2.2, anchors.dram_top_y - 1.6), 4)
+    ratio_scale = float(hub_normal_offset_ratio) / 0.50
+    y_m = round(
+        _clamp(
+            anchors.dram_top_y - min(4.8 * ratio_scale, (0.42 * ratio_scale) * north_span),
+            ob[1] + 2.2,
+            anchors.dram_top_y - 1.6,
+        ),
+        4,
+    )
     m_pt = Point2D(x_m, y_m)
 
     # Central shared stem U1 -> M ascending directly through the inter-DRAM gap
@@ -2016,13 +2041,21 @@ def _plan_star(
     xcfg: XPConfig,
     cdt_b: CDTFreeSpaceGraph,
     accordion_slack_width_mm: float,
+    hub_normal_offset_ratio: float = 0.50,
 ) -> Tuple[List[SketchCorridor], List[str], Dict[str, object]]:
     """Centralized hub bar ``H`` between ``U1`` and inline DRAMs (2..N spokes)."""
     corridors: List[SketchCorridor] = []
     warnings: List[str] = []
     ob = anchors.outline_bounds
     if len(anchors.dram_refs) < 2:
-        return _plan_t_topology(anchors, members, xcfg, cdt_b, accordion_slack_width_mm)
+        return _plan_t_topology(
+            anchors,
+            members,
+            xcfg,
+            cdt_b,
+            accordion_slack_width_mm,
+            hub_normal_offset_ratio=hub_normal_offset_ratio,
+        )
 
     dram_refs = list(anchors.dram_refs)
     u_l, u_r = dram_refs[0], dram_refs[-1]
@@ -2033,7 +2066,14 @@ def _plan_star(
     # Hub sits right in the open center between U1 top and the inline DRAM bottom edge
     h_x = round(0.5 * (xs_dram[u_l] + xs_dram[u_r]), 4)
     bay_h = max(3.0, anchors.u1_top_y - anchors.dram_bot_y)
-    h_y = round(anchors.dram_bot_y + (0.46 if len(dram_refs) == 2 else 0.52) * bay_h, 4)
+    base_star_r = 0.46 if len(dram_refs) == 2 else 0.52
+    ratio_scale = float(hub_normal_offset_ratio) / 0.50
+    eff_star_r = (
+        base_star_r
+        if abs(ratio_scale - 1.0) <= 1e-6
+        else _clamp(base_star_r * ratio_scale, 0.22, 0.78)
+    )
+    h_y = round(anchors.dram_bot_y + eff_star_r * bay_h, 4)
     hub = Point2D(h_x, h_y)
 
     # U1 -> hub spoke
@@ -2155,6 +2195,7 @@ def _plan_multidrop(
     cdt_b: CDTFreeSpaceGraph,
     accordion_slack_width_mm: float,
     max_stub_mm: float,
+    hub_normal_offset_ratio: float = 0.50,
 ) -> Tuple[List[SketchCorridor], List[str], Dict[str, object]]:
     """Horizontal master spine south of ``U2``/``U3`` with short vertical drop taps."""
     corridors: List[SketchCorridor] = []
@@ -2167,6 +2208,9 @@ def _plan_multidrop(
     bay_h = max(3.0, anchors.u1_top_y - anchors.dram_bot_y)
     # Master spine sits strictly SOUTH of U2/U3 bottom faces
     tap_len = min(max(1.8, max_stub_mm + 1.0), max(1.8, 0.25 * bay_h))
+    ratio_scale = float(hub_normal_offset_ratio) / 0.50
+    if abs(ratio_scale - 1.0) > 1e-6:
+        tap_len = _clamp(tap_len * ratio_scale, 1.5, max(1.8, 0.55 * bay_h))
     y_spine = round(anchors.dram_bot_y + tap_len, 4)
 
     xs_dram = [anchors.dram_acc_centroids[r].x for r in dram_refs]
@@ -2294,6 +2338,7 @@ def plan_sketch_corridors(
     topology_mode: Optional[TopologyMode] = None,
     accordion_slack_byte_mm: float = 1.20,
     accordion_slack_acc_mm: float = 1.50,
+    hub_normal_offset_ratio: float = 0.50,
     extra_keepouts: Optional[Sequence[Polygon]] = None,
 ) -> SketchPlan:
     """Build per-layer CDT free-space graphs and synthesize a full multi-topology ``SketchPlan``.
@@ -2348,7 +2393,12 @@ def plan_sketch_corridors(
             )
         elif mode == "t_topology":
             acc_corrs, acc_warns, topo_diag = _plan_t_topology(
-                anchors, acc_members, eff_xcfg, cdt_b, accordion_slack_acc_mm
+                anchors,
+                acc_members,
+                eff_xcfg,
+                cdt_b,
+                accordion_slack_acc_mm,
+                hub_normal_offset_ratio=hub_normal_offset_ratio,
             )
         elif mode == "daisy_chain":
             acc_corrs, acc_warns, topo_diag = _plan_daisy_chain(
@@ -2356,11 +2406,22 @@ def plan_sketch_corridors(
             )
         elif mode == "star":
             acc_corrs, acc_warns, topo_diag = _plan_star(
-                anchors, acc_members, eff_xcfg, cdt_b, accordion_slack_acc_mm
+                anchors,
+                acc_members,
+                eff_xcfg,
+                cdt_b,
+                accordion_slack_acc_mm,
+                hub_normal_offset_ratio=hub_normal_offset_ratio,
             )
         elif mode == "multidrop":
             acc_corrs, acc_warns, topo_diag = _plan_multidrop(
-                anchors, acc_members, eff_xcfg, cdt_b, accordion_slack_acc_mm, max_stub
+                anchors,
+                acc_members,
+                eff_xcfg,
+                cdt_b,
+                accordion_slack_acc_mm,
+                max_stub,
+                hub_normal_offset_ratio=hub_normal_offset_ratio,
             )
         else:
             raise ValueError(f"Unsupported topology_mode: {mode!r}")

@@ -249,6 +249,7 @@ def _compute_bga_neck_boxes(
     board: BoardModel,
     *,
     open_r2: int = 6,
+    neck_collar_scale: float = 1.0,
 ) -> Dict[str, Tuple[float, float, float, float]]:
     """Compute per-BGA neckdown bounding boxes (world mm) scaled from ``bga_pitch_mm``.
 
@@ -260,6 +261,7 @@ def _compute_bga_neck_boxes(
     ctrl_ref = resolve_source_ref(board)
     dram_set = set(resolve_dram_order(board))
     collar = 0.0 if open_r2 <= 6 else min(1.2, 0.10 * (open_r2 - 6))
+    collar_scale = float(neck_collar_scale)
     boxes: Dict[str, Tuple[float, float, float, float]] = {}
     for ref, fp in board.footprints.items():
         if ref not in board.bgas and ref != ctrl_ref and ref not in dram_set and len(fp.pads) < 48:
@@ -271,7 +273,7 @@ def _compute_bga_neck_boxes(
         bga_pitch_mm = _estimate_ic_pitch_mm(board, ref)
         is_large_ctrl = (ref == ctrl_ref) or (len(fp.pads) >= 144)
         pitch_mult = 1.4375 if is_large_ctrl else 1.125
-        pad_margin = pitch_mult * bga_pitch_mm + (collar if is_large_ctrl else 0.75 * collar)
+        pad_margin = (pitch_mult * bga_pitch_mm + (collar if is_large_ctrl else 0.75 * collar)) * collar_scale
         boxes[ref] = (
             min(xs) - pad_margin,
             min(ys) - pad_margin,
@@ -365,11 +367,16 @@ def _extract_sketch_guidance(
     *,
     origin_xy: Tuple[float, float] = (0.0, 0.0),
     layer_to_idx: Optional[Mapping[str, int]] = None,
+    hub_normal_offset_ratio: float = 0.50,
+    corridor_penalty_scale: float = 1.0,
 ) -> Tuple[List[Tuple[str, int, int, int, int, int, int]], List[Tuple[str, int, int, int]]]:
     """Convert SketchPlan corridors and 2D-vector Steiner hubs into soft native-router hints."""
     lmap = layer_to_idx if layer_to_idx is not None else _LAYER_TO_IDX
     corridors: List[Tuple[str, int, int, int, int, int, int]] = []
     hubs: List[Tuple[str, int, int, int]] = []
+    eff_corr_pen = max(0, int(round(18.0 * float(corridor_penalty_scale))))
+    hub_ratio = float(hub_normal_offset_ratio)
+    ratio_scale = hub_ratio / 0.50
 
     minx, miny, maxx, maxy = board.outline.bounds
     ox, oy = origin_xy
@@ -435,7 +442,7 @@ def _extract_sketch_guidance(
             for nid in corr_nids:
                 if nid in board.nets and nid in ddr_net_ids:
                     nname = board.nets[nid].name
-                    corridors.append((nname, x0, y0, x1, y1, lpref, 18))
+                    corridors.append((nname, x0, y0, x1, y1, lpref, eff_corr_pen))
             jp = getattr(corr, "junction_point", None)
             branch_role = str(getattr(corr, "branch_role", ""))
             # Skip vtt_tail dummy junction points (fixes #277 bogus extra hub)
@@ -464,10 +471,12 @@ def _extract_sketch_guidance(
 
             if topology_mode == "t_topology":
                 # Place balanced T-hubs along -\hat{n} (DRAM ACC far side, clear of ctrl<->DRAM In2.Cu slots)
-                d_m0 = max(3.5, min(14.5, 0.50 * gap_proj))
+                min_m0 = 3.5 if abs(hub_ratio - 0.50) <= 1e-6 else 2.0
+                d_m0 = max(min_m0, min(14.5, hub_ratio * gap_proj))
                 hub_pts.append(_clamp_hub_grid(mid_x - nx * d_m0, mid_y - ny * d_m0, 1))
                 if len(dram_lpts) >= 4:
-                    d_leaf = max(2.8, min(11.0, 0.38 * gap_proj))
+                    min_leaf = 2.8 if abs(hub_ratio - 0.50) <= 1e-6 else 1.8
+                    d_leaf = max(min_leaf, min(11.0, (0.38 * ratio_scale) * gap_proj))
                     ml_x = 0.5 * (dram_lpts[0][0] + dram_lpts[1][0]) - nx * d_leaf
                     ml_y = 0.5 * (dram_lpts[0][1] + dram_lpts[1][1]) - ny * d_leaf
                     mr_x = 0.5 * (dram_lpts[2][0] + dram_lpts[3][0]) - nx * d_leaf
@@ -475,8 +484,9 @@ def _extract_sketch_guidance(
                     hub_pts.append(_clamp_hub_grid(ml_x, ml_y, 1))
                     hub_pts.append(_clamp_hub_grid(mr_x, mr_y, 1))
             elif topology_mode == "star":
-                hx_mm = mid_x + 0.42 * (ctrl_lx - mid_x)
-                hy_mm = mid_y + 0.42 * (ctrl_ly - mid_y)
+                star_r = 0.42 if abs(hub_ratio - 0.50) <= 1e-6 else max(0.20, min(0.80, 0.42 * ratio_scale))
+                hx_mm = mid_x + star_r * (ctrl_lx - mid_x)
+                hy_mm = mid_y + star_r * (ctrl_ly - mid_y)
                 hub_pts.append(_clamp_hub_grid(hx_mm, hy_mm, 1))
             elif topology_mode == "multidrop":
                 ck_pts: List[Tuple[float, float]] = []
@@ -498,7 +508,8 @@ def _extract_sketch_guidance(
                 s_ck = max(0.0, min(d_span, s_ck))
                 proj_x = dram_lpts[0][0] + s_ck * tx
                 proj_y = dram_lpts[0][1] + s_ck * ty
-                d_sp = max(2.5, 0.35 * max(4.0, (ctrl_lx - proj_x) * nx + (ctrl_ly - proj_y) * ny))
+                md_r = 0.35 if abs(hub_ratio - 0.50) <= 1e-6 else max(0.18, min(0.75, 0.35 * ratio_scale))
+                d_sp = max(2.5, md_r * max(4.0, (ctrl_lx - proj_x) * nx + (ctrl_ly - proj_y) * ny))
                 hub_pts.append(_clamp_hub_grid(proj_x + nx * d_sp, proj_y + ny * d_sp, 1))
 
         acc_nids = [
@@ -657,7 +668,15 @@ def export_board_spec(
     open_r2: int = 6,
     avoid_in2_voids: bool = True,
     in2_void_penalty: int = 12,
+    softbox_pad_lateral_mm: Optional[float] = None,
+    softbox_pad_far_mm: Optional[float] = None,
+    softbox_out_penalty: int = 8,
+    hub_normal_offset_ratio: float = 0.50,
+    corridor_penalty_scale: float = 1.0,
+    neck_collar_scale: float = 1.0,
     extra_soft_penalties: Optional[Sequence[Tuple[int, float, float, float, float, int]]] = None,
+    per_net_corridors: Optional[Dict[int, Sequence[Tuple[float, float, float, float, int, int]]]] = None,
+    enable_cpp_length_match: bool = False,
     locked_net_ids: Optional[Set[int]] = None,
     locked_segments: Optional[Sequence[TraceSegment]] = None,
     locked_vias: Optional[Sequence[Via]] = None,
@@ -679,6 +698,8 @@ def export_board_spec(
     ddr_net_ids = _discover_ddr_net_ids(board)
     ddr_set = set(ddr_net_ids)
     locked_set = set(locked_net_ids or ())
+    exclude_set = set(exclude_net_ids or ())
+    active_ddr_net_ids = [nid for nid in ddr_net_ids if nid not in exclude_set]
 
     # Auto-relax grid edge margin ONLY when a target DDR pad (e.g. condensed R_RST at 0.97 mm)
     # sits closer than margin_mm + 0.25 mm to the board outline; preserves m_g=12 on all standard boards.
@@ -697,10 +718,19 @@ def export_board_spec(
             )
     if min_ddr_pad_edge_mm < margin_mm + 0.25:
         m_g = max(5, min(m_g, int(math.floor((min_ddr_pad_edge_mm - 0.30) * 10.0))))
+    if bw_mm * bh_mm < 1845.0:
+        # On ultra-compact synthesized outlines (< 43x43 mm) where Edge.Cuts is tightly cropped
+        # to ~0.58 mm around outer decoupling passives, keep a 0.40 mm grid border (>= 0.33 mm
+        # copper-to-edge clearance) so outer passive keepouts do not fuse with the board border.
+        m_g = min(m_g, 4)
     ctrl_ref = resolve_source_ref(board)
     dram_order = resolve_dram_order(board)
     dram_set = set(dram_order)
-    neck_boxes = _compute_bga_neck_boxes(board, open_r2=open_r2)
+    neck_boxes = _compute_bga_neck_boxes(
+        board,
+        open_r2=open_r2,
+        neck_collar_scale=neck_collar_scale,
+    )
 
     # 2D-vector soft routing box in controller-DRAM frame (\hat{t}, \hat{n}):
     # spans DRAMs +/- 7.5 mm laterally, -14.5 mm past DRAMs, and stops 2.0 mm short of
@@ -711,6 +741,9 @@ def export_board_spec(
         return (pt.x - ox, pt.y - oy)
 
     dram_present = [r for r in dram_order if r in board.footprints]
+    anti_loop_wall_lines: List[Tuple[int, float, float, float, float, float]] = []
+    anti_loop_soft_poly: List[Tuple[float, float]] = []
+    has_anti_loop_frame = False
     if ctrl_ref in board.footprints and dram_present:
         cx_l, cy_l = _local_center(ctrl_ref)
         d_lpts = [_local_center(r) for r in dram_present]
@@ -736,10 +769,85 @@ def export_board_spec(
         n_drams = [p[0] * snx + p[1] * sny for p in d_lpts]
         t_ctrl = cx_l * stx + cy_l * sty
         n_ctrl = cx_l * snx + cy_l * sny
-        t_lo = min(min(t_drams) - 7.5, t_ctrl - 9.0)
-        t_hi = max(max(t_drams) + 7.5, t_ctrl + 9.0)
-        n_lo = min(n_drams) - 14.5
+
+        # Project active DDR pads (including R_VTT / R_RST) & locked backbones onto (\hat{t}, \hat{n})
+        pad_t_vals: List[float] = []
+        pad_n_vals: List[float] = []
+        for nid in ddr_net_ids:
+            for p in board.get_pads_by_net(nid):
+                lx_p, ly_p = p.pos.x - ox, p.pos.y - oy
+                pad_t_vals.append(lx_p * stx + ly_p * sty)
+                pad_n_vals.append(lx_p * snx + ly_p * sny)
+        locked_n_vals: List[float] = []
+        for lseg in (locked_segments or ()):
+            for pt_s in (lseg.start, lseg.end):
+                lx_s, ly_s = pt_s.x - ox, pt_s.y - oy
+                locked_n_vals.append(lx_s * snx + ly_s * sny)
+        for lvia in (locked_vias or ()):
+            lx_v, ly_v = lvia.pos.x - ox, lvia.pos.y - oy
+            locked_n_vals.append(lx_v * snx + ly_v * sny)
+
+        if softbox_pad_lateral_mm is None or not pad_t_vals:
+            t_lo = min(min(t_drams) - 7.5, t_ctrl - 9.0)
+            t_hi = max(max(t_drams) + 7.5, t_ctrl + 9.0)
+        else:
+            lat_pad = float(softbox_pad_lateral_mm)
+            t_lo = min(pad_t_vals) - lat_pad
+            t_hi = max(pad_t_vals) + lat_pad
+
+        if softbox_pad_far_mm is None or not pad_n_vals:
+            n_lo = min(n_drams) - 14.5
+        else:
+            n_lo = min(pad_n_vals) - float(softbox_pad_far_mm)
         n_hi = max(min(n_drams) + 4.0, n_ctrl - 2.0)
+
+        # Universal 2D backside anti-loop hard barrier walls along +\hat{n} ONLY
+        # (leaves north/east/west softbox & R_VTT costs 100% undisturbed while topologically
+        # sealing off the empty controller backside at any 2D orientation).
+        if pad_n_vals and (n_ctrl - min(n_drams)) > 2.5:
+            has_anti_loop_frame = True
+            n_max_pad = max(pad_n_vals)
+            n_max_active = max(pad_n_vals + locked_n_vals)
+            ctrl_fp_layer = (
+                board.footprints[ctrl_ref].layer
+                if ctrl_ref in board.footprints
+                else "F.Cu"
+            )
+            ctrl_comp_li = sig_layer_to_idx.get(ctrl_fp_layer, 0)
+            # Leave inter-ball F.Cu bridge alleys and B.Cu dogbone escape rows inside U1's center field
+            # open up to +6.23 mm (>= 6.17 mm NORTH of U1's south edge!) under a gentle tie-breaker
+            # penalty (pen=4 above +2.50 mm so free routes hug <=2.90 mm), and hard-seal ALL layers at
+            # +6.55 mm (wr=0.15 mm -> <= +6.23 mm <= 6.35 mm), topologically preventing any outside-BGA
+            # backside U-turn loop around the controller footprint.
+            n_soft_0 = max(n_max_pad + 2.50, n_max_active + 1.80)
+            n_all_wall = max(n_max_pad + 6.55, n_max_active + 0.55)
+            board_corners_local = [(0.0, 0.0), (bw_mm, 0.0), (bw_mm, bh_mm), (0.0, bh_mm)]
+            t_board_min = min(bx * stx + by * sty for bx, by in board_corners_local)
+            t_board_max = max(bx * stx + by * sty for bx, by in board_corners_local)
+            n_board_max = max(bx * snx + by * sny for bx, by in board_corners_local)
+            t_w0 = t_board_min - 2.0
+            t_w1 = t_board_max + 2.0
+            if n_soft_0 < n_board_max - 0.10 and sketch_plan is not None:
+                n_s1 = n_board_max + 2.0
+                anti_loop_soft_poly = [
+                    (t_w0 * stx + n_soft_0 * snx, t_w0 * sty + n_soft_0 * sny),
+                    (t_w1 * stx + n_soft_0 * snx, t_w1 * sty + n_soft_0 * sny),
+                    (t_w1 * stx + n_s1 * snx, t_w1 * sty + n_s1 * sny),
+                    (t_w0 * stx + n_s1 * snx, t_w0 * sty + n_s1 * sny),
+                ]
+            for n_w, w_rad in ((n_all_wall, 0.15), (n_all_wall + 0.48, 0.28)):
+                if n_w < n_board_max - 0.15:
+                    anti_loop_wall_lines.append(
+                        (
+                            -1,
+                            t_w0 * stx + n_w * snx,
+                            t_w0 * sty + n_w * sny,
+                            t_w1 * stx + n_w * snx,
+                            t_w1 * sty + n_w * sny,
+                            w_rad,
+                        )
+                    )
+
         corners = [
             (t_v * stx + n_v * snx, t_v * sty + n_v * sny)
             for t_v in (t_lo, t_hi)
@@ -749,6 +857,10 @@ def export_board_spec(
         sb_x1 = min(bw_mm - margin_mm, max(c[0] for c in corners))
         sb_y0 = max(margin_mm, min(c[1] for c in corners))
         sb_y1 = min(bh_mm - margin_mm, max(c[1] for c in corners))
+        if sb_x1 < sb_x0:
+            sb_x0 = sb_x1 = 0.5 * (sb_x0 + sb_x1)
+        if sb_y1 < sb_y0:
+            sb_y0 = sb_y1 = 0.5 * (sb_y0 + sb_y1)
     else:
         sb_x0, sb_y0 = margin_mm, margin_mm
         sb_x1, sb_y1 = max(margin_mm, bw_mm - margin_mm), max(margin_mm, bh_mm - margin_mm)
@@ -760,19 +872,26 @@ def export_board_spec(
         ddr_net_ids,
         origin_xy=(ox, oy),
         layer_to_idx=sig_layer_to_idx,
+        hub_normal_offset_ratio=hub_normal_offset_ratio,
+        corridor_penalty_scale=corridor_penalty_scale,
     )
 
+    eff_sb_pen = max(0, int(round(float(softbox_out_penalty))))
+    _ = has_anti_loop_frame
+    eff_in2_pen = max(0, int(round(float(in2_void_penalty))))
+    eff_ortho_bias = int(round(float(ortho_bias)))
+    eff_inner_bonus = int(round(float(inner_bonus)))
     lines: List[str] = [
         f"board {w_g} {h_g} {m_g} {len(sig_layers)}",
         f"via_caps {max_data_vias} {max_acc_vias}",
         f"exact_data_vias {exact_data_vias}",
         f"open_r2 {open_r2}",
-        f"softbox {int(round(sb_x0*10))} {int(round(sb_y0*10))} {int(round(sb_x1*10))} {int(round(sb_y1*10))} 8",
+        f"softbox {int(round(sb_x0*10))} {int(round(sb_y0*10))} {int(round(sb_x1*10))} {int(round(sb_y1*10))} {eff_sb_pen}",
     ]
-    if ortho_bias > 0:
-        lines.append(f"ortho_bias {ortho_bias}")
-    if inner_bonus > 0:
-        lines.append(f"inner_bonus {inner_bonus}")
+    if eff_ortho_bias > 0:
+        lines.append(f"ortho_bias {eff_ortho_bias}")
+    if eff_inner_bonus > 0:
+        lines.append(f"inner_bonus {eff_inner_bonus}")
     for _ref, (x0, y0, x1, y1) in sorted(neck_boxes.items()):
         lines.append(
             f"neck {int(round((x0 - ox)*10))} {int(round((y0 - oy)*10))} "
@@ -788,7 +907,7 @@ def export_board_spec(
         v_rects, v_segs, v_polys = _extract_plane_void_penalties(
             board,
             signal_layers=sig_layers,
-            penalty=in2_void_penalty,
+            penalty=eff_in2_pen,
             origin_xy=(ox, oy),
         )
         for li, x0g, y0g, x1g, y1g, pen in v_rects:
@@ -803,6 +922,10 @@ def export_board_spec(
             x0g, y0g = int(round((x0_mm - ox) * 10.0)), int(round((y0_mm - oy) * 10.0))
             x1g, y1g = int(round((x1_mm - ox) * 10.0)), int(round((y1_mm - oy) * 10.0))
             lines.append(f"void_rect {li} {x0g} {y0g} {x1g} {y1g} {pen}")
+    if anti_loop_soft_poly:
+        pts_toks = " ".join(f"{px:.3f} {py:.3f}" for px, py in anti_loop_soft_poly)
+        for li in range(len(sig_layers)):
+            lines.append(f"void_poly {li} 4 {len(anti_loop_soft_poly)} {pts_toks}")
 
     # Fixed footprint pads (locked nets become permanent owner=-1 keepouts)
     for fp in board.footprints.values():
@@ -814,7 +937,11 @@ def export_board_spec(
             or len(fp.pads) >= 48
         )
         for p in fp.pads:
-            owner = p.net_id if (p.net_id in ddr_set and p.net_id not in locked_set) else -1
+            owner = (
+                p.net_id
+                if (p.net_id in ddr_set and p.net_id not in locked_set and p.net_id not in exclude_set)
+                else -1
+            )
             px_l, py_l = p.pos.x - ox, p.pos.y - oy
             if is_bga:
                 r_raw = p.size_mm[0] * 0.5
@@ -829,10 +956,13 @@ def export_board_spec(
                 else:
                     r = r_raw
             else:
-                r = 0.41
+                max_dim = max(float(p.size_mm[0]), float(p.size_mm[1]))
+                r = 0.41 if max_dim >= 0.58 else round(0.5 * max_dim + 0.035, 4)
             is_tht = ("*.Cu" in p.layers) or (
                 getattr(p, "pad_type", "") in ("thru_hole", "np_thru_hole")
             )
+            if not is_tht and p.layers and not any(lyr.endswith(".Cu") for lyr in p.layers):
+                continue
             if is_tht:
                 pad_li = -1
             elif "B.Cu" in p.layers and "F.Cu" not in p.layers:
@@ -870,9 +1000,46 @@ def export_board_spec(
             f"fixed {li} -1 {s.start.x - ox:.4f} {s.start.y - oy:.4f} "
             f"{s.end.x - ox:.4f} {s.end.y - oy:.4f} {s.width_mm * 0.5:.4f}"
         )
+    for wli, wx0, wy0, wx1, wy1, wr in anti_loop_wall_lines:
+        lines.append(
+            f"fixed {wli} -1 {wx0:.4f} {wy0:.4f} {wx1:.4f} {wy1:.4f} {wr:.4f}"
+        )
 
-    # Target nets (exclude locked nets already stamped as continuous-mm keepouts above)
-    for nid in ddr_net_ids:
+    # Per-net soft routing corridors (x0, y0, x1, y1 in board mm, layer_pref, penalty)
+    if per_net_corridors:
+        for cnid, boxes in per_net_corridors.items():
+            if cnid in exclude_set or cnid in locked_set or cnid not in board.nets:
+                continue
+            cname = board.nets[cnid].name
+            for x0_mm, y0_mm, x1_mm, y1_mm, lyr_pref, cpen in boxes:
+                x0g = max(m_g, min(w_g - m_g, int(round((float(x0_mm) - ox) * 10.0))))
+                y0g = max(m_g, min(h_g - m_g, int(round((float(y0_mm) - oy) * 10.0))))
+                x1g = max(x0g + 1, min(w_g - m_g, int(round((float(x1_mm) - ox) * 10.0))))
+                y1g = max(y0g + 1, min(h_g - m_g, int(round((float(y1_mm) - oy) * 10.0))))
+                lines.append(f"corridor {cname} {x0g} {y0g} {x1g} {y1g} {int(lyr_pref)} {int(cpen)}")
+
+    # Optional byte-lane length-matching hints for native_octilinear.cpp post-convergence pass
+    if enable_cpp_length_match:
+        dqs_len_by_lane: Dict[int, int] = {}
+        for lid_bl, bl_obj in sorted(board.ddr_groups.byte_lanes.items()):
+            if bl_obj.dqs_pair is None:
+                continue
+            dqs_l = sum(
+                s.length_mm
+                for s in (locked_segments or ())
+                if s.net_id == bl_obj.dqs_pair.pos_net_id and s.layer in sig_layer_to_idx
+            )
+            if dqs_l > 0.0:
+                dqs_len_by_lane[lid_bl] = int(round(dqs_l * 100.0))
+        for lid_bl, bl_obj in sorted(board.ddr_groups.byte_lanes.items()):
+            dqs_octi = dqs_len_by_lane.get(lid_bl, 0)
+            for bnid in list(bl_obj.dq_net_ids) + ([bl_obj.dm_net_id] if bl_obj.dm_net_id is not None else []):
+                if bnid in exclude_set or bnid in locked_set or bnid not in board.nets:
+                    continue
+                lines.append(f"byte_group {board.nets[bnid].name} {lid_bl} {dqs_octi}")
+
+    # Target nets (exclude locked nets stamped as keepouts and subset-excluded nets)
+    for nid in active_ddr_net_ids:
         if nid in locked_set:
             continue
         nname = board.nets[nid].name
@@ -894,7 +1061,7 @@ def export_board_spec(
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return ddr_net_ids, neck_boxes
+    return active_ddr_net_ids, neck_boxes
 
 
 def _write_locked_routes_txt(
@@ -1239,7 +1406,15 @@ def route_with_native_octilinear(
     open_r2: int = 6,
     avoid_in2_voids: bool = True,
     in2_void_penalty: int = 12,
+    softbox_pad_lateral_mm: Optional[float] = None,
+    softbox_pad_far_mm: Optional[float] = None,
+    softbox_out_penalty: int = 8,
+    hub_normal_offset_ratio: float = 0.50,
+    corridor_penalty_scale: float = 1.0,
+    neck_collar_scale: float = 1.0,
     extra_soft_penalties: Optional[Sequence[Tuple[int, float, float, float, float, int]]] = None,
+    per_net_corridors: Optional[Dict[int, Sequence[Tuple[float, float, float, float, int, int]]]] = None,
+    enable_cpp_length_match: bool = False,
     timeout_sec: float = 180.0,
     work_dir: Optional[Path] = None,
 ) -> NativeRouteResult:
@@ -1248,6 +1423,20 @@ def route_with_native_octilinear(
     cfg_x = xcfg if xcfg is not None else XPConfig()
     sig_layers = _resolve_signal_layers(board, signal_layers)
     exe = ensure_native_octilinear_binary()
+
+    eff_seed = int(round(float(seed)))
+    eff_via_cost = int(round(float(via_cost)))
+    eff_spread = int(round(float(spread)))
+    eff_max_iters = int(round(float(max_iters)))
+    eff_refine_rounds = int(round(float(refine_rounds)))
+    eff_ortho_bias = int(round(float(ortho_bias)))
+    eff_inner_bonus = int(round(float(inner_bonus)))
+    eff_exact_dv = int(round(float(exact_data_vias)))
+    eff_open_r2 = int(round(float(open_r2)))
+    eff_max_dv = int(round(float(max_data_vias)))
+    eff_max_av = int(round(float(max_acc_vias)))
+    eff_in2_pen = int(round(float(in2_void_penalty)))
+    eff_sb_pen = int(round(float(softbox_out_penalty)))
 
     tmp_ctx = tempfile.TemporaryDirectory(prefix="ddr_native_") if work_dir is None else None
     wdir = Path(tmp_ctx.name) if tmp_ctx is not None else Path(work_dir)
@@ -1260,17 +1449,25 @@ def route_with_native_octilinear(
             board,
             board_txt,
             signal_layers=sig_layers,
-            ortho_bias=ortho_bias,
-            inner_bonus=inner_bonus,
+            ortho_bias=eff_ortho_bias,
+            inner_bonus=eff_inner_bonus,
             sketch_plan=sketch_plan,
             topology_mode=topology_mode,
-            max_data_vias=max_data_vias,
-            max_acc_vias=max_acc_vias,
-            exact_data_vias=exact_data_vias,
-            open_r2=open_r2,
+            max_data_vias=eff_max_dv,
+            max_acc_vias=eff_max_av,
+            exact_data_vias=eff_exact_dv,
+            open_r2=eff_open_r2,
             avoid_in2_voids=avoid_in2_voids,
-            in2_void_penalty=in2_void_penalty,
+            in2_void_penalty=eff_in2_pen,
+            softbox_pad_lateral_mm=softbox_pad_lateral_mm,
+            softbox_pad_far_mm=softbox_pad_far_mm,
+            softbox_out_penalty=eff_sb_pen,
+            hub_normal_offset_ratio=hub_normal_offset_ratio,
+            corridor_penalty_scale=corridor_penalty_scale,
+            neck_collar_scale=neck_collar_scale,
             extra_soft_penalties=extra_soft_penalties,
+            per_net_corridors=per_net_corridors,
+            enable_cpp_length_match=enable_cpp_length_match,
             locked_net_ids=locked_set,
             locked_segments=locked_segments,
             locked_vias=locked_vias,
@@ -1285,19 +1482,20 @@ def route_with_native_octilinear(
             str(exe),
             "--board", str(board_txt),
             "--out", str(out_txt),
-            "--seed", str(seed),
-            "--via-cost", str(via_cost),
-            "--spread", str(spread),
-            "--iters", str(max_iters),
-            "--refine-rounds", str(refine_rounds),
+            "--seed", str(eff_seed),
+            "--via-cost", str(eff_via_cost),
+            "--spread", str(eff_spread),
+            "--iters", str(eff_max_iters),
+            "--refine-rounds", str(eff_refine_rounds),
             "--mode", topology_mode,
             "--style", style,
-            "--exact-data-vias", str(exact_data_vias),
-            "--open-r2", str(open_r2),
-            "--ortho-bias", str(ortho_bias),
-            "--inner-bonus", str(inner_bonus),
-            "--max-data-vias", str(max_data_vias),
-            "--max-acc-vias", str(max_acc_vias),
+            "--exact-data-vias", str(eff_exact_dv),
+            "--open-r2", str(eff_open_r2),
+            "--ortho-bias", str(eff_ortho_bias),
+            "--inner-bonus", str(eff_inner_bonus),
+            "--max-data-vias", str(eff_max_dv),
+            "--max-acc-vias", str(eff_max_av),
+            "--length-match", "1" if enable_cpp_length_match else "0",
         ]
 
         proc = subprocess.run(
@@ -1327,7 +1525,7 @@ def route_with_native_octilinear(
         else:
             bad_bends, total_bends = int(bend_res), 0
         via_diag = _compute_route_via_diagnostics(
-            board, segs, vias, routed, locked_set, exact_data_vias, sig_layers=sig_layers
+            board, segs, vias, routed, locked_set, eff_exact_dv, sig_layers=sig_layers
         )
         return NativeRouteResult(
             success=(proc.returncode == 0 and not unrouted),
@@ -1352,12 +1550,18 @@ def route_with_native_octilinear(
                 "via_count": len(vias),
                 "neck_boxes": neck_boxes,
                 "signal_layers": list(sig_layers),
-                "ortho_bias": ortho_bias,
-                "inner_bonus": inner_bonus,
-                "exact_data_vias": exact_data_vias,
-                "open_r2": open_r2,
+                "ortho_bias": eff_ortho_bias,
+                "inner_bonus": eff_inner_bonus,
+                "exact_data_vias": eff_exact_dv,
+                "open_r2": eff_open_r2,
                 "avoid_in2_voids": avoid_in2_voids,
                 "void_penalty_count": void_penalty_count,
+                "softbox_pad_lateral_mm": softbox_pad_lateral_mm,
+                "softbox_pad_far_mm": softbox_pad_far_mm,
+                "softbox_out_penalty": eff_sb_pen,
+                "hub_normal_offset_ratio": float(hub_normal_offset_ratio),
+                "corridor_penalty_scale": float(corridor_penalty_scale),
+                "neck_collar_scale": float(neck_collar_scale),
                 **via_diag,
             },
         )

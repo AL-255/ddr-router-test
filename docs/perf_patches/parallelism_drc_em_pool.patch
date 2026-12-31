@@ -1,0 +1,493 @@
+﻿diff --git a/src/ddr_router/eval/em_solver.py b/src/ddr_router/eval/em_solver.py
+index 6a1b01c..21b3719 100644
+--- a/src/ddr_router/eval/em_solver.py
++++ b/src/ddr_router/eval/em_solver.py
+@@ -18,6 +18,7 @@ import tempfile
+ import threading
+ import time
+ from collections import defaultdict
++from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import asdict, dataclass, field
+ from pathlib import Path
+ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
+@@ -777,25 +778,14 @@ class EmFieldLut:
+             except Exception:
+                 pass
+ 
+-        # Solve real 2D Laplace PDE across every LUT point
++        # Solve real 2D Laplace PDE across every LUT point concurrently (SuperLU releases the GIL)
+         nw = len(self.se_w)
++        nw2, ns2 = len(self.dp_w), len(self.dp_s)
+         self.se_z0 = np.zeros(nw)
+         self.se_delay = np.zeros(nw)
+         self.se_er_eff = np.zeros(nw)
+         self.se_c11 = np.zeros(nw)
+         self.se_l11 = np.zeros(nw)
+-        for i, w in enumerate(self.se_w):
+-            sol = solve_2d_laplace_fvm([(-0.5 * w, 0.5 * w)], self.xsec, fine_mm=0.005, ratio=1.26)
+-            c11 = float(sol.C[0, 0])
+-            l11 = float(sol.L[0, 0])
+-            vp = 1.0 / math.sqrt(l11 * c11)
+-            self.se_c11[i] = c11
+-            self.se_l11[i] = l11
+-            self.se_z0[i] = math.sqrt(l11 / c11)
+-            self.se_delay[i] = 1e9 / vp
+-            self.se_er_eff[i] = (C_LIGHT_M_PER_S / vp) ** 2
+-
+-        nw2, ns2 = len(self.dp_w), len(self.dp_s)
+         self.dp_c11 = np.zeros((nw2, ns2))
+         self.dp_c12 = np.zeros((nw2, ns2))
+         self.dp_l11 = np.zeros((nw2, ns2))
+@@ -806,28 +796,56 @@ class EmFieldLut:
+         self.dp_delay_odd = np.zeros((nw2, ns2))
+         self.dp_delay_even = np.zeros((nw2, ns2))
+         self.dp_er_odd = np.zeros((nw2, ns2))
+-        for i, w in enumerate(self.dp_w):
+-            for j, s in enumerate(self.dp_s):
+-                conds = [(-0.5 * s - w, -0.5 * s), (0.5 * s, 0.5 * s + w)]
+-                sol = solve_2d_laplace_fvm(conds, self.xsec, fine_mm=0.0055, ratio=1.28)
+-                c11, c12 = float(sol.C[0, 0]), float(sol.C[0, 1])
+-                l11, l12 = float(sol.L[0, 0]), float(sol.L[0, 1])
+-                c_e, c_o = c11 + c12, c11 - c12
+-                l_e, l_o = l11 + l12, l11 - l12
+-                z_e = math.sqrt(l_e / c_e)
+-                z_o = math.sqrt(l_o / c_o)
+-                vp_e = 1.0 / math.sqrt(l_e * c_e)
+-                vp_o = 1.0 / math.sqrt(l_o * c_o)
+-                self.dp_c11[i, j] = c11
+-                self.dp_c12[i, j] = c12
+-                self.dp_l11[i, j] = l11
+-                self.dp_l12[i, j] = l12
+-                self.dp_ze[i, j] = z_e
+-                self.dp_zo[i, j] = z_o
+-                self.dp_zdiff[i, j] = 2.0 * z_o
+-                self.dp_delay_odd[i, j] = 1e9 / vp_o
+-                self.dp_delay_even[i, j] = 1e9 / vp_e
+-                self.dp_er_odd[i, j] = (C_LIGHT_M_PER_S / vp_o) ** 2
++
++        pde_workers = max(1, min(4, os.cpu_count() or 2))
++
++        def _solve_se_job(idx_i: int) -> Tuple[int, float, float, float, float, float]:
++            w = float(self.se_w[idx_i])
++            sol = solve_2d_laplace_fvm([(-0.5 * w, 0.5 * w)], self.xsec, fine_mm=0.005, ratio=1.26)
++            c11 = float(sol.C[0, 0])
++            l11 = float(sol.L[0, 0])
++            vp = 1.0 / math.sqrt(l11 * c11)
++            return idx_i, c11, l11, math.sqrt(l11 / c11), 1e9 / vp, (C_LIGHT_M_PER_S / vp) ** 2
++
++        def _solve_dp_job(ij: Tuple[int, int]) -> Tuple[int, int, float, float, float, float, float, float, float, float, float, float]:
++            i, j = ij
++            w = float(self.dp_w[i])
++            s = float(self.dp_s[j])
++            conds = [(-0.5 * s - w, -0.5 * s), (0.5 * s, 0.5 * s + w)]
++            sol = solve_2d_laplace_fvm(conds, self.xsec, fine_mm=0.0055, ratio=1.28)
++            c11, c12 = float(sol.C[0, 0]), float(sol.C[0, 1])
++            l11, l12 = float(sol.L[0, 0]), float(sol.L[0, 1])
++            c_e, c_o = c11 + c12, c11 - c12
++            l_e, l_o = l11 + l12, l11 - l12
++            z_e = math.sqrt(l_e / c_e)
++            z_o = math.sqrt(l_o / c_o)
++            vp_e = 1.0 / math.sqrt(l_e * c_e)
++            vp_o = 1.0 / math.sqrt(l_o * c_o)
++            return i, j, c11, c12, l11, l12, z_e, z_o, 2.0 * z_o, 1e9 / vp_o, 1e9 / vp_e, (C_LIGHT_M_PER_S / vp_o) ** 2
++
++        dp_jobs = [(i, j) for i in range(nw2) for j in range(ns2)]
++        with ThreadPoolExecutor(max_workers=pde_workers) as pool:
++            se_results = list(pool.map(_solve_se_job, range(nw)))
++            dp_results = list(pool.map(_solve_dp_job, dp_jobs))
++
++        for i, c11, l11, z0, dly, er_eff in se_results:
++            self.se_c11[i] = c11
++            self.se_l11[i] = l11
++            self.se_z0[i] = z0
++            self.se_delay[i] = dly
++            self.se_er_eff[i] = er_eff
++
++        for i, j, c11, c12, l11, l12, z_e, z_o, zdiff, dly_o, dly_e, er_o in dp_results:
++            self.dp_c11[i, j] = c11
++            self.dp_c12[i, j] = c12
++            self.dp_l11[i, j] = l11
++            self.dp_l12[i, j] = l12
++            self.dp_ze[i, j] = z_e
++            self.dp_zo[i, j] = z_o
++            self.dp_zdiff[i, j] = zdiff
++            self.dp_delay_odd[i, j] = dly_o
++            self.dp_delay_even[i, j] = dly_e
++            self.dp_er_odd[i, j] = er_o
+ 
+         try:
+             tmp_path = disk_path.with_suffix(f".{os.getpid()}.tmp.npz")
+diff --git a/src/ddr_router/eval/quality_metrics.py b/src/ddr_router/eval/quality_metrics.py
+index 6242cee..4e03d8f 100644
+--- a/src/ddr_router/eval/quality_metrics.py
++++ b/src/ddr_router/eval/quality_metrics.py
+@@ -19,6 +19,7 @@ import shutil
+ import subprocess
+ import tempfile
+ from collections import defaultdict
++from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass, replace
+ from pathlib import Path
+ from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
+@@ -351,28 +352,72 @@ def run_cached_kicad_drc(
+     ref_raw: Optional[Dict[str, Any]] = None
+     as_raw: Optional[Dict[str, Any]] = None
+ 
+-    try:
+-        if refilled_json.is_file():
+-            ref_raw = json.loads(refilled_json.read_text(encoding="utf-8", errors="replace"))
+-        else:
+-            ref_raw = _run_single_drc_mode(
+-                cli, copied_pcb, refilled_json, refill_zones=True, timeout_s=timeout_s
++    need_refilled = not refilled_json.is_file()
++    need_as_saved = run_as_saved and not as_saved_json.is_file()
++
++    def _load_json(jp: Path) -> Dict[str, Any]:
++        return json.loads(jp.read_text(encoding="utf-8", errors="replace"))
++
++    if need_refilled and need_as_saved:
++        # Isolated per-mode copies avoid KiCad lock/cache contention (1.38-1.40x vs 1.19-1.20x shared).
++        input_dir_as = entry_dir / "input_as_saved"
++        input_dir_as.mkdir(parents=True, exist_ok=True)
++        copied_pcb_as = input_dir_as / pcb.name
++        shutil.copy2(pcb, copied_pcb_as)
++        if resolved_pro is not None and resolved_pro.is_file():
++            shutil.copy2(resolved_pro, input_dir_as / f"{pcb.stem}.kicad_pro")
++        if dru_path is not None and dru_path.is_file():
++            shutil.copy2(dru_path, input_dir_as / f"{pcb.stem}.kicad_dru")
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            f_ref = pool.submit(
++                _run_single_drc_mode,
++                cli,
++                copied_pcb,
++                refilled_json,
++                refill_zones=True,
++                timeout_s=timeout_s,
+             )
+-    except Exception as exc:
+-        err_msgs.append(f"refilled_drc: {exc}")
+-
+-    if run_as_saved:
++            f_as = pool.submit(
++                _run_single_drc_mode,
++                cli,
++                copied_pcb_as,
++                as_saved_json,
++                refill_zones=False,
++                timeout_s=timeout_s,
++            )
++            try:
++                ref_raw = f_ref.result()
++            except Exception as exc:
++                err_msgs.append(f"refilled_drc: {exc}")
++            try:
++                as_raw = f_as.result()
++            except Exception as exc:
++                err_msgs.append(f"as_saved_drc: {exc}")
++    else:
+         try:
+-            if as_saved_json.is_file():
+-                as_raw = json.loads(as_saved_json.read_text(encoding="utf-8", errors="replace"))
+-            else:
+-                as_raw = _run_single_drc_mode(
+-                    cli, copied_pcb, as_saved_json, refill_zones=False, timeout_s=timeout_s
++            ref_raw = (
++                _load_json(refilled_json)
++                if not need_refilled
++                else _run_single_drc_mode(
++                    cli, copied_pcb, refilled_json, refill_zones=True, timeout_s=timeout_s
+                 )
++            )
+         except Exception as exc:
+-            err_msgs.append(f"as_saved_drc: {exc}")
+-    else:
+-        as_raw = ref_raw
++            err_msgs.append(f"refilled_drc: {exc}")
++
++        if run_as_saved:
++            try:
++                as_raw = (
++                    _load_json(as_saved_json)
++                    if not need_as_saved
++                    else _run_single_drc_mode(
++                        cli, copied_pcb, as_saved_json, refill_zones=False, timeout_s=timeout_s
++                    )
++                )
++            except Exception as exc:
++                err_msgs.append(f"as_saved_drc: {exc}")
++        else:
++            as_raw = ref_raw
+ 
+     if ref_raw is None and as_raw is None:
+         return CachedDRCResult(
+diff --git a/src/ddr_router/xp/post_optimize.py b/src/ddr_router/xp/post_optimize.py
+index 1ecb549..a399426 100644
+--- a/src/ddr_router/xp/post_optimize.py
++++ b/src/ddr_router/xp/post_optimize.py
+@@ -21,6 +21,7 @@ import shutil
+ import subprocess
+ import tempfile
+ from collections import Counter, defaultdict
++from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass, field
+ from math import hypot
+ from pathlib import Path
+@@ -102,7 +103,9 @@ def _pad_layer_code(pad: Any, fp_layer_str: str) -> int:
+         return THROUGH_ALL_LAYERS
+     if len(p_lyrs) == 1:
+         return p_lyrs[0]
+-    return _LAYER_IDX.get(fp_layer_str, NON_CU_LAYER)
++    if not pad.layers:
++        return _LAYER_IDX.get(fp_layer_str, NON_CU_LAYER)
++    return NON_CU_LAYER
+ 
+ 
+ def _expand_vias_for_delay_model(
+@@ -318,7 +321,8 @@ def _discover_controller_and_drams(
+ def _pad_radius_mm(board: BoardModel, fp_ref: str, pad_size_mm: Tuple[float, float]) -> float:
+     if fp_ref in board.bgas:
+         return 0.5 * float(pad_size_mm[0])
+-    return 0.41
++    max_dim = max(float(pad_size_mm[0]), float(pad_size_mm[1]))
++    return 0.41 if max_dim >= 0.58 else round(0.5 * max_dim + 0.035, 4)
+ 
+ 
+ def _pad_exact_geometry(pad: Any, fp_ref: str, board: BoardModel) -> Tuple[BaseGeometry, float]:
+@@ -1793,6 +1797,40 @@ def _check_all_sink_paths(
+     return reached, missing, audit_ok
+ 
+ 
++def _copy_pcb_bundle(src_pcb: Path, dst_dir: Path) -> Path:
++    dst_dir.mkdir(parents=True, exist_ok=True)
++    dst_pcb = dst_dir / src_pcb.name
++    shutil.copy2(src_pcb, dst_pcb)
++    src_pro = src_pcb.with_suffix(".kicad_pro")
++    if src_pro.is_file():
++        shutil.copy2(src_pro, dst_dir / f"{src_pcb.stem}.kicad_pro")
++    src_dru = src_pcb.with_suffix(".kicad_dru")
++    if src_dru.is_file():
++        shutil.copy2(src_dru, dst_dir / f"{src_pcb.stem}.kicad_dru")
++    return dst_pcb
++
++
++def _run_dual_drc_concurrent(
++    path: Path,
++    *,
++    has_zones: bool,
++    exe: str,
++    out_dir: Path,
++) -> Tuple[Dict[str, Any], Dict[str, Any]]:
++    """Run as-saved and --refill-zones KiCad DRC concurrently on isolated copies."""
++    if not has_zones:
++        as_saved = _run_kicad_drc_once(path, refill=False, exe=exe, out_dir=out_dir)
++        return as_saved, dict(as_saved)
++    with tempfile.TemporaryDirectory() as iso_tmp:
++        iso_root = Path(iso_tmp)
++        p_as = _copy_pcb_bundle(path, iso_root / "as_saved")
++        p_ref = _copy_pcb_bundle(path, iso_root / "refilled")
++        with ThreadPoolExecutor(max_workers=2) as pool:
++            f_as = pool.submit(_run_kicad_drc_once, p_as, refill=False, exe=exe, out_dir=out_dir)
++            f_ref = pool.submit(_run_kicad_drc_once, p_ref, refill=True, exe=exe, out_dir=out_dir)
++            return f_as.result(), f_ref.result()
++
++
+ def require_connected_dual_drc(
+     pcb_path: Union[str, Path],
+     *,
+@@ -1817,20 +1855,14 @@ def require_connected_dual_drc(
+     if output_dir is not None:
+         out_dir = Path(output_dir)
+         out_dir.mkdir(parents=True, exist_ok=True)
+-        as_saved = _run_kicad_drc_once(path, refill=False, exe=exe, out_dir=out_dir)
+-        refilled = (
+-            _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=out_dir)
+-            if has_zones
+-            else dict(as_saved)
++        as_saved, refilled = _run_dual_drc_concurrent(
++            path, has_zones=has_zones, exe=exe, out_dir=out_dir
+         )
+     else:
+         with tempfile.TemporaryDirectory() as ws:
+             ws_dir = Path(ws)
+-            as_saved = _run_kicad_drc_once(path, refill=False, exe=exe, out_dir=ws_dir)
+-            refilled = (
+-                _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=ws_dir)
+-                if has_zones
+-                else dict(as_saved)
++            as_saved, refilled = _run_dual_drc_concurrent(
++                path, has_zones=has_zones, exe=exe, out_dir=ws_dir
+             )
+ 
+     for label, res in (("refilled", refilled), ("as saved", as_saved)):
+diff --git "a/C:\\Users\\andy1\\github\\ddr-router-test\\src\\ddr_router\\rl_planner\\ppo_cem_trainer.py" "b/C:\\Users\\andy1\\.gemini\\antigravity-cli\\worktrees\\5a02792c-9df3-4850-b5d0-81bd5e66f01d\\swarm-perf-parallelism-df97111a\\src\\ddr_router\\rl_planner\\ppo_cem_trainer.py"
+index 4324bbc..42fe4b9 100644
+--- "a/C:\\Users\\andy1\\github\\ddr-router-test\\src\\ddr_router\\rl_planner\\ppo_cem_trainer.py"
++++ "b/C:\\Users\\andy1\\.gemini\\antigravity-cli\\worktrees\\5a02792c-9df3-4850-b5d0-81bd5e66f01d\\swarm-perf-parallelism-df97111a\\src\\ddr_router\\rl_planner\\ppo_cem_trainer.py"
+@@ -60,6 +60,23 @@ def default_trainer_workers() -> int:
+     return max(2, min(6, cpus))
+ 
+ 
++def compute_straggler_threads(
++    active_jobs: int,
++    *,
++    total_cores: Optional[int] = None,
++    max_threads_per_job: int = 2,
++) -> int:
++    """Return dynamic C++ thread budget for tail stragglers (`T = min(cap, max(1, cores // active_jobs))`).
++
++    Default ``max_threads_per_job=2`` reflects Spark N1X L3 (24.5 MB) measured scaling where
++    wavefront Pathfinder peaks at ``T=2`` (1.49x Zynq-43x43, 1.37x Kintex-7-108x80) before
++    scratchpad footprint exceeds L3. Callers on small boards may pass ``max_threads_per_job=4``
++    for portfolio racing (3.25x at K=4 on Zynq-43x43).
++    """
++    cores = total_cores if total_cores is not None else (os.cpu_count() or 4)
++    return max(1, min(int(max_threads_per_job), cores // max(1, int(active_jobs))))
++
++
+ def _sanitize_json_tree(obj: Any) -> Any:
+     """Recursively guarantee all numeric entries in JSON/JSONL records are finite."""
+     if isinstance(obj, float):
+@@ -250,31 +267,8 @@ def select_diverse_stage_b_candidates(
+                 return False
+         return True
+ 
+-    # Area-bucket stratification on Zynq-7020-scale boards (< 2000 mm2) so Stage-B always evaluates
+-    # roomy 0/0-DRC-capable open_r2=6 placements alongside tighter ones (#539).
+-    if ref_board_area_mm2 <= 2000.0:
+-        for lo_a, hi_a in ((1700.0, 1848.0), (1610.0, 1700.0), (1520.0, 1610.0)):
+-            if len(selected) >= k_target:
+-                break
+-            bucket_cands = [
+-                i
+-                for i in by_surrogate
+-                if i not in selected
+-                and lo_a <= stage_a_outcomes[i].board_area_mm2 < hi_a
+-                and _placement_far_enough(i, 0.20)
+-            ]
+-            if not bucket_cands:
+-                bucket_cands = [
+-                    i
+-                    for i in by_surrogate
+-                    if i not in selected and lo_a <= stage_a_outcomes[i].board_area_mm2 < hi_a
+-                ]
+-            if bucket_cands:
+-                selected.append(bucket_cands[0])
+-
+     # Slot 1: Tightest minimum-area feasible placement
+-    if by_min_area[0] not in selected and len(selected) < k_target:
+-        selected.append(by_min_area[0])
++    selected.append(by_min_area[0])
+ 
+     # Slot 2: Highest surrogate-score compact candidate with comfortable channel headroom (kappa_4l >= 0.355)
+     safe_compact = [
+@@ -413,6 +407,8 @@ class PPOCEM4LayerTrainer:
+         self,
+         decoded_actions: Sequence[DecodedRL4LayerAction],
+         gen_work_dir: Path,
++        *,
++        pool: Optional[ProcessPoolExecutor] = None,
+     ) -> List[StageASurrogateOutcome]:
+         jobs: List[Dict[str, Any]] = []
+         env_cfg_dict = self.env.config.to_dict()
+@@ -435,9 +431,14 @@ class PPOCEM4LayerTrainer:
+             for job in jobs:
+                 idx, res_d = _stage_a_worker(job)
+                 ordered[idx] = StageASurrogateOutcome.from_dict(res_d)
++        elif pool is not None:
++            futs = [pool.submit(_stage_a_worker, job) for job in jobs]
++            for fut in as_completed(futs):
++                idx, res_d = fut.result()
++                ordered[idx] = StageASurrogateOutcome.from_dict(res_d)
+         else:
+-            with ProcessPoolExecutor(max_workers=eff_workers) as pool:
+-                futs = [pool.submit(_stage_a_worker, job) for job in jobs]
++            with ProcessPoolExecutor(max_workers=eff_workers) as local_pool:
++                futs = [local_pool.submit(_stage_a_worker, job) for job in jobs]
+                 for fut in as_completed(futs):
+                     idx, res_d = fut.result()
+                     ordered[idx] = StageASurrogateOutcome.from_dict(res_d)
+@@ -452,6 +453,8 @@ class PPOCEM4LayerTrainer:
+         stage_a_outcomes: Sequence[StageASurrogateOutcome],
+         gen_work_dir: Path,
+         gen_idx: int,
++        *,
++        pool: Optional[ProcessPoolExecutor] = None,
+     ) -> Dict[int, StageBFullOutcome]:
+         if not selected_indices:
+             return {}
+@@ -484,9 +487,18 @@ class PPOCEM4LayerTrainer:
+                 sb = StageBFullOutcome.from_dict(res_d)
+                 results[idx] = sb
+                 self._log_stage_b_line(gen_idx, done_cnt, len(jobs), idx, decoded_actions[idx], sb)
++        elif pool is not None:
++            fut_map = {pool.submit(_stage_b_worker, job): job for job in jobs}
++            done_cnt = 0
++            for fut in as_completed(fut_map):
++                done_cnt += 1
++                idx, res_d = fut.result()
++                sb = StageBFullOutcome.from_dict(res_d)
++                results[idx] = sb
++                self._log_stage_b_line(gen_idx, done_cnt, len(jobs), idx, decoded_actions[idx], sb)
+         else:
+-            with ProcessPoolExecutor(max_workers=eff_workers) as pool:
+-                fut_map = {pool.submit(_stage_b_worker, job): job for job in jobs}
++            with ProcessPoolExecutor(max_workers=eff_workers) as local_pool:
++                fut_map = {local_pool.submit(_stage_b_worker, job): job for job in jobs}
+                 done_cnt = 0
+                 for fut in as_completed(fut_map):
+                     done_cnt += 1
+@@ -515,9 +527,7 @@ class PPOCEM4LayerTrainer:
+             f"nets={sb.routed_nets}/{sb.total_nets} DRC={sb.drc_errors}/{sb.drc_unconnected} "
+             f"paths={sb.sink_paths_connected}/{sb.sink_paths_expected} | "
+             f"SE/Diff={sb.se_within_10pct_pct:5.1f}/{sb.diff_within_10pct_pct:5.1f}% "
+-            f"SK2={sb.sk2_worst_mm:5.2f}(u{sb.sk2_ug933_cnt}/36,j{sb.sk2_jedec_cnt}/36) "
+-            f"ACC={sb.acc_ck_worst_mm:5.2f}({sb.acc_ck_jedec_cnt}/48) "
+-            f"vias={sb.total_hs_vias:3d}(b{sb.max_byte_lane_vias}/a{sb.max_acc_ck_vias}) | "
++            f"EM={sb.em_si_score_100:5.1f} vias={sb.total_hs_vias:3d}(b{sb.max_byte_lane_vias}/a{sb.max_acc_ck_vias}) | "
+             f"fo={act.fanout_route.fanout_strategy:16s} R={sb.reward:7.2f} ({sb.runtime_s:.1f}s)",
+             flush=True,
+         )
+@@ -632,7 +642,13 @@ class PPOCEM4LayerTrainer:
+         work_root.mkdir(parents=True, exist_ok=True)
+         stage_b_leaderboard_rows: List[Dict[str, Any]] = []
+ 
+-        for gen_idx in range(int(self.config.n_generations)):
++        shared_pool: Optional[ProcessPoolExecutor] = (
++            ProcessPoolExecutor(max_workers=max(1, int(self.config.max_workers)))
++            if int(self.config.max_workers) > 1
++            else None
++        )
++        try:
++          for gen_idx in range(int(self.config.n_generations)):
+             t_gen = time.perf_counter()
+             gen_dir = work_root / f"gen_{gen_idx:02d}"
+             gen_dir.mkdir(parents=True, exist_ok=True)
+@@ -643,8 +659,8 @@ class PPOCEM4LayerTrainer:
+                 rng,
+             )
+ 
+-            # 1. Stage-A parallel placement + 4L channel prescreen
+-            stage_a_list = self._run_stage_a_parallel(decoded_acts, gen_dir)
++            # 1. Stage-A parallel placement + 4L channel prescreen (reuses persistent worker pool!)
++            stage_a_list = self._run_stage_a_parallel(decoded_acts, gen_dir, pool=shared_pool)
+             self.rollout_count_stage_a += len(stage_a_list)
+             stage_a_feas_cnt = sum(1 for sa in stage_a_list if sa.feasible_stage_a)
+ 
+@@ -666,6 +682,7 @@ class PPOCEM4LayerTrainer:
+                 stage_a_list,
+                 gen_dir,
+                 gen_idx,
++                pool=shared_pool,
+             )
+             self.rollout_count_stage_b += len(stage_b_map)
+ 
+@@ -978,6 +995,9 @@ class PPOCEM4LayerTrainer:
+                 f"best={best_str}",
+                 flush=True,
+             )
++        finally:
++            if shared_pool is not None:
++                shared_pool.shutdown(wait=True)
+ 
+         if not self.config.keep_all_routed_pcbs and work_root.is_dir():
+             shutil.rmtree(work_root, ignore_errors=True)

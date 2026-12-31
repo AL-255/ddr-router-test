@@ -1,4 +1,6 @@
-# DDR Router for KiCad (Hybrid XP + Codex Engine)
+# DDR Router for KiCad (Hybrid XP Engine)
+
+> **Quick Navigation:** [docs/README.md](docs/README.md) (full module guide & new-computer handoff) · [TODO.md](TODO.md) (prioritized continuation roadmap) · [docs/RL_4LAYER_MIN_AREA_REPORT.md](docs/RL_4LAYER_MIN_AREA_REPORT.md) (`0201` 4L RL `35.3×42.4 mm` & Kintex-7 Stage-0) · [docs/PERFORMANCE_OPTIMIZATION_REPORT.md](docs/PERFORMANCE_OPTIMIZATION_REPORT.md) (`NVIDIA RTX Spark N1X` C++/Par/NEON audit, `2.8–3.9×`)
 
 A fully automated, KiCad 10-verified DDR3/DDR3L PCB router featuring a **Five-Pillar Elastic Routing & Optimization Engine** with **Universal Arbitrary-Layout Generalization (Zero Per-Layout Tuning)** across 4-layer JLCPCB controlled-impedance stackups:
 - **Profile 1 — 32-bit Zynq-7020 (`XC7Z020-CLG400`) + 2× DDR3L (`MT41K256M16TW-107`, `U2..U3`)**: `72.0 × 64.0 mm` down to **`43.0 × 43.0 mm` (`-59.9%` area, 4L)**, **`38.0 × 41.5 mm` (`-65.8%`, 6L)**, and **`37.0 × 40.5 mm` (`-67.5%` area, `49.72%` density, 8L)**, `71` high-speed DDR3L nets (`BYTE0..3`, `125` sink paths)
@@ -46,10 +48,14 @@ All routed boards pass `save_filled_planes` inner-plane persistence, `require_co
 │   ├── rl_testcase_db/        # 26 unrouted + Pass-1/Pass-2 PCBs, fine_tuned_policy.json & 176-traj JSONL
 │   └── eval_plots/            # 10 dark-theme dashboards, Pareto push, 3W calipers, 2D EM & RL galleries
 ├── docs/
+│   ├── README.md              # Master documentation map, module guide & new-computer handoff
 │   ├── ENVIRONMENT.md         # Local toolchain paths, versions & invocation guide
 │   ├── STACKUP_AND_CONSTRAINTS.md  # JLCPCB 3313/7628 impedance, pinouts & constraint schema
 │   ├── ALGORITHM_PLAN.md      # End-to-end automated DDR router architecture
-│   └── XP_DDR_ALGORITHMS.md # Hybrid XP + Codex algorithm spec & G0..G6 gates
+│   ├── XP_DDR_ALGORITHMS.md   # Hybrid XP algorithm spec & G0..G6 gates
+│   ├── RL_4LAYER_MIN_AREA_REPORT.md # 4L 0201 RL min-area & C++17 LM report (Zynq 35.3x42.4, Kintex-7 Stage-0)
+│   ├── PERFORMANCE_OPTIMIZATION_REPORT.md # Spark N1X 20-core ARM64 C++/Par/NEON audit & Amdahl model
+│   └── perf_patches/          # Isolated git-applyable optimization patches (cpp, parallelism, simd)
 ├── examples/
 │   ├── build_zynq7020_ddr3_board.py        # Profile 1 unrouted board generator (72x64 mm, 71 HS nets)
 │   ├── build_kintex7_4x_ddr3_board.py      # Profile 2 unrouted board generator (108x80 mm, 115 HS nets)

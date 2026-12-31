@@ -14,6 +14,7 @@
 // All integer grid coordinates are in 0.10 mm units (10 units == 1.00 mm).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <fstream>
@@ -93,6 +94,7 @@ struct Net {
     string name;
     int is_pair = 0;
     int is_data = 0;
+    int lane_id = -1;
     bool locked = false;
     Path pins;
     vector<Path> paths;
@@ -102,6 +104,9 @@ struct Net {
     inline bool pair() const { return is_pair != 0; }
     inline bool data() const { return is_data != 0; }
 };
+
+static unordered_map<int, int> lane_dqs_octi;
+static bool enable_cpp_length_match = false;
 
 struct DiskOffset {
     int dx = 0;
@@ -292,6 +297,7 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
     vector<pair<string, HubPt>> pending_hubs;
 
     string tag;
+    vector<pair<string, pair<int, int>>> pending_byte_groups;
     while (f >> tag) {
         if (tag == "board") {
             string hdr_line;
@@ -376,6 +382,11 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
             net_id_to_idx[s.id] = pos;
             net_name_to_idx[s.name] = pos;
             nets.push_back(move(s));
+        } else if (tag == "byte_group") {
+            string nname;
+            int lid = -1, dqs_octi = 0;
+            f >> nname >> lid >> dqs_octi;
+            pending_byte_groups.push_back({nname, {lid, dqs_octi}});
         } else if (tag == "via_caps") {
             f >> max_data_vias >> max_acc_vias;
         } else {
@@ -511,6 +522,15 @@ static void read_board_file(const string &board_file, int cli_exact_data_vias, i
         auto it = net_name_to_idx.find(nname);
         if (it != net_name_to_idx.end()) {
             nets[it->second].hubs.push_back(hp);
+        }
+    }
+    for (const auto &[nname, bg] : pending_byte_groups) {
+        auto it = net_name_to_idx.find(nname);
+        if (it != net_name_to_idx.end()) {
+            nets[it->second].lane_id = bg.first;
+            if (bg.second > 0) {
+                lane_dqs_octi[bg.first] = max(lane_dqs_octi[bg.first], bg.second);
+            }
         }
     }
     if (nets.empty()) {
@@ -1009,7 +1029,9 @@ static Path connect_nodes(const Net &net, const Path &roots, int goal, bool stri
                 if (soft_ctrl_to_first) {
                     double pq = double(X(q)) * fly_dx + double(Y(q)) * fly_dy;
                     if (pq > soft_proj_lim) {
-                        cost += min(28, 6 + int((pq - soft_proj_lim) / 3.0));
+                        cost += net.has_corridor
+                            ? min(90, 14 + int((pq - soft_proj_lim) / 1.8))
+                            : min(28, 6 + int((pq - soft_proj_lim) / 3.0));
                     }
                 }
             }
@@ -1404,6 +1426,9 @@ static long score_net(const Net &s) {
             if (has_global_soft_box && !global_soft_box.contains(X(b), Y(b))) {
                 cost += global_out_penalty;
             }
+            if (s.has_corridor) {
+                cost += corridor_penalty_for(s, X(b), Y(b), layer_of(b));
+            }
             prev = a;
         }
     }
@@ -1572,6 +1597,704 @@ static bool improve_neighborhood(int k, mt19937 &rng, int round) {
     return ok;
 }
 
+static int net_path_octi(const Net &s) {
+    int total = 0;
+    for (const auto &p : s.paths) {
+        for (size_t j = 1; j < p.size(); ++j) {
+            if (!is_jump(p[j - 1], p[j])) total += octile(p[j - 1], p[j]);
+        }
+    }
+    return total;
+}
+
+static int path_octi_len(const Path &p) {
+    int total = 0;
+    for (size_t j = 1; j < p.size(); ++j) {
+        if (!is_jump(p[j - 1], p[j])) total += octile(p[j - 1], p[j]);
+    }
+    return total;
+}
+
+static inline int step_dir_idx(int a, int b) {
+    int dx = X(b) - X(a), dy = Y(b) - Y(a);
+    if (dx == 1 && dy == 0) return 0;
+    if (dx == 1 && dy == 1) return 1;
+    if (dx == 0 && dy == 1) return 2;
+    if (dx == -1 && dy == 1) return 3;
+    if (dx == -1 && dy == 0) return 4;
+    if (dx == -1 && dy == -1) return 5;
+    if (dx == 0 && dy == -1) return 6;
+    if (dx == 1 && dy == -1) return 7;
+    return 8;
+}
+
+static inline int dir_diff_45(int d1, int d2) {
+    if (d1 == 8 || d2 == 8) return 0;
+    int dif = abs(d1 - d2);
+    return (dif > 4) ? (8 - dif) : dif;
+}
+
+static Path route_same_layer_octi(const Net &net, int start_node, int goal_node, int z,
+                                  bool strict, int max_exp_loc = 18000,
+                                  int init_dir = 8, int exit_dir = 8,
+                                  int busy_cost = 35,
+                                  const unordered_set<int> *forbid_nodes = nullptr) {
+    if (start_node == goal_node) return {start_node};
+    ++search_id;
+    const int base_off = z * N;
+    int gx = X(goal_node), gy = Y(goal_node);
+    astar[start_node].seen = search_id;
+    astar[start_node].dist = 0;
+    astar[start_node].prev = -1;
+    astar[start_node].dir = init_dir;
+    // Standard min-heap for exact tiny single-layer A*
+    using P = pair<int, int>;
+    vector<P> heap;
+    heap.reserve(512);
+    auto hpush = [&](int f, int u) {
+        heap.push_back({f, u});
+        push_heap(heap.begin(), heap.end(), greater<P>());
+    };
+    auto hpop = [&]() -> P {
+        pop_heap(heap.begin(), heap.end(), greater<P>());
+        P top = heap.back();
+        heap.pop_back();
+        return top;
+    };
+    int est0 = octile(start_node, goal_node);
+    hpush(est0, start_node);
+    int expanded = 0;
+    while (!heap.empty()) {
+        auto [f, u] = hpop();
+        if (astar[u].done == search_id) continue;
+        astar[u].done = search_id;
+        if (u == goal_node) {
+            Path res;
+            for (int cur = u; cur >= 0; cur = astar[cur].prev) res.push_back(cur);
+            reverse(res.begin(), res.end());
+            return res;
+        }
+        if (++expanded > max_exp_loc) return {};
+        int ux = X(u), uy = Y(u), udir = astar[u].dir;
+        int ug = astar[u].dist;
+        for (int d = 0; d < 8; ++d) {
+            int dx = (d == 0 || d == 1 || d == 7) ? 1 : ((d == 3 || d == 4 || d == 5) ? -1 : 0);
+            int dy = (d == 1 || d == 2 || d == 3) ? 1 : ((d == 5 || d == 6 || d == 7) ? -1 : 0);
+            int nx = ux + dx, ny = uy + dy;
+            if (nx < MARGIN || nx >= W - MARGIN || ny < MARGIN || ny >= H - MARGIN) continue;
+            int q = base_off + ny * W + nx;
+            if (astar[q].done == search_id) continue;
+            if (q == goal_node && exit_dir != 8 && dir_diff_45(d, exit_dir) >= 2) continue;
+            if (forbid_nodes && q != goal_node && forbid_nodes->count(q)) continue;
+            const Cell &c = cells[q];
+            if ((c.owner && c.owner != net.id) || (strict && c.busy)) continue;
+            int step = (d & 1) ? 14 : 10;
+            int turn_pen = 0;
+            if (udir != 8 && d != udir) {
+                int dif = dir_diff_45(d, udir);
+                if (dif >= 2) {
+                    if (strict || u == start_node) continue;  // enforce >= 135-deg obtuse turns!
+                    turn_pen = 450;
+                } else {
+                    turn_pen = 6;
+                }
+            }
+            int busy_pen = (!strict && c.busy) ? busy_cost : 0;
+            int soft_pen = c.soft ? 3 : 0;
+            int ng = ug + step + turn_pen + busy_pen + soft_pen;
+            if (astar[q].seen != search_id || ng < astar[q].dist) {
+                astar[q].seen = search_id;
+                astar[q].dist = ng;
+                astar[q].prev = u;
+                astar[q].dir = d;
+                int dx2 = abs(nx - gx), dy2 = abs(ny - gy);
+                int h = max(dx2, dy2) * 10 + min(dx2, dy2) * 4;
+                hpush(ng + h, q);
+            }
+        }
+    }
+    return {};
+}
+
+static void run_length_match_pass(mt19937 &rng) {
+    using clk = chrono::steady_clock;
+    const auto t_start = clk::now();
+    auto elapsed_s = [&]() {
+        return chrono::duration<double>(clk::now() - t_start).count();
+    };
+    const double budget_s = 8.0;
+    int orig_pressure = pressure;
+    int orig_spread = spread_cost;
+    int orig_bend = bend_cost;
+    int orig_via = via_cost;
+    bool orig_soft_fwd = post_converge_soft_fwd;
+    post_converge_soft_fwd = false;
+
+    int a_cands = 0, a_probe_ok = 0, a_probe_shorter = 0, a_fail_reroute = 0, a_fail_short = 0, a_fail_cap = 0;
+    int b_cands = 0, b_spans = 0, b_wps = 0, b_leg_ok = 0, b_self_ok = 0, b_gain_ok = 0, b_fail_reroute = 0, b_fail_cap = 0;
+    int b_direct_ok = 0;
+
+    auto collect_lane_stats = [&]() {
+        unordered_map<int, pair<int, int>> lmm;  // lane_id -> (min, max)
+        vector<int> acc_lens;
+        for (const auto &s : nets) {
+            if (s.locked || s.paths.empty()) continue;
+            int l = net_path_octi(s);
+            if (s.lane_id >= 0) {
+                auto it = lmm.find(s.lane_id);
+                if (it == lmm.end()) lmm[s.lane_id] = {l, l};
+                else { it->second.first = min(it->second.first, l); it->second.second = max(it->second.second, l); }
+            } else if (!s.data() && s.pins.size() >= 3) {
+                acc_lens.push_back(l);
+            }
+        }
+        return pair<unordered_map<int, pair<int, int>>, vector<int>>{move(lmm), move(acc_lens)};
+    };
+
+    auto valid_net_after = [&](Net &s) -> bool {
+        if (s.paths.empty() || net_conflicts(s, false) > 0) return false;
+        if (net_requires_exact_vias(s) &&
+            (count_net_vias(s) != exact_data_vias ||
+             !net_satisfies_exact_via_spacing(s, min_exact_via_dist2))) return false;
+        if (!s.data() && s.pins.size() >= 3 && compute_net_max_path_vias(s, false) > max_acc_vias) return false;
+        return true;
+    };
+
+    auto collect_blockers_along = [&](int skip_idx, const vector<Path> &probe_paths, int max_b = 8) -> vector<int> {
+        unordered_set<int> bset;
+        vector<int> out;
+        // Match stamp_path() geometry across BOTH same-layer traces and all-layer via holes!
+        const int rad2_trace = max(16, open_r2 + 6);
+        const int rad2_hole = max(14, open_r2 + 6);
+        const int rad2_via = 25;
+        for (const auto &p : probe_paths) {
+            for (size_t pi = 0; pi < p.size(); ++pi) {
+                int u = p[pi];
+                bool u_hole = (pi > 0 && is_jump(p[pi - 1], u));
+                if (!cells[u].busy && !(u_hole && cells[via_idx(u)].busy)) continue;
+                int ux = X(u), uy = Y(u), uz = layer_of(u);
+                for (size_t j = 0; j < nets.size(); ++j) {
+                    if (int(j) == skip_idx || nets[j].locked || bset.count(int(j))) continue;
+                    for (const auto &np : nets[j].paths) {
+                        for (size_t m = 0; m < np.size(); ++m) {
+                            int nu = np[m];
+                            bool nu_hole = (m > 0 && is_jump(np[m - 1], nu));
+                            int dx = X(nu) - ux, dy = Y(nu) - uy;
+                            int d2 = dx * dx + dy * dy;
+                            bool hit = false;
+                            if (u_hole && nu_hole && d2 < rad2_via) {
+                                hit = true;
+                            } else if ((u_hole || nu_hole) && d2 < rad2_hole) {
+                                hit = true;
+                            } else if (layer_of(nu) == uz && d2 < rad2_trace) {
+                                hit = true;
+                            }
+                            if (hit) {
+                                bset.insert(int(j));
+                                out.push_back(int(j));
+                                if (int(out.size()) >= max_b) return out;
+                                goto next_net;
+                            }
+                        }
+                    }
+                    next_net:;
+                }
+            }
+        }
+        return out;
+    };
+
+    // Sub-pass A: Direct-Chord Outlier Shortening
+    // Note: octile() scale is 100 units per 1.00 mm (1 grid cell = 0.10 mm = 10 octile units).
+    int shortened_cnt = 0;
+    for (int rnd = 0; rnd < 3 && elapsed_s() < budget_s * 0.12; ++rnd) {
+        auto [lmm, acc_lens] = collect_lane_stats();
+        int acc_med = 0;
+        if (!acc_lens.empty()) {
+            nth_element(acc_lens.begin(), acc_lens.begin() + acc_lens.size() / 2, acc_lens.end());
+            acc_med = acc_lens[acc_lens.size() / 2];
+        }
+        vector<pair<int, int>> cands;
+        for (size_t i = 0; i < nets.size(); ++i) {
+            const Net &s = nets[i];
+            if (s.locked || s.paths.empty()) continue;
+            int l = net_path_octi(s);
+            if (s.lane_id >= 0) {
+                auto [mn, mx] = lmm[s.lane_id];
+                int dqs_l = lane_dqs_octi.count(s.lane_id) ? lane_dqs_octi[s.lane_id] : mn;
+                int ref_l = min(mn, dqs_l);
+                if (l > ref_l + 160) cands.push_back({l - ref_l, int(i)});
+            } else if (!s.data() && s.pins.size() >= 3 && acc_med > 0 && l > acc_med + 800) {
+                cands.push_back({l - acc_med, int(i)});
+            }
+        }
+        sort(cands.begin(), cands.end(), greater<pair<int, int>>());
+        int rnd_ok = 0;
+        for (auto [exc, si] : cands) {
+            if (elapsed_s() >= budget_s * 0.12) break;
+            ++a_cands;
+            Net &s = nets[si];
+            int old_l = net_path_octi(s);
+            int lane_cap = INF_COST;
+            if (s.lane_id >= 0) {
+                int dqs_l = lane_dqs_octi.count(s.lane_id) ? lane_dqs_octi[s.lane_id] : 0;
+                lane_cap = max(lmm[s.lane_id].second, dqs_l + 40);
+            }
+            // Fast 0-blocker strict shorten check first!
+            {
+                vector<Path> saved_s0 = s.paths;
+                stamp_net(s, -1);
+                s.paths.clear();
+                pressure = orig_pressure;
+                spread_cost = 1;
+                bend_cost = 40;
+                via_cost = orig_via;
+                if (reroute_net(s, true) && valid_net_after(s) && net_path_octi(s) <= old_l - 80 &&
+                    (s.lane_id < 0 || net_path_octi(s) <= lane_cap)) {
+                    ++shortened_cnt;
+                    ++rnd_ok;
+                    if (s.lane_id >= 0) {
+                        lmm[s.lane_id].second = max(lmm[s.lane_id].first, net_path_octi(s));
+                    }
+                    continue;
+                }
+                stamp_net(s, -1);
+                s.paths = saved_s0;
+                stamp_net(s, 1);
+            }
+            // Probe low-pressure non-strict route
+            vector<Path> saved_s = s.paths;
+            stamp_net(s, -1);
+            s.paths.clear();
+            pressure = 18;
+            spread_cost = 1;
+            bend_cost = 35;
+            via_cost = max(250, orig_via / 2);
+            bool probe_ok = reroute_net(s, false);
+            vector<Path> probe_paths = s.paths;
+            int probe_l = probe_ok ? net_path_octi(s) : INF_COST;
+            // CRITICAL: unstamp probe_paths before restoring saved_s or ghost busy cells leak!
+            stamp_net(s, -1);
+            s.paths = saved_s;
+            stamp_net(s, 1);
+            if (!probe_ok) continue;
+            ++a_probe_ok;
+            if (probe_l > old_l - 80) continue;
+            ++a_probe_shorter;
+
+            bool is_extreme_acc = (!s.data() && s.pins.size() >= 3 && acc_med > 0 && old_l > acc_med + 1600);
+            vector<int> blockers = collect_blockers_along(si, probe_paths, is_extreme_acc ? 14 : 8);
+            vector<int> base_group;
+            base_group.push_back(si);
+            for (int bi : blockers) base_group.push_back(bi);
+
+            bool committed_a = false;
+            int max_ord = is_extreme_acc ? 3 : 2;
+            for (int ord = 0; ord < max_ord && !committed_a; ++ord) {
+                vector<int> group = base_group;
+                if (ord >= 1) {
+                    if (blockers.empty()) break;
+                    if (is_extreme_acc) {
+                        shuffle(group.begin() + 1, group.end(), rng);
+                    } else {
+                        rotate(group.begin() + 1, group.begin() + 1 + (rnd + 1) % blockers.size(), group.end());
+                    }
+                }
+                vector<vector<Path>> old_paths;
+                old_paths.reserve(group.size());
+                for (int gi : group) {
+                    stamp_net(nets[gi], -1);
+                    old_paths.push_back(move(nets[gi].paths));
+                    nets[gi].paths.clear();
+                }
+                bool ok = true;
+                int fail_reason = 0;
+                pressure = orig_pressure;
+                spread_cost = 1;
+                bend_cost = 40;
+                via_cost = orig_via;
+                for (size_t k = 0; k < group.size(); ++k) {
+                    Net &gn = nets[group[k]];
+                    if (!reroute_net(gn, true) || !valid_net_after(gn)) { ok = false; fail_reason = 1; break; }
+                    if (k == 0 && net_path_octi(gn) > old_l - 80) { ok = false; fail_reason = 2; break; }
+                    if (gn.lane_id >= 0) {
+                        int dqs_g = lane_dqs_octi.count(gn.lane_id) ? lane_dqs_octi[gn.lane_id] : 0;
+                        int cap_g = (k == 0 && gn.lane_id == s.lane_id)
+                            ? lane_cap
+                            : max(lmm[gn.lane_id].second, dqs_g + 100);
+                        if (net_path_octi(gn) > cap_g) { ok = false; fail_reason = 3; break; }
+                    }
+                }
+                if (!ok) {
+                    for (size_t k = 0; k < group.size(); ++k) {
+                        Net &gn = nets[group[k]];
+                        stamp_net(gn, -1);
+                        gn.paths = move(old_paths[k]);
+                        stamp_net(gn, 1);
+                    }
+                    if (ord == 0) {
+                        if (fail_reason == 1) ++a_fail_reroute;
+                        else if (fail_reason == 2) ++a_fail_short;
+                        else if (fail_reason == 3) ++a_fail_cap;
+                    }
+                } else {
+                    ++shortened_cnt;
+                    ++rnd_ok;
+                    committed_a = true;
+                    if (s.lane_id >= 0) {
+                        lmm[s.lane_id].second = max(lmm[s.lane_id].first, net_path_octi(s));
+                    }
+                }
+            }
+        }
+        if (rnd_ok == 0) break;
+    }
+
+    // Sub-pass B: Atomic Single-Layer Trapezoid Detour for Short Byte-Lane Nets
+    // Phase 0: standard trapezoid flat (off/3); Phase 1: narrow U-lobe (off/6) + wider offsets (up to 9.2mm).
+    int elongated_cnt = 0;
+    const int self_d2_min = max(7, open_r2);
+    for (int phase = 0; phase < 2 && elapsed_s() < budget_s; ++phase) {
+    for (int rnd = 0; rnd < 24 && elapsed_s() < budget_s; ++rnd) {
+        auto [lmm, _al] = collect_lane_stats();
+        unordered_map<int, int> lane_T;
+        for (const auto &[lid, mm] : lmm) {
+            int dqs_l = lane_dqs_octi.count(lid) ? lane_dqs_octi[lid] : 0;
+            lane_T[lid] = max(dqs_l, mm.second);
+        }
+        bool any_rnd = false;
+        vector<pair<int, int>> short_list;
+        for (size_t i = 0; i < nets.size(); ++i) {
+            const Net &s = nets[i];
+            if (s.locked || s.lane_id < 0 || s.paths.empty()) continue;
+            int T = lane_T[s.lane_id];
+            int l = net_path_octi(s);
+            if (l < T - 80) short_list.push_back({T - l, int(i)});
+        }
+        sort(short_list.begin(), short_list.end(), greater<pair<int, int>>());
+        if (short_list.empty()) break;
+
+        for (auto [deficit, si] : short_list) {
+            if (elapsed_s() >= budget_s) break;
+            ++b_cands;
+            Net &s = nets[si];
+            if (s.paths.size() != 1) continue;
+            const Path &p = s.paths[0];
+            if (p.size() < 12) continue;
+            int max_gain = min(deficit, 800);
+
+            // Collect non-neck same-layer segment spans [ia, ib] (1.2..7.5 mm) evenly distributed along p
+            vector<pair<int, int>> all_spans;
+            for (size_t ia = 2; ia + 10 < p.size(); ia += 3) {
+                if (cells[p[ia]].neck || is_jump(p[ia - 1], p[ia])) continue;
+                int z = layer_of(p[ia]);
+                int acc_l = 0;
+                for (size_t ib = ia + 1; ib < p.size() - 2; ++ib) {
+                    if (is_jump(p[ib - 1], p[ib]) || layer_of(p[ib]) != z || cells[p[ib]].neck) break;
+                    acc_l += octile(p[ib - 1], p[ib]);
+                    if (acc_l >= 120 && acc_l <= 750) {
+                        all_spans.push_back({int(ia), int(ib)});
+                        break;
+                    }
+                    if (acc_l > 750) break;
+                }
+            }
+            if (all_spans.empty()) continue;
+            vector<pair<int, int>> span_cands;
+            size_t step_sp = max<size_t>(1, all_spans.size() / 12);
+            for (size_t idx_s = 0; idx_s < all_spans.size() && span_cands.size() < 12; idx_s += step_sp) {
+                span_cands.push_back(all_spans[idx_s]);
+            }
+
+            bool committed = false;
+            for (auto [ia, ib] : span_cands) {
+                if (elapsed_s() >= budget_s || committed) break;
+                ++b_spans;
+                int a = p[ia], b = p[ib];
+                int z = layer_of(a);
+                int in_dir = step_dir_idx(p[ia - 1], p[ia]);
+                int out_dir = step_dir_idx(p[ib], p[ib + 1]);
+                int base_span = 0;
+                for (int k = ia; k < ib; ++k) base_span += octile(p[k], p[k + 1]);
+                double mx = 0.5 * (X(a) + X(b)), my = 0.5 * (Y(a) + Y(b));
+                double dx = double(X(b) - X(a)), dy = double(Y(b) - Y(a));
+                double dl = max(1.0, hypot(dx, dy));
+                double nx = -dy / dl, ny = dx / dl;
+
+                struct TrapCand { int score, w1x, w1y, w2x, w2y, fdir, est_gain; };
+                // Pick nearest 8-way octilinear direction for the trapezoid top flat W1 -> W2
+                int d_flat = 0;
+                double best_dot = -1e9;
+                for (int d = 0; d < 8; ++d) {
+                    int fdx = (d == 0 || d == 1 || d == 7) ? 1 : ((d == 3 || d == 4 || d == 5) ? -1 : 0);
+                    int fdy = (d == 1 || d == 2 || d == 3) ? 1 : ((d == 5 || d == 6 || d == 7) ? -1 : 0);
+                    double fl = hypot(double(fdx), double(fdy));
+                    double dt = (dx * fdx + dy * fdy) / (dl * fl);
+                    if (dt > best_dot) { best_dot = dt; d_flat = d; }
+                }
+                int fdx = (d_flat == 0 || d_flat == 1 || d_flat == 7) ? 1 : ((d_flat == 3 || d_flat == 4 || d_flat == 5) ? -1 : 0);
+                int fdy = (d_flat == 1 || d_flat == 2 || d_flat == 3) ? 1 : ((d_flat == 5 || d_flat == 6 || d_flat == 7) ? -1 : 0);
+                double fl = hypot(double(fdx), double(fdy));
+                int mx_i = int(lround(mx)), my_i = int(lround(my));
+                vector<TrapCand> wps;
+                for (int sgn : {1, -1}) {
+                    static const int offs_p0[] = {8, 12, 16, 22, 28, 36, 46, 56, 68};
+                    static const int offs_p1[] = {8, 14, 22, 32, 44, 58, 74, 90};
+                    const int *offs = (phase == 0) ? offs_p0 : offs_p1;
+                    const int n_offs = (phase == 0) ? 9 : 8;
+                    for (int oi = 0; oi < n_offs; ++oi) {
+                        int off = offs[oi];
+                        int off_step = max(2, int(lround(double(off) / fl)));
+                        int raw_fh = (phase == 0) ? max(4, off / 3) : max(3, off / 6);
+                        int fhalf = max(2, int(lround(double(raw_fh) / fl)));
+                        int w1x = mx_i - fhalf * fdx + sgn * off_step * (-fdy);
+                        int w1y = my_i - fhalf * fdy + sgn * off_step * fdx;
+                        int w2x = mx_i + fhalf * fdx + sgn * off_step * (-fdy);
+                        int w2y = my_i + fhalf * fdy + sgn * off_step * fdx;
+                        if (w1x < MARGIN + 1 || w1x >= W - MARGIN - 1 || w1y < MARGIN + 1 || w1y >= H - MARGIN - 1) continue;
+                        if (w2x < MARGIN + 1 || w2x >= W - MARGIN - 1 || w2y < MARGIN + 1 || w2y >= H - MARGIN - 1) continue;
+                        // Verify straight flat W1 -> W2 is owner-free and non-neck
+                        bool flat_ok = true;
+                        int flat_busy = 0, flat_soft = 0;
+                        int nsteps = 2 * fhalf;
+                        for (int st = 0; st <= nsteps; ++st) {
+                            int fx = w1x + st * fdx, fy = w1y + st * fdy;
+                            int fu = idx(fx, fy, z);
+                            if (cells[fu].neck || (cells[fu].owner && cells[fu].owner != s.id)) {
+                                flat_ok = false;
+                                break;
+                            }
+                            if (cells[fu].busy) ++flat_busy;
+                            flat_soft += cells[fu].soft;
+                        }
+                        if (!flat_ok) continue;
+                        int wu1 = idx(w1x, w1y, z), wu2 = idx(w2x, w2y, z);
+                        int est = octile(a, wu1) + octile(wu1, wu2) + octile(wu2, b) - base_span;
+                        if (est < 80 || est > max_gain) continue;
+                        int sc = flat_busy * 6 + flat_soft / max(1, nsteps + 1) + abs(est - min(deficit, 360)) / 50;
+                        wps.push_back({sc, w1x, w1y, w2x, w2y, d_flat, est});
+                    }
+                }
+                sort(wps.begin(), wps.end(), [](const TrapCand &u, const TrapCand &v) { return u.score < v.score; });
+                int tried_wp = 0;
+                for (const auto &wp : wps) {
+                    if (tried_wp++ >= 5 || elapsed_s() >= budget_s) break;
+                    ++b_wps;
+                    int wu1 = idx(wp.w1x, wp.w1y, z);
+                    int wu2 = idx(wp.w2x, wp.w2y, z);
+                    int tdx = (wp.fdir == 0 || wp.fdir == 1 || wp.fdir == 7) ? 1 : ((wp.fdir == 3 || wp.fdir == 4 || wp.fdir == 5) ? -1 : 0);
+                    int tdy = (wp.fdir == 1 || wp.fdir == 2 || wp.fdir == 3) ? 1 : ((wp.fdir == 5 || wp.fdir == 6 || wp.fdir == 7) ? -1 : 0);
+                    int nsteps = max(abs(wp.w2x - wp.w1x), abs(wp.w2y - wp.w1y));
+                    Path old_p = s.paths[0];
+                    // Keep untouched prefix/suffix as forbidden so detour legs never cross own net
+                    unordered_set<int> forbid;
+                    for (int k = 0; k < ia - 1; ++k) {
+                        if (layer_of(old_p[k]) == z) forbid.insert(old_p[k]);
+                    }
+                    for (int k = ib + 2; k < int(old_p.size()); ++k) {
+                        if (layer_of(old_p[k]) == z) forbid.insert(old_p[k]);
+                    }
+                    Path leg_top;
+                    leg_top.reserve(nsteps + 1);
+                    bool top_clear_forbid = true;
+                    for (int st = 0; st <= nsteps; ++st) {
+                        int fu = idx(wp.w1x + st * tdx, wp.w1y + st * tdy, z);
+                        if (forbid.count(fu)) { top_clear_forbid = false; break; }
+                        leg_top.push_back(fu);
+                    }
+                    if (!top_clear_forbid || leg_top.size() < 2) continue;
+                    stamp_net(s, -1);
+                    s.paths.clear();
+                    // Route trapezoid: a -> W1 (exit along d_flat), straight W1 -> W2, W2 -> b (init along d_flat)
+                    bool leg_strict_ok = false;
+                    Path leg1 = route_same_layer_octi(s, a, wu1, z, true, 6000, in_dir, wp.fdir, 25, &forbid);
+                    Path leg2 = leg1.empty() ? Path{} : route_same_layer_octi(
+                        s, wu2, b, z, true, 6000, wp.fdir, out_dir, 25, &forbid);
+                    bool top_strict_ok = true;
+                    for (int fu : leg_top) {
+                        if (cells[fu].busy) { top_strict_ok = false; break; }
+                    }
+                    if (!leg1.empty() && !leg2.empty() && top_strict_ok) {
+                        leg_strict_ok = true;
+                    } else {
+                        leg1 = route_same_layer_octi(s, a, wu1, z, false, 8000, in_dir, wp.fdir, 25, &forbid);
+                        leg2 = leg1.empty() ? Path{} : route_same_layer_octi(
+                            s, wu2, b, z, false, 8000, wp.fdir, out_dir, 25, &forbid);
+                    }
+                    if (leg1.empty() || leg2.empty()) {
+                        s.paths = {old_p};
+                        stamp_net(s, 1);
+                        continue;
+                    }
+                    ++b_leg_ok;
+                    Path new_p;
+                    new_p.insert(new_p.end(), old_p.begin(), old_p.begin() + ia);
+                    new_p.insert(new_p.end(), leg1.begin(), leg1.end());
+                    new_p.insert(new_p.end(), leg_top.begin() + 1, leg_top.end());
+                    new_p.insert(new_p.end(), leg2.begin() + 1, leg2.end());
+                    new_p.insert(new_p.end(), old_p.begin() + ib + 1, old_p.end());
+                    int ins_len = int(leg1.size()) + int(leg_top.size()) - 1 + int(leg2.size()) - 1;
+                    int ins_lo = max(1, ia - 1);
+                    int ins_hi = min<int>(int(new_p.size()) - 2, ia + ins_len);
+                    // Check >= 135-deg obtuse turns ONLY on inserted splice + junction vertices
+                    bool self_ok = true;
+                    for (int u = ins_lo; u <= ins_hi; ++u) {
+                        if (is_jump(new_p[u - 1], new_p[u]) || is_jump(new_p[u], new_p[u + 1])) continue;
+                        int dot = (X(new_p[u]) - X(new_p[u - 1])) * (X(new_p[u + 1]) - X(new_p[u])) +
+                                  (Y(new_p[u]) - Y(new_p[u - 1])) * (Y(new_p[u + 1]) - Y(new_p[u]));
+                        if (dot <= 0) { self_ok = false; break; }
+                    }
+                    // Check self-clearance involving newly inserted nodes only
+                    if (self_ok) {
+                        int nlo = max(0, ia);
+                        int nhi = min<int>(int(new_p.size()) - 1, ia + ins_len - 1);
+                        for (int u = nlo; u <= nhi && self_ok; ++u) {
+                            int zu = layer_of(new_p[u]);
+                            int ux = X(new_p[u]), uy = Y(new_p[u]);
+                            for (int v = 0; v < int(new_p.size()); ++v) {
+                                if (abs(v - u) < 6) continue;
+                                if (layer_of(new_p[v]) != zu) continue;
+                                int ddx = X(new_p[v]) - ux, ddy = Y(new_p[v]) - uy;
+                                if (ddx * ddx + ddy * ddy < self_d2_min) { self_ok = false; break; }
+                            }
+                        }
+                    }
+                    if (!self_ok) {
+                        s.paths = {old_p};
+                        stamp_net(s, 1);
+                        continue;
+                    }
+                    ++b_self_ok;
+                    int gain = path_octi_len(new_p) - path_octi_len(old_p);
+                    if (gain < 80 || gain > max_gain) {
+                        s.paths = {old_p};
+                        stamp_net(s, 1);
+                        continue;
+                    }
+                    ++b_gain_ok;
+                    if (leg_strict_ok) {
+                        s.paths = {new_p};
+                        stamp_net(s, 1);
+                        if (valid_net_after(s)) {
+                            ++elongated_cnt;
+                            ++b_direct_ok;
+                            any_rnd = true;
+                            committed = true;
+                            break;
+                        }
+                        stamp_net(s, -1);
+                        s.paths = {old_p};
+                        stamp_net(s, 1);
+                        continue;
+                    }
+                    vector<int> blockers = collect_blockers_along(si, {new_p}, 8);
+                    if (blockers.empty()) {
+                        s.paths = {new_p};
+                        stamp_net(s, 1);
+                        if (valid_net_after(s)) {
+                            ++elongated_cnt;
+                            ++b_direct_ok;
+                            any_rnd = true;
+                            committed = true;
+                            break;
+                        }
+                        stamp_net(s, -1);
+                        s.paths = {old_p};
+                        stamp_net(s, 1);
+                        continue;
+                    }
+                    vector<vector<Path>> old_b;
+                    vector<int> old_b_len;
+                    old_b.reserve(blockers.size());
+                    old_b_len.reserve(blockers.size());
+                    for (int bi : blockers) {
+                        old_b_len.push_back(net_path_octi(nets[bi]));
+                        stamp_net(nets[bi], -1);
+                        old_b.push_back(move(nets[bi].paths));
+                        nets[bi].paths.clear();
+                    }
+                    bool ok = false;
+                    int b_fail = 1;
+                    for (int bord = 0; bord < 2 && !ok; ++bord) {
+                        if (bord == 1 && blockers.size() < 2) break;
+                        vector<int> b_order(blockers.size());
+                        iota(b_order.begin(), b_order.end(), 0);
+                        if (bord == 1) reverse(b_order.begin(), b_order.end());
+                        s.paths = {new_p};
+                        stamp_net(s, 1);
+                        ok = valid_net_after(s);
+                        b_fail = ok ? 0 : 1;
+                        pressure = orig_pressure;
+                        spread_cost = 1;
+                        bend_cost = 40;
+                        via_cost = orig_via;
+                        int net_deficit_delta = gain;
+                        vector<int> placed_k;
+                        for (size_t idx_k = 0; ok && idx_k < b_order.size(); ++idx_k) {
+                            int k = b_order[idx_k];
+                            Net &bn = nets[blockers[k]];
+                            if (!reroute_net(bn, true) || !valid_net_after(bn)) { ok = false; b_fail = 1; break; }
+                            placed_k.push_back(k);
+                            int new_bl = net_path_octi(bn);
+                            if (bn.lane_id >= 0) {
+                                // Strictly zero ceiling creep: blocker cannot exceed lane_T (or its prior length).
+                                int bn_cap = max(lane_T[bn.lane_id], old_b_len[k]);
+                                if (new_bl > bn_cap) { ok = false; b_fail = 2; break; }
+                                if (new_bl < old_b_len[k]) net_deficit_delta -= (old_b_len[k] - new_bl);
+                            } else if (!bn.data() && bn.pins.size() >= 3) {
+                                // Never let an ACC blocker balloon past max(old + 1.5mm, 72mm)
+                                if (new_bl > max(old_b_len[k] + 150, 7200)) { ok = false; b_fail = 2; break; }
+                            }
+                        }
+                        // Strictly reduce total byte-lane deficit across {s} U blockers (zero ping-pong!)
+                        if (ok && net_deficit_delta < 40) { ok = false; b_fail = 2; }
+                        if (!ok) {
+                            for (int pk : placed_k) {
+                                Net &bn = nets[blockers[pk]];
+                                stamp_net(bn, -1);
+                                bn.paths.clear();
+                            }
+                            stamp_net(s, -1);
+                            s.paths.clear();
+                        }
+                    }
+                    if (!ok) {
+                        if (b_fail == 1) ++b_fail_reroute;
+                        else if (b_fail == 2) ++b_fail_cap;
+                        for (size_t k = 0; k < blockers.size(); ++k) {
+                            Net &bn = nets[blockers[k]];
+                            bn.paths = move(old_b[k]);
+                            stamp_net(bn, 1);
+                        }
+                        s.paths = {old_p};
+                        stamp_net(s, 1);
+                    } else {
+                        ++elongated_cnt;
+                        any_rnd = true;
+                        committed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!any_rnd) break;
+    }
+    }
+
+    pressure = orig_pressure;
+    spread_cost = orig_spread;
+    bend_cost = orig_bend;
+    via_cost = orig_via;
+    post_converge_soft_fwd = orig_soft_fwd;
+    cerr << "length_match shortened=" << shortened_cnt << " elongated=" << elongated_cnt
+         << " (a: c=" << a_cands << " po=" << a_probe_ok << " ps=" << a_probe_shorter
+         << " fr=" << a_fail_reroute << " fs=" << a_fail_short << " fc=" << a_fail_cap
+         << " | b: c=" << b_cands << " sp=" << b_spans << " wp=" << b_wps
+         << " lo=" << b_leg_ok << " so=" << b_self_ok << " go=" << b_gain_ok
+         << " dir=" << b_direct_ok << " fr=" << b_fail_reroute << " fc=" << b_fail_cap
+         << ") t=" << elapsed_s() << "s" << endl;
+}
+
 static int run_refine(const string &out_file, const string &seed_file,
                       mt19937 &rng, int rounds, vector<int> &order) {
     post_converge_soft_fwd = true;
@@ -1638,6 +2361,7 @@ int main(int argc, char **argv) {
         int cli_max_acc_vias = stoi(get_arg(argc, argv, "--max-acc-vias", "-1"));
         int cli_ortho_bias = stoi(get_arg(argc, argv, "--ortho-bias", "-1"));
         int cli_inner_bonus = stoi(get_arg(argc, argv, "--inner-bonus", "-1"));
+        enable_cpp_length_match = (stoi(get_arg(argc, argv, "--length-match", "0")) != 0);
         string mode = get_arg(argc, argv, "--mode", "fly_by");
         string style = get_arg(argc, argv, "--style", "compact");
         string locked_file = get_arg(argc, argv, "--locked");
@@ -1664,6 +2388,17 @@ int main(int argc, char **argv) {
 
         if (!refine_input.empty() && refine_rounds > 0) {
             return run_refine(out_file, refine_input, rng, refine_rounds, order);
+        }
+        if (!refine_input.empty() && enable_cpp_length_match) {
+            load_routes(refine_input, false);
+            int rem_err = 0;
+            for (auto &s : nets) {
+                if (!s.locked) rem_err += net_conflicts(s, false);
+            }
+            cerr << "lm_only loaded rem_err=" << rem_err << endl;
+            run_length_match_pass(rng);
+            save_routes(out_file);
+            return 0;
         }
 
         int clean = 0;
@@ -1847,6 +2582,16 @@ int main(int argc, char **argv) {
                 }
                 cerr << "refine " << r << " changed=" << changed
                      << " vias=" << holes << " errors=" << errors << endl;
+                save_routes(out_file);
+            }
+        }
+        if (routed_ok && enable_cpp_length_match) {
+            int rem_err = 0;
+            for (auto &s : nets) {
+                if (!s.locked) rem_err += net_conflicts(s, false);
+            }
+            if (rem_err == 0) {
+                run_length_match_pass(rng);
                 save_routes(out_file);
             }
         }

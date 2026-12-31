@@ -102,7 +102,9 @@ def _pad_layer_code(pad: Any, fp_layer_str: str) -> int:
         return THROUGH_ALL_LAYERS
     if len(p_lyrs) == 1:
         return p_lyrs[0]
-    return _LAYER_IDX.get(fp_layer_str, NON_CU_LAYER)
+    if not pad.layers:
+        return _LAYER_IDX.get(fp_layer_str, NON_CU_LAYER)
+    return NON_CU_LAYER
 
 
 def _expand_vias_for_delay_model(
@@ -318,7 +320,8 @@ def _discover_controller_and_drams(
 def _pad_radius_mm(board: BoardModel, fp_ref: str, pad_size_mm: Tuple[float, float]) -> float:
     if fp_ref in board.bgas:
         return 0.5 * float(pad_size_mm[0])
-    return 0.41
+    max_dim = max(float(pad_size_mm[0]), float(pad_size_mm[1]))
+    return 0.41 if max_dim >= 0.58 else round(0.5 * max_dim + 0.035, 4)
 
 
 def _pad_exact_geometry(pad: Any, fp_ref: str, board: BoardModel) -> Tuple[BaseGeometry, float]:
