@@ -22,6 +22,12 @@ header,#status,.toolbar,.section-title,.field,.action,#layers,.project,#buttons,
 header {background:var(--panel);border-bottom:1px solid var(--edge);padding:0 22px;gap:4px;position:relative;z-index:5}
 .project {margin-left:18px;border-left:1px solid #414548;padding-left:22px;gap:11px;color:#dce2e2;font-size:14px}
 .memory {font:12px var(--mono);color:var(--sub)}
+.project label {color:var(--sub);font-size:12px}
+.choose {position:relative}
+.choose svg {position:absolute;right:7px;top:9px;width:15px}
+#scenario {appearance:none;width:148px;font-weight:550;border:1px solid #414547;border-radius:5px;background:var(--surface);padding:0 27px 0 10px;height:34px;cursor:pointer}
+#scenario:focus-visible {outline:2px solid var(--green)}
+#examples {font-size:13px;margin-left:5px}
 .spacer {flex:1}
 .separator {height:18px;width:1px;background:#3c4042;margin:0 6px}
 button,input,select {font:inherit;color:inherit;letter-spacing:inherit}
@@ -78,6 +84,8 @@ aside>section,#signals {padding:18px 20px 21px;border-bottom:1px solid var(--edg
 #pairName {margin-left:auto;font:11px var(--mono);color:var(--sub)}
 .section-title svg {height:16px;width:16px}
 #groups {display:grid;gap:3px;margin:0 -6px}
+#groups.dense {gap:1px}
+#groups.dense button {min-height:32px}
 #groups button {width:100%;display:grid;grid-template-columns:14px 1fr auto 16px;gap:11px;text-align:left;min-height:39px;padding:0 11px;color:#d3d8d7;font-weight:400}
 #groups button[aria-pressed=true] {background:color-mix(in srgb,var(--wire) 10%,var(--panel));color:var(--wire);border-color:color-mix(in srgb,var(--wire) 36%,var(--panel));font-weight:500}
 .swatch {width:10px;height:10px;background:var(--wire);border-radius:3px}
@@ -111,6 +119,10 @@ output {font:12px var(--mono);color:var(--fg);white-space:nowrap;min-width:8ch;t
 #routeAll {font-size:13px;white-space:nowrap;background:var(--surface);gap:5px}
 #routeAll:hover:enabled {background:#343738}
 #routeAll:disabled {background:none;border-color:var(--edge)}
+#routeAll.primary:enabled,#runExample {color:#142105;background:var(--green);font-weight:600}
+#routeAll.primary:hover:enabled,#runExample:hover:enabled {background:#ceff92}
+.action:has(.primary) #route:not(.busy) {color:var(--fg);background:var(--surface);border:1px solid #454a4c}
+.action:has(.primary) #route:not(.busy):hover {background:#343738}
 #buttons {gap:6px}
 #buttons button {padding:0 7px}
 #ripup {width:35px}
@@ -131,6 +143,42 @@ dl {display:grid;grid-template-columns:1fr 1.5fr;gap:8px}
 dt,p {color:var(--sub)}
 dd {margin:0;font:13px var(--mono)}
 p {margin:18px 0;line-height:1.55}
+#catalog {width:min(542px,95vw)}
+#catalog,#report {max-height:90dvh;overflow:auto}
+#exampleList h3 {font:12px var(--mono);color:var(--sub);margin:18px 0 7px}
+#exampleList button {display:grid;grid-template-columns:96px 1fr auto;gap:14px;padding:8px 6px;text-align:left;width:100%;min-height:72px}
+#exampleList canvas {width:96px;height:56px;border-radius:3px;background:#131716}
+#exampleList b {font-size:14px;color:var(--fg);font-weight:550}
+#exampleList small {display:block;font-size:12px;margin-top:3px;font-weight:400}
+#exampleList span small {color:var(--sub)}
+.good {color:var(--green)}
+.warn {color:#ffbf79}
+#exampleRow {display:flex;align-items:center;background:#232628;border-bottom:1px solid var(--edge);padding:5px 12px;gap:3px}
+#exampleRow button {min-height:33px;padding:0 6px}
+#compare {flex:1;min-width:0;justify-content:space-between;gap:6px}
+#exampleName {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg);font-size:13px}
+#exampleStatus {font-size:11px;margin-left:auto}
+#exampleRow svg {width:14px;height:14px}
+#report {width:min(460px,95vw)}
+#report table {width:100%;border-collapse:collapse;text-align:right;font:12px var(--mono);margin:10px 0}
+#report th,#report td {border-bottom:1px solid #3c4042;padding:6px 0 6px 8px}
+#report th {font:13px -apple-system,BlinkMacSystemFont,sans-serif;color:var(--sub)}
+#report th:first-child {text-align:left;padding-left:0}
+#report p {font-size:12px;margin:12px 0}
+#runExample {width:100%;height:40px}
+#runExample:disabled {background:var(--surface);color:var(--sub)}
+@media (max-width:935px) {
+  .project {gap:6px;margin-left:10px;padding-left:10px}
+  .memory {display:none}
+  #examples {margin-left:0}
+  #reset span,#export span {display:none}
+}
+@media (min-width:821px), (min-width:621px) and (orientation:landscape) {
+  #signals {display:flex;flex-direction:column;min-height:200px}
+  #groups {overflow-y:auto;scrollbar-width:thin}
+  .action {position:sticky;bottom:0;background:var(--panel);z-index:1}
+  #inspector,#component,.action,#exampleRow,#counter,#signals .section-title {flex-shrink:0}
+}
 
 @media (max-height:800px) {
   body {grid-template-rows:52px minmax(0,1fr)}
@@ -144,14 +192,24 @@ p {margin:18px 0;line-height:1.55}
   #route,#routeAll,#ripup {height:40px}
 }
 @media (max-width:820px) and (orientation:portrait), (max-width:620px) {
-  body {height:auto;min-height:100dvh;grid-template-rows:52px auto}
-  header {padding:0 10px;gap:0}
+  body {height:auto;min-height:100dvh;grid-template-rows:auto auto}
+  header {padding:5px 10px;gap:0;flex-wrap:wrap}
   h1 {font-size:15px;gap:6px}
   h1 svg {width:23px}
   header button {padding:0;min-width:36px;height:38px}
   #export {margin-left:4px;padding:0}
   header button span,header .separator,.memory,.stackup,#coordinates {display:none}
-  .project {font-size:12px;margin-left:10px;padding-left:10px}
+  .project {font-size:12px;margin:4px 0 0;padding:4px 0 0;order:1;flex-basis:100%;border-left:0;border-top:1px solid var(--edge)}
+  #scenario {width:139px;height:30px;font-size:13px}
+  #examples {margin-left:auto;gap:4px}
+  #examples span {display:inline}
+  #catalog,#report {padding:15px}
+  #exampleList button {grid-template-columns:78px 1fr;grid-template-rows:1fr auto;gap:0 12px}
+  #exampleList canvas {grid-row:span 2;width:78px;height:48px}
+  #exampleList b {font-size:13px}
+  #exampleList small {font-size:11px}
+  #report table {font-size:11px}
+  #report th {font-size:12px}
   main {display:flex;flex-direction:column}
   #workspace {height:clamp(330px,calc(73vw + 90px),58dvh);flex-shrink:0}
   #tools {left:8px}
@@ -192,7 +250,9 @@ p {margin:18px 0;line-height:1.55}
   #buttons button {gap:4px;font-size:13px}
   #legend {gap:5px}
   #via {display:none}
-  .project {display:none}
+  .project {gap:4px}
+  #scenario {width:131px}
+  #examples {font-size:12px}
   #scale {width:40px}
   .toolbar button {min-width:29px}
   #groups [data-key=control] {font-size:11px}

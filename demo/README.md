@@ -1,6 +1,20 @@
-# Zynq-7020 guided routing demo
+# Guided routing scenarios
 
-[Open the editor](https://al-255.github.io/ddr-router-test/). Routing runs in a browser worker using the C++ octilinear router compiled to WebAssembly. The editor uses the three ICs from the four-layer Zynq-7020 DDR3L x32 example. It contains 71 signals and 98 controller-to-memory connections.
+[Open the editor](https://al-255.github.io/ddr-router-test/). Select a **Scenario** to start from a KiCad placement. [Zynq-7020](https://al-255.github.io/ddr-router-test/?scenario=zynq) has 71 signals and 98 controller-to-memory paths. [Kintex-7 325T](https://al-255.github.io/ddr-router-test/?scenario=kintex) has 115 signals and 196 IC paths across four receivers. Both use the four-layer JLC04161H-3313 stackup.
+
+## Reproduce a run
+
+Open **Examples**, select a layout and click **Route All**. The WebAssembly router starts with an empty copper layer and runs in a browser worker. Click the example name in the sidebar to compare the measurements. The reload button restores its placement and guides. A link with `?example=` opens the original inputs. Export JSON to keep edits.
+
+| Scenario | Example | Guided nets | IC paths | Reference checks |
+|---|---|---:|---:|---|
+| Zynq | [Winding guide](https://al-255.github.io/ddr-router-test/?example=winding) | 44 | 44 | All byte lengths matched |
+| Zynq | [Tall loop](https://al-255.github.io/ddr-router-test/?example=tall) | 44 | 44 | Matched, exceeds 140 mm |
+| Zynq | [Seven independent guides](https://al-255.github.io/ddr-router-test/?example=seven) | 71 | 98 | Some skew checks fail |
+| Kintex | [Eight byte lanes](https://al-255.github.io/ddr-router-test/?example=eight) | 88 | 88 | Some skew checks fail |
+| Kintex | [Four-receiver clock](https://al-255.github.io/ddr-router-test/?example=clock) | 2 | 8 | Coupled and matched at four receivers |
+
+**Reproduced** means the run matches the saved browser measurements, including any warnings. Runtime varies by device. The full-board Python benchmarks include termination and verification stages outside the browser preview.
 
 ## Editing
 
@@ -30,9 +44,12 @@ Use Node.js 22 or newer and Emscripten 4.0.21 with `em++` on the path.
 ```sh
 node demo/build.mjs
 node --test demo/tests/editor.test.mjs
+node demo/benchmark.mjs
 python3 -m http.server 8848 --bind 127.0.0.1 --directory demo/dist
 ```
 
 Open [the local editor](http://127.0.0.1:8848/). For frontend-only edits after a build, run `node demo/build.mjs --static-only`. The Pages workflow publishes only the allowlisted static assets in `demo/dist`.
 
 The linked-lane regression fixtures reproduce a winding guide and a long loop. Their checks cover all 44 nets, the total grid size, clearance, physical length matching, via equality and the expected maximum-length failure on the tall loop.
+
+The catalog and benchmark runner share [scenarios.mjs](scenarios.mjs). After reviewing an intentional solver or fixture change, run `node demo/benchmark.mjs --record` and inspect the diff in [reference.mjs](reference.mjs). The recorder checks connectivity, clearance and enforced pairs before writing any measurements.

@@ -15,7 +15,8 @@ if (!process.argv.includes('--static-only')) execFileSync(process.env.EMXX || 'e
 if (!process.argv.includes('--wasm-only')) {
   for (const name of ['index.html', 'styles.css', 'app.mjs', 'board.mjs', 'render.mjs',
                       'routing.mjs', 'ribbon.mjs', 'terminals.mjs', 'clearance.mjs', 'compact.mjs',
-                      'lengths.mjs', 'differential.mjs', 'bank.mjs', 'tune.mjs', 'worker.mjs', 'zynq.json', 'icons.svg', 'LICENSE-lucide']) {
+                      'lengths.mjs', 'differential.mjs', 'bank.mjs', 'tune.mjs', 'worker.mjs',
+                      'catalog.mjs', 'reference.mjs', 'scenarios.mjs', 'layouts.mjs', 'zynq.json', 'kintex.json', 'icons.svg', 'LICENSE-lucide']) {
     copyFileSync(name, 'dist/' + name);
   }
 }

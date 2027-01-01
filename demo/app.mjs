@@ -2,6 +2,9 @@ import { initialBoard, layoutJSON, bounds, clamp, distance, snap, place, project
          resizeBoard, layerColors, viaColor, shareGuide, sharedKeys, minimumWidth } from './board.mjs';
 import { frame as boardFrame, paint, hitWire } from './render.mjs';
 
+import { scenarios, examples, loadExample, inputs } from './scenarios.mjs';
+import { setupCatalog, updateExample } from './catalog.mjs';
+
 const $ = id => document.getElementById(id);
 const canvas = $('board');
 const icon = name => '<svg aria-hidden="true"><use href="./icons.svg#'+name+'"/></svg>';
@@ -18,12 +21,13 @@ function toast(message,ms=3200) {
   if (ms) toastTimeout=setTimeout(()=>$('toast').hidden=true,ms);
 }
 
-const source=await fetch('./zynq.json').then(r=>r.json()).catch(()=>{
-  toast('Board data unavailable',0);
-  return null;
-});
-if (!source) throw Error('Zynq package file unavailable');
-let model=initialBoard(source), frame;
+const sources={};
+for (const {key} of scenarios) {
+  const response=await fetch('./'+key+'.json');
+  if (!response.ok) {toast('Board data unavailable',0);throw Error('Missing '+key+' scenario');}
+  sources[key]=await response.json();
+}
+let source=sources.zynq,model=initialBoard(source), frame;
 const ui={selected:'byte0',keys:['byte0'],multi:false,component:null,showAll:true,byLayer:false,tool:'select',hover:null};
 $('front').style.color=layerColors[0];
 $('back').style.color=layerColors[1];
@@ -37,7 +41,7 @@ const record=()=>({model:structuredClone(model),selected:ui.selected,keys:ui.key
 const syncGuide=()=>shareGuide(model,ui.keys,active());
 const selectedGroups=()=>model.groups.filter(group=>ui.keys.includes(group.key));
 const pairGroups=()=>selectedGroups().filter(group=>group.kind!=='bus');
-const dataCount=model.groups.reduce((n,g)=>n+g.nets.length,0);
+let dataCount=0;
 const redraw=()=>{frame=paint(canvas,model,view,ui);};
 const maxZoom=()=>Math.max(5,Math.max(model.width,model.height)/10);
 const resetView=()=>Object.assign(view,{x:0,y:0,zoom:1});
@@ -55,6 +59,7 @@ function fitLayout(force=false) {
 const expand=()=>{if (resizeBoard(model)) fitLayout();};
 
 function update() {
+  updateExample(model,!!worker);
   const g=active(), c=chip();
   const selected=ui.keys.map(k=>model.routes[k]).filter(Boolean);
   const result=selected.length===ui.keys.length ? {
@@ -169,10 +174,11 @@ function remember(before) {
   future.length=0;
 }
 
-function change(fn) {
+function change(fn,keepResult=false) {
   stop();
   const before=record();
   fn();
+  if (!keepResult) delete model.benchmark;
   expand();
   if (JSON.stringify(model)!==JSON.stringify(before.model)) remember(before);
   update();
@@ -185,6 +191,8 @@ function restore(from,to) {
   const before=from.pop();
   const resized=model.width!==before.model.width || model.height!==before.model.height;
   model=before.model;
+  updateScenario();
+  ui.multi=false;ui.continuePath=false;ui.tool='select';
   if (resized) fitLayout();
   ui.component=before.component;
   ui.selected=before.selected;
@@ -226,15 +234,55 @@ $('differential').onchange=e=>change(()=>{
   }
 });
 
-for (const g of model.groups) {
-  const b=document.createElement('button');
-  b.dataset.key=g.key;
-  b.style.setProperty('--wire',g.color);
-  b.innerHTML='<span class="swatch"></span><span>'+g.name+'</span><span class="nets">'+g.nets.length+' nets</span>'+icon('CircleDashed');
-  b.addEventListener('click',e=>selectGroup(g.key,extendSelection(e)));
-  b.addEventListener('pointerenter',()=>{ui.hover=g.key;redraw();});
-  b.addEventListener('pointerleave',()=>{ui.hover=null;redraw();});
-  $('groups').append(b);
+function updateScenario() {
+  source=sources[model.scenario];
+  const scenario=scenarios.find(s=>s.key===model.scenario);
+  $('scenario').value=scenario.key;
+  $('memory').textContent=scenario.memory;
+  $('stackup').textContent='4L · '+model.stackup;
+  $('aboutController').textContent=model.chips[0].part;
+  $('aboutMemory').textContent=(model.chips.length-1)+' × '+model.chips[1].part;
+  $('aboutStack').textContent=model.stackup;
+  dataCount=model.groups.reduce((n,g)=>n+g.nets.length,0);
+  const receivers=model.groups.reduce((n,g)=>n+g.nets.length*g.refs.length,0);
+  $('progress').max=dataCount;
+  $('aboutScope').textContent=dataCount+' IC nets, '+receivers+' paths';
+  document.title='DDR Router · '+scenario.name;
+  canvas.setAttribute('aria-label',scenario.name+' '+scenario.memory+' board');
+  const url=new URL(location.href);
+  url.searchParams.set('scenario',scenario.key);
+  if (model.example) url.searchParams.set('example',model.example);
+  else url.searchParams.delete('example');
+  window.history.replaceState(null,'',url);
+  $('groups').replaceChildren();
+  $('groups').classList.toggle('dense',model.groups.length>8);
+  for (const g of model.groups) {
+    const b=document.createElement('button');
+    b.dataset.key=g.key;
+    b.style.setProperty('--wire',g.color);
+    b.innerHTML='<span class="swatch"></span><span>'+g.name+'</span><span class="nets">'+g.nets.length+' nets</span>'+icon('CircleDashed');
+    b.addEventListener('click',e=>selectGroup(g.key,extendSelection(e)));
+    b.addEventListener('pointerenter',()=>{ui.hover=g.key;redraw();});
+    b.addEventListener('pointerleave',()=>{ui.hover=null;redraw();});
+    $('groups').append(b);
+  }
+}
+
+function openScenario(key,example=null,rememberPrevious=true) {
+  if (drag) return;
+  stop();
+  if (rememberPrevious) remember(record());
+  source=sources[key];
+  model=example?loadExample(source,example):initialBoard(source);
+  const selected=example?.guides[0].keys[0]??'byte0';
+  Object.assign(ui,{selected,keys:sharedKeys(model,selected),multi:false,component:null,
+    showAll:example?.guides.length!==1,tool:'select',hover:null,continuePath:false,sketching:false});
+  rangeStart=null;
+  $('overlay').hidden=true;
+  updateScenario();
+  fitLayout();
+  update();
+  document.querySelector('aside').scrollTop=0;
 }
 
 function run(all=false) {
@@ -255,7 +303,12 @@ function run(all=false) {
     if (data.batch) {
       const {routes,completed,total,failed,seconds}=data.batch;
       if (!completed) {fail('No complete groups · '+failed.join(', '));return;}
-      change(()=>{model.routes=routes;ui.component=null;});
+      change(()=>{
+        model.routes=routes;ui.component=null;
+        if (all && model.example)
+          model.benchmark={seconds,inputs:inputs(model),routes:Object.keys(routes).length};
+        else delete model.benchmark;
+      },true);
       const summary=completed+' / '+total+' groups · '+seconds.toFixed(2)+' s';
       toast(summary+(failed.length?' · Unresolved: '+failed.join(', '):''),failed.length?8000:4000);
       return;
@@ -502,10 +555,7 @@ $('fit').onclick=()=>{fitLayout(true);update();};
 $('scale').onclick=fit;
 $('undo').onclick=()=>restore(history,future);
 $('redo').onclick=()=>restore(future,history);
-$('reset').onclick=()=>{
-  change(()=>{model=initialBoard(source);ui.selected='byte0';ui.keys=['byte0'];ui.multi=false;ui.component=null;ui.showAll=true;});
-  setTool('select');fit();
-};
+$('reset').onclick=()=>openScenario(model.scenario);
 $('route').onclick=()=>run();
 $('routeAll').onclick=()=>run(true);
 $('colorBy').onclick=()=>{ui.byLayer=!ui.byLayer;update();};
@@ -584,7 +634,7 @@ function download(blob,name) {
   if(!blob) return;
   const a=document.createElement('a');
   const url=URL.createObjectURL(blob);
-  a.download='zynq-7020.'+name;
+  a.download=(model.example??model.scenario)+'.'+name;
   a.href=url;
   a.click();
   setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -592,7 +642,7 @@ function download(blob,name) {
 $('save').onclick=()=>download(new Blob([JSON.stringify(layoutJSON(model),null,2)],{type:'application/json'}),'json');
 $('snapshot').onclick=()=>canvas.toBlob(blob=>download(blob,'png'));
 document.addEventListener('keydown',e=>{
-  if ($('about').open || $('outline').open || drag || ['INPUT','SELECT'].includes(e.target.tagName)) return;
+  if (document.querySelector('dialog[open]') || drag || ['INPUT','SELECT'].includes(e.target.tagName)) return;
   const key=e.key.toLowerCase();
   if ((e.metaKey||e.ctrlKey) && key==='z') {
     e.preventDefault();
@@ -632,5 +682,9 @@ for (const b of document.querySelectorAll('button[aria-label]')) {
   b.addEventListener('pointerleave',()=>$('tooltip').hidden=true);
 }
 
+setupCatalog(sources,openScenario,()=>run(true));
+const query=new URLSearchParams(location.search);
+const example=examples.find(e=>e.id===query.get('example'));
+const start=scenarios.find(s=>s.key===query.get('scenario'));
+openScenario(example?.scenario??start?.key??'zynq',example,false);
 new ResizeObserver(redraw).observe(canvas);
-update();

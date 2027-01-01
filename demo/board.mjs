@@ -1,5 +1,6 @@
 // Model coordinates are millimetres from the upper left, clockwise on screen.
-export const colors = ['#b8fa6b', '#41dfc9', '#5fbcff', '#bc99ff', '#ffbb58', '#ff7c64', '#ff82c4'];
+export const colors = ['#b8fa6b', '#41dfc9', '#5fbcff', '#bc99ff', '#ffbb58', '#ff7c64', '#ff82c4',
+                       '#f8e875', '#ff9e52', '#85e1ff', '#ff81af'];
 export const layerColors = ['#ff796e', '#69baff'];
 export const viaColor = '#ffdb87';
 // One 3W channel per signal, using the Zynq board's 0.14 mm trace width.
@@ -240,8 +241,9 @@ export function layoutJSON(model) {
   const {width, height, stackup, chips, groups, routes} = model;
   const pins = pinMap(model);
   return {
-    format:'ddr-router-demo-1', stackup, board_mm:[width,height],
-    scope:'Three ICs only. Top-left origin, clockwise display angles. Preview without KiCad or SI checks.',
+    format:'ddr-router-demo-1', scenario:model.scenario, example:model.example ?? null,
+    stackup, board_mm:[width,height],
+    scope:'IC paths only. Top-left origin, clockwise display angles. Preview without KiCad or SI checks.',
     chips:chips.map(({ref,part,x,y,q}) => ({ref,part,at_mm:[x,y],rotation_deg:((4-q)%4)*90})),
     groups:groups.map(({key,nets,path,width,layer,shared,differential}) => ({
       key,nets,path,width,layer,shared,differential,

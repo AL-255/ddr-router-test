@@ -13,7 +13,15 @@
 <body>
   <header>
     <h1><i data-icon="CircuitBoard"></i>DDR Router</h1>
-    <div class="project"><span>Zynq-7020</span><span class="memory">DDR3L x32</span></div>
+    <div class="project">
+      <label for="scenario">Scenario</label>
+      <div class="choose">
+        <select id="scenario" aria-label="Scenario"></select>
+        <i data-icon="ChevronDown"></i>
+      </div>
+      <span class="memory" id="memory"></span>
+      <button id="examples" aria-label="Open examples" data-icon="FolderOpen"><span>Examples</span></button>
+    </div>
     <div class="spacer"></div>
     <button id="undo" aria-label="Undo" data-icon="Undo2" disabled></button>
     <button id="redo" aria-label="Redo" data-icon="Redo2" disabled></button>
@@ -50,13 +58,19 @@
           <span id="colorLabel">By group</span>
           <span id="legend" hidden><span id="front">F.Cu</span><span id="back">B.Cu</span><span id="via">Via</span></span>
         </button>
-        <span class="stackup">4L · JLC04161H-3313</span>
+        <span class="stackup" id="stackup"></span>
         <span class="spacer"></span>
         <span id="coordinates"></span>
         <button id="dimensions" aria-label="Edit board outline" data-icon="PencilRuler"><span id="boardSize"></span></button>
       </div>
     </section>
     <aside>
+      <div id="exampleRow" hidden>
+        <button id="compare" aria-label="Compare benchmark results">
+          <span id="exampleName"></span><span id="exampleStatus"></span><i data-icon="ChevronDown"></i>
+        </button>
+        <button id="reloadExample" data-icon="RotateCcw" aria-label="Reload example"></button>
+      </div>
       <div id="signals">
         <div class="section-title">
           <h2>Signal groups</h2>
@@ -108,6 +122,20 @@
       </div>
     </aside>
   </main>
+  <dialog id="catalog" aria-labelledby="catalogTitle">
+    <div class="section-title"><h2 id="catalogTitle">Examples</h2><button id="closeCatalog" data-icon="X" aria-label="Close examples"></button></div>
+    <div id="exampleList"></div>
+  </dialog>
+  <dialog id="report" aria-labelledby="reportTitle">
+    <div class="section-title"><h2 id="reportTitle">Benchmark</h2><button id="closeReport" data-icon="X" aria-label="Close benchmark"></button></div>
+    <div id="compareState"></div>
+    <table>
+      <thead><tr><th>Measurement</th><th>Reference</th><th>This run</th></tr></thead>
+      <tbody id="metrics"></tbody>
+    </table>
+    <p>Browser preview · IC paths only. Elapsed time varies by device. Timing checks use trace lengths.</p>
+    <button id="runExample" data-icon="Zap">Route All</button>
+  </dialog>
   <dialog id="outline" aria-labelledby="outlineTitle">
     <form id="outlineForm">
       <div class="section-title"><h2 id="outlineTitle">Board outline</h2><button type="button" id="closeOutline" data-icon="X" aria-label="Close"></button></div>
@@ -124,12 +152,12 @@
   <dialog id="about">
     <div class="section-title"><h2>Routing preview</h2><button id="closeInfo" data-icon="X" aria-label="Close"></button></div>
     <dl>
-      <dt>Controller</dt><dd>XC7Z020-CLG400</dd>
-      <dt>Memory</dt><dd>2 × MT41K256M16TW</dd>
-      <dt>Stackup</dt><dd>JLC04161H-3313</dd>
+      <dt>Controller</dt><dd id="aboutController"></dd>
+      <dt>Memory</dt><dd id="aboutMemory"></dd>
+      <dt>Stackup</dt><dd id="aboutStack"></dd>
       <dt>Signal layers</dt><dd>F.Cu and B.Cu</dd>
       <dt>Grid</dt><dd>0.1 mm</dd>
-      <dt>Scope</dt><dd>71 IC nets, 98 paths</dd>
+      <dt>Scope</dt><dd id="aboutScope"></dd>
     </dl>
     <p>These are preview paths between IC pads. Terminations, power routing, electrical signoff and KiCad DRC are outside this preview.</p>
     <a href="https://github.com/AL-255/ddr-router-test" target="_blank" rel="noopener">Project on GitHub</a>

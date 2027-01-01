@@ -175,7 +175,7 @@ function drawChip(ctx,c,nets,ui,s) {
 }
 
 function chipLabel(ctx,c,s,ui) {
-  const label= c.ref==='U1' ? 'XC7Z020' : 'DDR3L';
+  const label= c.ref==='U1' ? c.part.split('-')[0] : 'DDR3L';
   const fs=Math.max(.76,Math.min(1.22,14/s));
   const lx=c.x, ly=c.y;
   const tagW=(label.length+3)*.59*fs + .84;

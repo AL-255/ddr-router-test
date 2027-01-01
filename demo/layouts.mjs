@@ -1,4 +1,4 @@
-// Approximate reproductions of the two linked-lane cases reported in the editor.
+// Editable reproductions of the two linked-lane guides reported in the editor.
 export const layouts = [{"name":"winding","width":72.5,"height":55.9,"positions":[["U1",10,17.7],["U2",62.2,8.2],["U3",62.2,26.6]],
     "path":[[19.2,18.6],[20.6,17.9],[22.8,17.4],[24.6,17.4],[27,18.1],[27.8,19],[29,21.1],[29.7,27.9],[30.2,28.6],[31,29.1],[34.3,28.8],[35,28],[35.8,26.8],[36.3,15.7],[38,7.6],[39,7],[40.6,7.3],[42.8,9.8],[44.3,14.5],[45.6,16.5],[57.1,17.6]]},
   {"name":"tall","width":126.6,"height":140.6,"positions":[["U1",10,124.1],["U2",116.2,113.3],["U3",116.2,131.7]],

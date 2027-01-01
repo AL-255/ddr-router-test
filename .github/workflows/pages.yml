@@ -30,6 +30,7 @@ jobs:
           version: '4.0.21'
       - run: node demo/build.mjs
       - run: node --test demo/tests/editor.test.mjs
+      - run: node demo/benchmark.mjs
       - uses: actions/upload-pages-artifact@v3
         with:
           path: demo/dist

@@ -8,10 +8,37 @@ import { frame, viewport } from '../render.mjs';
 import { conflict } from '../clearance.mjs';
 import { stats } from '../lengths.mjs';
 import factory from '../dist/router.mjs';
-import { layouts } from './layouts.mjs';
+import { layouts } from '../layouts.mjs';
+import { examples, inputs, loadExample, reproduces, totals } from '../scenarios.mjs';
+import { reference } from '../reference.mjs';
 
 const data=JSON.parse(readFileSync(new URL('../zynq.json',import.meta.url)));
 const initial=()=>initialBoard(data);
+
+test('Kintex exports an independent four-memory scenario with editable guides',async()=>{
+  const source=JSON.parse(readFileSync(new URL('../kintex.json',import.meta.url)));
+  const example=examples.find(e=>e.id==='clock');
+  const model=loadExample(source,example);
+  const pins=pinMap(model);
+  assert.equal(Object.keys(pins).length,115);
+  assert.equal(Object.values(pins).reduce((n,p)=>n+p.length-1,0),196);
+  assert.equal(model.groups.length,11);
+  assert.equal(new Set(model.groups.map(g=>g.color)).size,11);
+  assert.equal(layoutJSON(model).scenario,'kintex');
+  assert.equal(layoutJSON(model).example,'clock');
+  const before=inputs(model);
+  const result=await solveAll(model,factory);
+  assert.equal(result.completed,1);
+  const r=result.routes.clock;
+  assert.equal(r.sinks,8);
+  assert.equal(r.timing[0].pairOK,true);
+  assert.ok(r.timing[0].coupledPct>=90);
+  assert.ok(reproduces(reference.clock,totals(result.routes,result.seconds)));
+  assert.equal(inputs(model),before);
+  model.groups.at(-1).path[0].x+=1;
+  assert.notEqual(inputs(model),before);
+  assert.equal(inputs(loadExample(source,example)),before);
+});
 
 test('initial guides are empty and the 3W slider accounts for every selected net',()=>{
   const model=initial();

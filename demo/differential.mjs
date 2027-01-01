@@ -24,11 +24,13 @@ function signalSegments(paths,name) {
 
 function portals(p,n,sign) {
   const a=[p.x,p.y],b=[n.x,n.y],v=delta(a,b);
-  if (Math.abs(mag(v)-.8)>.01 || Math.abs(v[0]*v[1])>.0001) return [];
+  const pitch=round(mag(v));
+  if (pitch<.7 || pitch>1.2 || Math.abs(v[0]*v[1])>.0001) return [];
   const d=[sign*Math.sign(v[1]),-sign*Math.sign(v[0])];
-  return [[.4,.4],[.4,-.4],[-.4,.4],[-.4,-.4]].map(off=>{
+  const h=pitch/2;
+  return [[h,h],[h,-h],[-h,h],[-h,-h]].map(off=>{
     const vias=[shift(a,off,1),shift(b,off,1)];
-    return {d,vias,c:center(...vias),pads:[a,b]};
+    return {d,vias,c:center(...vias),pads:[a,b],flare:.35+h-.15};
   });
 }
 
@@ -46,7 +48,7 @@ function collapse(pts) {
   return result;
 }
 
-function corners(a,b,stops) {
+function corners(a,b,stops,allowReturn=false) {
   const [x,y]=shift(a.c,a.d,1.35),[u,v]=shift(b.c,b.d,-1.35);
   const start=[x,y],finish=[u,v];
   const turns=(l,r)=>[[l[0],r[1]],[r[0],l[1]]];
@@ -59,6 +61,12 @@ function corners(a,b,stops) {
     for (const t of [.5,.25,.75]) {
       const m=x+(u-x)*t,k=y+(v-y)*t;
       choices.push([[m,y],[m,v]],[[x,k],[u,k]]);
+    }
+  }
+  if (allowReturn && !stops.length && dot(a.d,b.d)>0 && dot(delta(finish,start),a.d)<0) {
+    for (const t of [.5,.25,.75]) {
+      const m=x+(u-x)*t,k=y+(v-y)*t;
+      choices.push(a.d[0] ? [start,[x,k],[u,k],finish] : [start,[m,y],[m,v],finish]);
     }
   }
   const out=[];
@@ -77,14 +85,14 @@ function corners(a,b,stops) {
 
 function offsetRail(path,a,b,index,sign) {
   const offset=(index ? -1 : 1)*sign*.15;
-  const points=[a.vias[index],shift(a.vias[index],a.d,.35),shift(shift(a.c,a.d,.60),norm(a.d),offset)];
+  const points=[a.vias[index],shift(a.vias[index],a.d,.35),shift(shift(a.c,a.d,a.flare),norm(a.d),offset)];
   for (let i=1;i<path.length-1;i++) {
     const u=unit(delta(path[i],path[i-1])),v=unit(delta(path[i+1],path[i]));
     const p=shift(shift(path[i],norm(u),offset),norm(v),offset);
     const bevel=.45-(2-Math.SQRT2)*offset*dot(norm(u),v);
     points.push(shift(p,u,-bevel),shift(p,v,bevel));
   }
-  points.push(shift(shift(b.c,b.d,-.60),norm(b.d),offset),shift(b.vias[index],b.d,-.35),b.vias[index]);
+  points.push(shift(shift(b.c,b.d,-b.flare),norm(b.d),offset),shift(b.vias[index],b.d,-.35),b.vias[index]);
   return points.map(p=>at(p));
 }
 
@@ -103,6 +111,53 @@ function selfCross(paths) {
   return false;
 }
 
+// Bound the number of candidate chains per receiver. Each state retains
+// its accumulated skew so a local correction also matches the full path.
+function chainPair(board,group,names,positive,negative,stops) {
+  const ids=positive.slice(1).map((_,i)=>i+1);
+  const tails=portal=>names.map((net,i)=>({
+    net,points:[at(portal.pads[i],0),at(portal.vias[i],0),at(portal.vias[i])],
+  }));
+  let best=null;
+  for (const sign of [1,-1]) {
+    const choices=positive.map((p,i)=>portals(p,negative[i],sign)
+      .filter(q=>!conflict(board,group,tails(q))));
+    for (const order of [ids,ids.slice().reverse()]) {
+      let states=choices[0].map(portal=>({portal,paths:tails(portal),skew:0,cost:0}));
+      for (const [j,id] of order.entries()) {
+        const next=[];
+        for (const old of states) for (const portal of choices[id]) {
+          const ends=[...old.paths,...tails(portal)];
+          for (const line of corners(old.portal,portal,j ? [] : stops,true)) {
+            const rails=names.map((net,i)=>({net,points:offsetRail(line,old.portal,portal,i,sign)}));
+            let skew=old.skew+wireLength(rails[0].points)-wireLength(rails[1].points);
+            const i=skew<0?0:1;
+            if (Math.abs(skew)>.08) {
+              const gain=lengthen(board,group,[...rails,...ends],names[i],Math.abs(skew),.035,rails[i]);
+              skew+=i ? -gain : gain;
+            }
+            if (Math.abs(skew)>board.limits.pair_mm) continue;
+            const paths=ends.concat(rails);
+            if (selfCross(paths) || conflict(board,group,paths)) continue;
+            const cost=old.cost+wireLength(rails[0].points)+wireLength(rails[1].points);
+            next.push({portal,paths,skew,cost});
+          }
+        }
+        if (!next.length) {states=[];break;}
+        next.sort((a,b)=>a.cost-b.cost);
+        states=next.filter((v,i)=>next.findIndex(u=>u.portal===v.portal)===i);
+      }
+      for (const {paths,cost} of states) {
+        const percent=coupling(paths,...names);
+        if (percent<board.limits.min_coupled_pct) continue;
+        const score=cost-.1*percent;
+        if (!best || score<best.score) best={paths,score,percent};
+      }
+    }
+  }
+  return best;
+}
+
 export function differentialPair(model,group,extra=[]) {
   const names=['_P','_N'].map(s=>group.nets.find(n=>n.endsWith(s)));
   if (!names.every(Boolean)) return null;
@@ -113,6 +168,7 @@ export function differentialPair(model,group,extra=[]) {
     spine(path,.6).map(p=>[p.x/10,p.y/10]);
   const orders=positive.length===3 ? [[0,1,2],[0,2,1]] : [[0,1]];
   const board=extra.length ? {...model,routes:{...model.routes,paired:{paths:extra}}} : model;
+  if (positive.length>3) return chainPair(board,group,names,positive,negative,stops);
   let best=null;
   for (const sign of [1,-1]) {
     const choices=positive.map((p,i)=>portals(p,negative[i],sign));
