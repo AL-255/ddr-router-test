@@ -132,6 +132,7 @@ struct Net {
     int guide_radius = 0;
     vector<int> gate_layers;
     bool has_corridor = false;
+    int corridor_cache = -1;
     inline bool pair() const { return is_pair != 0; }
     inline bool data() const { return is_data != 0; }
 };
@@ -694,7 +695,7 @@ struct RouteWorker {
     vector<int> targets;
     vector<int> target_base_vias;
     vector<int> self_soft_pen;
-    vector<int> shared_corridor_cost;
+    vector<vector<int>> corridor_costs;
     int self_soft_id = 0;
     bool post_converge_soft_fwd = false;
     vector<Net> nets;
@@ -718,17 +719,28 @@ struct RouteWorker {
         targets.assign(size_t(LN), 0);
         target_base_vias.assign(size_t(LN), 0);
         self_soft_pen.assign(size_t(LN), 0);
-        // A guided bundle often has dozens of identical overlapping boxes
-        // on every signal. Evaluate their minimum just once per visited cell.
-        if (!nets.empty() && nets.front().corridors.size() > 1) {
-            const auto& first = nets.front().corridors;
-            auto same = [](const RectBox& a, const RectBox& b) {
-                return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1 &&
-                       a.layer_pref == b.layer_pref && a.penalty == b.penalty;
-            };
-            if (all_of(nets.begin(), nets.end(), [&](const Net& s) {
-                    return equal(first.begin(), first.end(), s.corridors.begin(), s.corridors.end(), same);
-                })) shared_corridor_cost.assign(size_t(LN), -1);
+        // Each bundle can reuse its distance field during rip-up. Bound
+        // total storage per worker even if every signal has its own guide.
+        auto same = [](const RectBox& a, const RectBox& b) {
+            return a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1 &&
+                   a.layer_pref == b.layer_pref && a.penalty == b.penalty;
+        };
+        for (size_t i=0; i<nets.size(); ++i) {
+            auto& net=nets[i];
+            net.corridor_cache=-1;
+            const auto& boxes=net.corridors;
+            if (boxes.size()<2) continue;
+            for (size_t j=0;j<i;++j) {
+                const auto& other=nets[j].corridors;
+                if (equal(boxes.begin(),boxes.end(),other.begin(),other.end(),same)) {
+                    net.corridor_cache=nets[j].corridor_cache;
+                    break;
+                }
+            }
+            if (net.corridor_cache<0 && size_t(LN)*(corridor_costs.size()+1)<=8*1024*1024) {
+                net.corridor_cache=int(corridor_costs.size());
+                corridor_costs.emplace_back(size_t(LN),-1);
+            }
         }
     }
 
@@ -895,8 +907,8 @@ struct RouteWorker {
     inline int corridor_penalty_for(const Net &net, int x, int y, int z) {
         if (!net.has_corridor) return 0;
         const int cell = idx(x, y, z);
-        if (!shared_corridor_cost.empty() && shared_corridor_cost[cell] >= 0)
-            return shared_corridor_cost[cell];
+        int* cache = net.corridor_cache<0 ? nullptr : corridor_costs[net.corridor_cache].data();
+        if (cache && cache[cell]>=0) return cache[cell];
         int best = INF_COST;
         for (const auto &cb : net.corridors) {
             int lp = (cb.layer_pref >= 0 && cb.layer_pref != z) ? (cb.penalty / 2) : 0;
@@ -912,7 +924,7 @@ struct RouteWorker {
             }
         }
         best = best == INF_COST ? 0 : best;
-        if (!shared_corridor_cost.empty()) shared_corridor_cost[cell] = best;
+        if (cache) cache[cell] = best;
         return best;
     }
 

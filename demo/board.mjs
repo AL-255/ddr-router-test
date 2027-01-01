@@ -11,6 +11,25 @@ export const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 export const snap = v => Math.round(v * 10) / 10;
 export const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
+// Parametric clipping keeps long diagonals and point obstacles on their
+// original centerlines. Both the renderer and solver use bounded windows.
+export function clipLine(x,y,u,v,[left,top,right,bottom]) {
+  if (Math.max(x,u)<left || Math.min(x,u)>right ||
+      Math.max(y,v)<top || Math.min(y,v)>bottom) return null;
+  let lo=0,hi=1;
+  const dx=u-x,dy=v-y;
+  if (dx) {
+    lo=Math.max(lo,((dx>0 ? left : right)-x)/dx);
+    hi=Math.min(hi,((dx>0 ? right : left)-x)/dx);
+  }
+  if (dy) {
+    lo=Math.max(lo,((dy>0 ? top : bottom)-y)/dy);
+    hi=Math.min(hi,((dy>0 ? bottom : top)-y)/dy);
+  }
+  return lo>hi ? null : [lo ? x+lo*dx : x,lo ? y+lo*dy : y,
+                          hi<1 ? x+hi*dx : u,hi<1 ? y+hi*dy : v];
+}
+
 export function size(c) {
   return c.q % 2 ? [c.h, c.w] : [c.w, c.h];
 }

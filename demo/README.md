@@ -9,10 +9,15 @@
 - Use Select or a modifier click to select multiple groups. Share guide links their path, width and layer preferences. Unlink keeps the individual guide copies. A linked bundle negotiates its wires together.
 - Guide width ranges from one 3W pitch per signal to 50 mm. The Zynq trace width is 0.14 mm. Width is the preferred corridor size, not an electrical spacing guarantee.
 - Route All includes every group with a drawn guide. Other routed copper stays in place. The action can be cancelled or undone as a batch.
-- Click the dimensions to resize or fit the board. Dragging outside the outline also expands it. Use the layer control in the status bar to color routed copper by layer. Straight hints have no assigned layer.
+- Click the dimensions to resize or fit the board. Dragging outside the outline also expands it. A large resize keeps the layout in view. Use Fit layout (`F`) to frame the components, guides and copper, or the zoom readout (`Shift+F`) to see the entire outline. Neither changes the board size.
+- Use the layer control in the status bar to color routed copper by layer. Straight hints have no assigned layer.
 - Export produces a JSON layout or a PNG of the current view. Coordinates are in millimetres relative to the upper-left corner. Front and back use indices 0 and 1.
 
 ## Measurements
+
+Routing uses the active packages and guides to choose search windows. Long bundles can use separate endpoint searches joined by parallel tracks. The grid solver removes empty coordinate spans, restores straight runs, then checks the result against the original pads and copper. Guide coverage uses the original width and coordinates. Route All negotiates independent guides together where possible and reports partial coverage.
+
+The editor keeps its canvas the size of the viewport, clips long strokes and draws relative to the visible area. Empty space outside the search windows does not increase grid size. Moving chips, adding turns, or placing obstacles inside those windows can change routing time. Coordinates use JavaScript numbers with a 0.1 mm placement grid. Very large coordinates eventually lose precision.
 
 The preview checks connectivity, compares the lengths of DQ and DM to their own mean DQS length, checks pair skew at each receiver, and reports via-count and maximum-length issues. Enforce differential builds coupled rails for the clock by default and is optional for DQS. Parallel coverage is measured by projected same-layer overlap between rails separated by 0.235 to 0.365 mm.
 

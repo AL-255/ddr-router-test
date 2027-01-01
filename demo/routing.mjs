@@ -5,7 +5,7 @@ import { localBoard } from './compact.mjs';
 import { terminalRegion, terminalSpec } from './terminals.mjs';
 import { conflict } from './clearance.mjs';
 import { checkLengths, stats } from './lengths.mjs';
-import { tuneBank } from './bank.mjs';
+import { tuneBank, tuneSpan } from './bank.mjs';
 import { differentialPair } from './differential.mjs';
 import { tuneBytes } from './tune.mjs';
 
@@ -71,6 +71,14 @@ export function boardSpec(model, group, options={}) {
       lines.push(['guide_path',id,grid(options.radius ?? group.width/2),group.layer,gates.length,
         ...gates.flatMap(p=>[grid(clamp(p.x,.5,model.width-.5)),grid(clamp(p.y,.5,model.height-.5))])]);
     }
+    if (options.batch && !options.soft) {
+      const individual=options.batch.find(g=>g.nets.includes(name));
+      if (individual.path.length>1) {
+        const gates=checkpoints(individual,pins);
+        lines.push(['guide_path',id,grid(individual.width/2),individual.layer,gates.length,
+          ...gates.flatMap(p=>[grid(p.x),grid(p.y)])]);
+      }
+    }
     if ((!group.path.length || options.soft) && endpoints.length>2) {
       const [,a,b]=endpoints;
       lines.push(['hub',name,grid((a.x+b.x)/2),grid((a.y+b.y)/2),0]);
@@ -80,6 +88,12 @@ export function boardSpec(model, group, options={}) {
     }
     for (const box of boxes) {
       lines.push(['corridor',name,...box.map(grid),group.layer,guidePenalty(group)]);
+    }
+  }
+  for (const g of options.batch ?? []) {
+    const boxes=corridors(g,pins);
+    for (const n of g.nets) {
+      for (const box of boxes) lines.push(['corridor',n,...box.map(grid),g.layer,options.penalty]);
     }
   }
   return lines.map(row => row.join(' ')).join('\n')+'\n';
@@ -326,8 +340,16 @@ async function solveCore(source,key,factory,progress=()=>{}) {
     const raw=await runNative(model,g,option,factory);
     if (!raw) continue;
     let paths=restore(raw);
-    if (compressed && conflict(source,original,paths)) continue;
-    if (original.kind==='byte') paths=tuneBytes(source,original,paths);
+    if (conflict(source,original,paths)) continue;
+    if (original.kind==='byte') {
+      paths=tuneBytes(source,original,paths);
+      if (compressed && checkLengths(source,original,paths).some(t=>!t.matchedLengths)) {
+        const guide=guideStats(source,original,paths);
+        paths=tuneSpan(source,original,paths,candidate=>
+          checkLengths(source,original,candidate).every(t=>t.matchedLengths) &&
+          (!guide || guideStats(source,original,candidate).hits>=guide.hits));
+      }
+    }
     const metrics=measure(source,original,paths);
     if (metrics.nets!==original.nets.length) continue;
     const guide=guideStats(source,original,paths);
@@ -335,8 +357,8 @@ async function solveCore(source,key,factory,progress=()=>{}) {
     if (option.direct) notes.push('Guide bypassed');
     else if (option.soft) notes.push('Guide partially followed');
     else if (guide) {
-      const used=Math.max(g.width,2*guide.maxOffset);
-      if (used>original.width+.01) notes.push('Guide widened to '+used.toFixed(1)+' mm');
+      if (g.width>original.width+.01) notes.push('Guide widened to '+g.width.toFixed(1)+' mm');
+      if (guide.hits<guide.total) notes.push((100*guide.hits/guide.total).toFixed(1)+'% of checkpoints in guide');
     }
     if (option.flex && g.kind==='byte' && metrics.vias!==g.nets.length*model.action.exact_data_vias)
       notes.push('Unequal via budget');
@@ -348,6 +370,63 @@ async function solveCore(source,key,factory,progress=()=>{}) {
           message:'No clear path around existing copper'};
 }
 
+// Different guides compete for the same escape channels. Negotiate their
+// copper together and keep the per-net corridor costs separate. Explicit
+// bends remain ordered checkpoints in a multi-guide search.
+async function solveJoint(source,bundles,factory,progress) {
+  const started=performance.now();
+  const groups=[...bundles.values()].flat();
+  const keys=groups.map(g=>g.key);
+  const group=bundleGroup(groups);
+  const work=structuredClone(source);
+  const fixed=[];
+  for (const key of keys) delete work.routes[key];
+  for (const g of groups.filter(g=>g.differential)) {
+    const pair=differentialPair(work,g,fixed);
+    if (!pair) return null;
+    fixed.push(...pair.paths);
+  }
+  const used=new Set(fixed.map(p=>p.net));
+  if (fixed.length) work.routes.paired={paths:fixed};
+  const {model,restore}=localBoard(work,keys);
+  const batch=[];
+  for (const list of bundles.values()) {
+    const subset=list.map(g=>model.groups.find(x=>x.key===g.key));
+    const guide=bundleGroup(subset);
+    const nets=guide.nets.filter(n=>!used.has(n));
+    if (nets.length) batch.push({...guide,nets});
+  }
+  const combined={...group,path:[],layer:-1,nets:group.nets.filter(n=>!used.has(n))};
+  const settings=[{weightPct:165,penalty:4,iters:52},{weightPct:145,penalty:3,iters:52,seed:7,exact:0}];
+  for (const [i,option] of settings.entries()) {
+    progress('Routing '+groups.length+' groups together');
+    let paths=fixed;
+    if (combined.nets.length) {
+      const raw=await runNative(model,combined,{...option,batch,soft:!!i},factory);
+      if (!raw) continue;
+      paths=paths.concat(restore(raw));
+    }
+    const issue=conflict(source,group,paths);
+    if (issue) continue;
+    progress('Checking all signal groups');
+    paths=tuneBytes(source,group,paths);
+    const results={};
+    for (const g of groups) {
+      const part=paths.filter(p=>g.nets.includes(p.net));
+      const metrics=measure(source,g,part);
+      if (metrics.nets!==g.nets.length || metrics.timing.some(t=>t.enforced &&
+        (!t.pairOK || t.coupledPct<source.limits.min_coupled_pct))) break;
+      const guide=guideStats(source,g,part);
+      const adjustment=guide && guide.hits<guide.total ?
+        (100*guide.hits/guide.total).toFixed(1)+'% of checkpoints in guide' : '';
+      results[g.key]={...metrics,ok:true,paths:part,guide,adjustment,
+        members:keys,algorithm:'joint',tries:i+1,seconds:(performance.now()-started)/1000};
+    }
+    if (Object.keys(results).length===keys.length) return results;
+  }
+  return null;
+}
+
 export async function solveAll(source,factory,progress=()=>{},keys=null) {
   const started=performance.now();
   const model=structuredClone(source);
@@ -357,6 +436,14 @@ export async function solveAll(source,factory,progress=()=>{},keys=null) {
     const id=g.shared || g.key;
     if (!bundles.has(id)) bundles.set(id,[]);
     bundles.get(id).push(g);
+  }
+  if (bundles.size>1) {
+    const joint=await solveJoint(model,bundles,factory,progress);
+    if (joint) {
+      Object.assign(model.routes,joint);
+      return {routes:model.routes,completed:selected.length,total:selected.length,failed:[],
+              seconds:(performance.now()-started)/1000};
+    }
   }
   const failed=[];
   let i=0;

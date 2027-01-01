@@ -1,6 +1,6 @@
-import { initialBoard, layoutJSON, bounds, clamp, distance, snap, place, project, simplify,
+import { initialBoard, layoutJSON, bounds, clamp, distance, snap, place, project, simplify, occupied,
          resizeBoard, layerColors, viaColor, shareGuide, sharedKeys, minimumWidth } from './board.mjs';
-import { paint, hitWire } from './render.mjs';
+import { frame as boardFrame, paint, hitWire } from './render.mjs';
 
 const $ = id => document.getElementById(id);
 const canvas = $('board');
@@ -41,7 +41,18 @@ const dataCount=model.groups.reduce((n,g)=>n+g.nets.length,0);
 const redraw=()=>{frame=paint(canvas,model,view,ui);};
 const maxZoom=()=>Math.max(5,Math.max(model.width,model.height)/10);
 const resetView=()=>Object.assign(view,{x:0,y:0,zoom:1});
-const expand=()=>{if (resizeBoard(model)) resetView();};
+function fitLayout(force=false) {
+  const [l,t,r,b]=occupied(model);
+  const w=canvas.clientWidth,h=canvas.clientHeight;
+  const base=boardFrame(model,{zoom:1,x:0,y:0},w,h).s;
+  const scale=boardFrame({width:r-l+5,height:b-t+5},{zoom:1,x:0,y:0},w,h).s;
+  resetView();
+  if (!force && scale<4*base) return;
+  view.zoom=clamp(scale/base,1,maxZoom());
+  view.x=(model.width-l-r)*.5*base*view.zoom;
+  view.y=(model.height-t-b)*.5*base*view.zoom;
+}
+const expand=()=>{if (resizeBoard(model)) fitLayout();};
 
 function update() {
   const g=active(), c=chip();
@@ -56,7 +67,9 @@ function update() {
   $('left').disabled=$('right').disabled=!c;
   $('undo').disabled=!history.length;
   $('redo').disabled=!future.length;
-  $('scale').textContent=Math.round(view.zoom*100)+'%';
+  const percent=Math.round(view.zoom*100);
+  $('scale').textContent=percent<10000 ? percent+'%' : view.zoom.toExponential(0).replace('+','')+'×';
+  $('scale').title=percent+'%';
   $('minus').disabled=view.zoom<=.05;
   $('plus').disabled=view.zoom>=maxZoom();
   $('boardSize').textContent=model.width+' × '+model.height+' mm';
@@ -170,8 +183,9 @@ function restore(from,to) {
   stop();
   to.push(record());
   const before=from.pop();
-  if (model.width!==before.model.width || model.height!==before.model.height) resetView();
+  const resized=model.width!==before.model.width || model.height!==before.model.height;
   model=before.model;
+  if (resized) fitLayout();
   ui.component=before.component;
   ui.selected=before.selected;
   ui.keys=before.keys;
@@ -296,7 +310,7 @@ canvas.addEventListener('mousedown',e=>{
 
 function loc(e) {
   const r=canvas.getBoundingClientRect();
-  return {x:(e.clientX-r.left-frame.left)/frame.s,y:(e.clientY-r.top-frame.top)/frame.s};
+  return {x:frame.x+(e.clientX-r.left-frame.tx)/frame.s,y:frame.y+(e.clientY-r.top-frame.ty)/frame.s};
 }
 
 function hit(point, e) {
@@ -468,11 +482,11 @@ canvas.oncontextmenu=e=>{
     syncGuide();
   });
 };
-function zoom(mult,p={x:model.width/2,y:model.height/2}) {
+function zoom(mult,p=null) {
   const z=clamp(view.zoom*mult,.05,maxZoom());
   const d=frame.s*(z/view.zoom-1);
-  view.x+=(model.width/2-p.x)*d;
-  view.y+=(model.height/2-p.y)*d;
+  view.x+=(p ? model.width/2-p.x : view.x/frame.s)*d;
+  view.y+=(p ? model.height/2-p.y : view.y/frame.s)*d;
   view.zoom=z;
   update();
 }
@@ -484,7 +498,8 @@ function fit() {resetView();update();}
 
 $('plus').onclick=()=>zoom(1.25);
 $('minus').onclick=()=>zoom(1/1.25);
-$('fit').onclick=$('scale').onclick=fit;
+$('fit').onclick=()=>{fitLayout(true);update();};
+$('scale').onclick=fit;
 $('undo').onclick=()=>restore(history,future);
 $('redo').onclick=()=>restore(future,history);
 $('reset').onclick=()=>{
@@ -514,7 +529,8 @@ $('outlineForm').onsubmit=e=>{
   }
   change(()=>resizeBoard(model,{width,height}));
   $('outline').close();
-  fit();
+  fitLayout();
+  update();
   if (width!==model.width || height!==model.height) toast('Outline expanded to fit contents');
 };
 $('ripup').onclick=()=>change(()=>{for (const key of ui.keys) delete model.routes[key];});
@@ -585,7 +601,7 @@ document.addEventListener('keydown',e=>{
   } else if (e.metaKey||e.ctrlKey||e.altKey) return;
   else if (key==='escape') {stop();menu(false);ui.component=null;setTool('select');}
   else if (key==='r') rotate(e.shiftKey?-1:1);
-  else if (key==='f') fit();
+  else if (key==='f') {if (e.shiftKey) fit();else $('fit').click();}
   else if (key==='d') setTool('draw');
   else if (key==='v') setTool('select');
   else if (key==='h') setTool('pan');

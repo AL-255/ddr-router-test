@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { bundleGroup, initialBoard, layoutJSON, minimumWidth, place, resizeBoard,
-  shareGuide, sharedKeys, pinMap } from '../board.mjs';
-import { localBoard, measure, solve, solveAll } from '../routing.mjs';
+import { bundleGroup, clipLine, initialBoard, layoutJSON, minimumWidth, place, resizeBoard,
+  shareGuide, sharedKeys, pinMap, translate } from '../board.mjs';
+import { boardSpec, localBoard, measure, solve, solveAll } from '../routing.mjs';
+import { frame, viewport } from '../render.mjs';
 import { conflict } from '../clearance.mjs';
 import { stats } from '../lengths.mjs';
 import factory from '../dist/router.mjs';
@@ -67,6 +68,62 @@ test('canvas and unrelated chip coordinates do not inflate the search',async()=>
   }
 });
 
+test('translating an entire guided layout preserves the solver input and visible geometry',()=>{
+  let baseline;
+  for (const size of [200,10000,1e7,1e10]) {
+    const model=initial(),d=size/2;
+    model.width=model.height=size;
+    model.groups[0].path=[{x:26,y:24},{x:28,y:25}];
+    translate(model,d,d);
+    const {model:crop}=localBoard(model,['byte0']);
+    const input=boardSpec(crop,crop.groups[0]);
+    baseline??=input;
+    assert.equal(input,baseline);
+    const view={x:-25*16,y:-18*16,zoom:1};
+    view.zoom=16/frame(model,view,1094,804).s;
+    const v=viewport(model,view,1094,804);
+    assert.deepEqual([v.x-d,v.y-d,v.tx,v.ty],[25,17,547,402]);
+    assert.ok(v.line(0,d+17,size,d+17).every(n=>Math.abs(n)<36));
+    assert.equal(v.line(0,1,size,1),null);
+  }
+});
+
+test('clip distant copper without dropping a crossing or moving a via',()=>{
+  const box=[10,12,20,25];
+  assert.deepEqual(clipLine(-1e9,-1e9,1e9,1e9,box).map(x=>Math.round(x)),[12,12,20,20]);
+  assert.deepEqual(clipLine(19,14,19,14,box),[19,14,19,14]);
+  assert.equal(clipLine(0,20,20,0,box),null);
+  const model=initial();
+  model.width=model.height=1e10;
+  model.routes.remote={paths:[
+    {net:'outside',points:[[1e9,5,1],[1e9,20,1]]},
+    {net:'crossing',points:[[1e9,13,0],[0,13,0]]},
+  ]};
+  const {model:crop,dy}=localBoard(model,['byte0']);
+  assert.deepEqual(crop.routes.remote.paths,[
+    {net:'crossing',points:[[crop.width+1,13-dy,0],[0,13-dy,0]]},
+  ]);
+});
+
+test('a remote waypoint and a U-turn survive empty-space compression',async()=>{
+  const model=initial();
+  const g=model.groups[0];
+  model.width=model.height=10000000;
+  const y=model.height-20;
+  for (const path of [[{x:27,y}],[{x:22,y:29},{x:22,y},{x:32,y},{x:32,y:30}]]) {
+    g.path=path;
+    g.pinned=true;
+    const r=await solve(model,g.key,factory);
+    assert.equal(r.nets,11);
+    assert.equal(r.algorithm,'compact');
+    assert.ok(r.grids[0]<400000);
+    assert.equal(r.guide.hits,r.guide.total);
+    assert.equal(r.timing[0].matchedLengths,true);
+    assert.equal(r.timing[0].lengthOK,false);
+    assert.equal(conflict(model,g,r.paths),null);
+  }
+});
+
 test('the default clock and optional strobes are coupled through each receiver',async()=>{
   const model=initial();
   for (const g of model.groups.filter(g=>g.kind!=='bus')) {
@@ -79,6 +136,23 @@ test('the default clock and optional strobes are coupled through each receiver',
     assert.ok(r.timing[0].pairOK);
     assert.ok(r.timing[0].coupledPct>=model.limits.min_coupled_pct);
   }
+});
+
+test('Route All negotiates seven independent guides and keeps all 98 receivers',async()=>{
+  const model=initial();
+  const y=[27,22,13,8,18.5,16.2,14.9];
+  for (const [i,g] of model.groups.entries()) {
+    g.path=[{x:26,y:y[i]}];g.pinned=true;
+  }
+  const result=await solveAll(model,factory);
+  assert.equal(result.completed,7);
+  const paths=Object.values(result.routes).flatMap(r=>r.paths);
+  const all=bundleGroup(model.groups);
+  assert.equal(conflict(model,all,paths),null);
+  assert.equal(measure(model,all,paths).sinks,98);
+  assert.equal(result.routes.clock.algorithm,'joint');
+  assert.equal(result.routes.clock.timing[0].pairOK,true);
+  console.info('Independent guides',result.seconds.toFixed(2)+' s');
 });
 
 for (const layout of layouts) test('shared four-byte guide on the '+layout.name+' board',async()=>{

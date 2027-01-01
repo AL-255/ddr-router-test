@@ -68,7 +68,7 @@ function insertWave(bank,row,deficit) {
   // A tooth with four 45 degree chamfers adds 2H - (8-4sqrt(2))b.
   const bevel=.065, period=.68, height=row.pitch-.201;
   const maximum=2*height-cornerGain*bevel;
-  const count=Math.min(Math.floor((bank.hi-bank.lo)/period),Math.ceil(deficit/maximum));
+  const count=Math.min(128,Math.floor((bank.hi-bank.lo)/period),Math.ceil(deficit/maximum));
   if (count>0 && deficit>=.1 && height>=2*bevel) {
     const h=Math.max(2*bevel,Math.min(height,(deficit/count+cornerGain*bevel)/2));
     const lead=bank.lo+(bank.hi-bank.lo-count*period)/2;
@@ -82,6 +82,65 @@ function insertWave(bank,row,deficit) {
   out.push(point(finish-Math.abs(d),y),point(finish,t));
   const points=out.filter((p,i)=>!i || !same(p,out[i-1]));
   return a[axis]>b[axis] ? points.reverse() : points;
+}
+
+// A restored empty span can contain both legs of a loop, possibly on
+// different layers. Fan them out together, then tune each net only once.
+// The tuning window and tooth count are independent of the span length.
+export function tuneSpan(model,group,input,accept) {
+  const lanes=model.groups.filter(g=>(group.members ?? [group.key]).includes(g.key) && g.kind==='byte');
+  if (!lanes.length || lanes.some(g=>g.differential)) return input;
+  const segments=[];
+  for (const [index,path] of input.entries()) {
+    for (let i=1;i<path.points.length;i++) {
+      const a=path.points[i-1],b=path.points[i];
+      if (a[2]!==b[2] || (a[0]!==b[0] && a[1]!==b[1])) continue;
+      const axis=a[0]===b[0]?1:0;
+      const lo=Math.min(a[axis],b[axis]),hi=Math.max(a[axis],b[axis]);
+      if (hi-lo>=40) segments.push({path,index,i,a,b,lo,hi,axis,layer:a[2],t:a[1-axis]});
+    }
+  }
+  if (!segments.length) return input;
+  const longest=segments.reduce((a,b)=>a.hi-a.lo>b.hi-b.lo?a:b);
+  const middle=(longest.lo+longest.hi)/2;
+  const span=segments.filter(s=>s.axis===longest.axis && s.lo<=middle-20 && s.hi>=middle+20);
+  const available=new Set(span.map(s=>s.path.net));
+  if (!lanes.every(g=>g.nets.every(n=>available.has(n)))) return input;
+  const half=Math.min(50,...span.map(s=>Math.min(middle-s.lo,s.hi-middle)-1));
+  const {lengths}=stats(input);
+  for (const pitch of [.48,.62,.82]) {
+    const rows=[];
+    for (const layer of [0,1]) {
+      const sorted=span.filter(s=>s.layer===layer).sort((a,b)=>a.t-b.t);
+      let extra=0;
+      const offsets=sorted.map((s,i)=>{
+        if (i) extra+=Math.max(0,pitch-(s.t-sorted[i-1].t));
+        return extra;
+      });
+      for (const [i,s] of sorted.entries()) {
+        const d=offsets[i]-extra/2;
+        const lag=.12*(d<0 ? i : sorted.length-1-i);
+        rows.push({...s,d,y:s.t+d,pitch,start:middle-half+lag,finish:middle+half-lag});
+      }
+    }
+    const room=Math.max(...rows.map(r=>r.start+Math.abs(r.d)-middle+half))+.5;
+    if (room>=half) continue;
+    const bank={lo:middle-half+room,hi:middle+half-room};
+    const stretched={...lengths},needs={};
+    for (const row of rows) stretched[row.path.net]+=Math.abs(row.d)*(2*Math.SQRT2-2);
+    for (const g of lanes) {
+      const target=Math.max(...g.nets.map(n=>stretched[n]));
+      for (const n of g.nets) needs[n]=target-stretched[n];
+    }
+    const paths=structuredClone(input);
+    for (const row of rows.sort((a,b)=>b.i-a.i)) {
+      const net=row.path.net;
+      paths[row.index].points.splice(row.i,0,...insertWave(bank,row,needs[net]??0));
+      needs[net]=0;
+    }
+    if (!conflict(model,group,paths) && accept(paths)) return paths;
+  }
+  return input;
 }
 
 export function tuneBank(model,group,input,debug=()=>{}) {

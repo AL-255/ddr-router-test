@@ -1,4 +1,4 @@
-import {bounds, pads, pinMap, snap} from './board.mjs';
+import {bounds, clipLine, pads, pinMap, snap} from './board.mjs';
 
 const grid=x=>Math.round(x*10);
 
@@ -23,12 +23,15 @@ export function terminalSpec(model,group,tracks,region,{cap=2,budget}={}) {
   const x=v=>snap(v-left),y=v=>snap(v-top);
   const lines=[['board',grid(right-left)+1,grid(bottom-top)+1,5,2],
     ['via_caps',cap,cap],['open_r2',model.action.open_r2]];
+  const window=[left-1,top-1,right+1,bottom+1];
   const fixed=(z,id,a,b,u,v,r)=>{
-    if (Math.max(a,u)<left-1 || Math.min(a,u)>right+1 || Math.max(b,v)<top-1 || Math.min(b,v)>bottom+1) return;
-    lines.push(['fixed',z,id,x(a),y(b),x(u),y(v),r]);
+    const line=clipLine(a,b,u,v,window);
+    if (!line) return;
+    lines.push(['fixed',z,id,...line.map((n,i)=>Math.round((n-(i%2 ? top : left))*1e6)/1e6),r]);
   };
   for (const c of model.chips) {
     const [l,t,r,b]=bounds(c);
+    if (r<left-1 || l>right+1 || b<top-1 || t>bottom+1) continue;
     lines.push(['neck',grid(x(l)),grid(y(t)),grid(x(r)),grid(y(b))]);
     for (const p of pads(c)) fixed(0,ids.get(p.net) ?? -1,p.x,p.y,p.x,p.y,p.diameter/2);
   }

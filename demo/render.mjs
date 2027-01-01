@@ -1,4 +1,4 @@
-import { bounds, guidePoints, layerColors, viaColor, pads, pinMap, size } from './board.mjs';
+import { bounds, clipLine, guidePoints, layerColors, viaColor, pads, pinMap, size } from './board.mjs';
 
 export function frame(model, view, w, h) {
   const side = w < 520 ? 19 : 52;
@@ -13,6 +13,33 @@ function polyline(points) {
   const path = new Path2D();
   for (const p of points) path.lineTo(p.x,p.y);
   return path;
+}
+
+// Canvas paths are stored as floats by several browsers. Subtract a nearby
+// origin in double precision first, and never tessellate offscreen dashes.
+export function viewport(model,view,w,h) {
+  const {s,left,top}=frame(model,view,w,h);
+  const x=Math.floor((w/2-left)/s),y=Math.floor((h/2-top)/s);
+  const tx=left+x*s,ty=top+y*s;
+  const pad=18/s;
+  const box=[-tx/s-pad,-ty/s-pad,(w-tx)/s+pad,(h-ty)/s+pad];
+  const contains=(a,b)=>a>=box[0] && a<=box[2] && b>=box[1] && b<=box[3];
+  const line=(a,b,u,v)=>clipLine(a-x,b-y,u-x,v-y,box);
+  const path=(points,padding=0)=>{
+    const area=padding ? box.map((v,i)=>v+(i<2?-padding:padding)) : box;
+    const result=new Path2D();
+    let end;
+    for (let i=1;i<points.length;i++) {
+      const a=points[i-1],b=points[i];
+      const part=clipLine(a.x-x,a.y-y,b.x-x,b.y-y,area);
+      if (!part) {end=null;continue;}
+      if (!end || part[0]!==end[2] || part[1]!==end[3]) result.moveTo(part[0],part[1]);
+      result.lineTo(part[2],part[3]);
+      end=part;
+    }
+    return result;
+  };
+  return {x,y,tx,ty,s,left,top,box,contains,line,path};
 }
 
 function stroke(ctx, path, color, width, alpha=1, dash=[]) {
@@ -44,7 +71,8 @@ function rect(ctx,x,y,w,h,r,fill,border=null,lineWidth=0.07) {
   if (border) stroke(ctx,p,border,lineWidth);
 }
 
-function background(ctx,model,s,w,h,left,top) {
+function background(ctx,model,w,h,window) {
+  const {s,left,top,x:ox,y:oy,tx,ty}=window;
   ctx.fillStyle='#111314';
   ctx.fillRect(0,0,w,h);
   let grid=s;
@@ -54,7 +82,7 @@ function background(ctx,model,s,w,h,left,top) {
   for (let i=left%grid; i<w; i+=grid)
     for (let j=top%grid; j<h; j+=grid) ctx.fillRect(i,j,1.25,1.25);
   ctx.save();
-  ctx.translate(left,top);
+  ctx.translate(tx,ty);
   ctx.scale(s,s);
   const W=model.width, H=model.height;
   ctx.lineJoin='round';
@@ -62,10 +90,14 @@ function background(ctx,model,s,w,h,left,top) {
   ctx.shadowColor='#0007';
   ctx.shadowBlur=16;
   ctx.shadowOffsetY=6;
-  rect(ctx,0,0,W,H,0.35,'#12372f');
+  const xMin=Math.max(-ox,(-tx-64)/s),xMax=Math.min(W-ox,(w-tx+64)/s);
+  const yMin=Math.max(-oy,(-ty-64)/s),yMax=Math.min(H-oy,(h-ty+64)/s);
+  const bw=xMax-xMin,bh=yMax-yMin;
+  if (bw<=0 || bh<=0) {ctx.restore();return;}
+  rect(ctx,xMin,yMin,bw,bh,0.35,'#12372f');
   ctx.shadowColor='transparent';
-  rect(ctx,0,0,W,H,0.35,null,'#679683',1.35/s);
-  rect(ctx,.24,.24,W-.48,H-.48,.2,null,'#204c40',1/s);
+  rect(ctx,xMin,yMin,bw,bh,0.35,null,'#679683',1.35/s);
+  rect(ctx,xMin+.24,yMin+.24,bw-.48,bh-.48,.2,null,'#204c40',1/s);
   const marks = new Path2D();
   // Bound the grid by the viewport even when a large outline is zoomed in.
   const step=Math.max(1,2**Math.ceil(Math.log2(5/s)));
@@ -75,11 +107,12 @@ function background(ctx,model,s,w,h,left,top) {
   const x1=Math.min(W,(w-left)/s+step), y1=Math.min(H,(h-top)/s+step);
   for (let x=Math.max(step,x0);x<x1-.5;x+=step) {
     for (let y=Math.max(step,y0);y<y1-.5;y+=step) {
+      const a=x-ox,b=y-oy;
       if (!(x%(5*step) || y%(5*step))) {
-        marks.moveTo(x-.16*step,y); marks.lineTo(x+.16*step,y);
-        marks.moveTo(x,y-.16*step); marks.lineTo(x,y+.16*step);
+        marks.moveTo(a-.16*step,b); marks.lineTo(a+.16*step,b);
+        marks.moveTo(a,b-.16*step); marks.lineTo(a,b+.16*step);
       } else {
-        marks.moveTo(x,y); marks.lineTo(x+.02,y);
+        marks.moveTo(a,b); marks.lineTo(a+.02*step,b);
       }
     }
   }
@@ -88,21 +121,24 @@ function background(ctx,model,s,w,h,left,top) {
   ctx.fillStyle='#818b89';
   ctx.restore();
   ctx.save();
-  ctx.translate(left,top);
   ctx.font='10px ui-monospace, monospace';
   ctx.fillStyle='#88918e';
   ctx.textAlign='center';
   ctx.textBaseline='middle';
   const ticks=new Path2D();
-  for (let x=x0;x<=x1;x+=step) {
-    ticks.moveTo(x*s,H*s+3);
-    ticks.lineTo(x*s,H*s+(x%interval ? 5 : 8));
-    if (x%interval===0) ctx.fillText(x,x*s,H*s+17);
+  const bottom=ty+(H-oy)*s;
+  const labelSpacing=interval*Math.ceil((8*String(Math.floor(x1)).length+6)/(interval*s));
+  for (let x=x0;bottom<h && x<=x1;x+=step) {
+    const px=tx+(x-ox)*s;
+    ticks.moveTo(px,bottom+3);
+    ticks.lineTo(px,bottom+(x%interval ? 5 : 8));
+    if (x%labelSpacing===0) ctx.fillText(x,px,bottom+17);
   }
   ctx.textAlign='right';
-  for (let y=y0;y<=y1;y+=step) {
-    ticks.moveTo(-3,y*s); ticks.lineTo(y%interval ? -5 : -8,y*s);
-    if (y%interval===0 && (w>=520 || y>=10)) ctx.fillText(y,-11,y*s);
+  for (let y=y0;left>0 && y<=y1;y+=step) {
+    const py=ty+(y-oy)*s;
+    ticks.moveTo(left-3,py); ticks.lineTo(left+(y%interval ? -5 : -8),py);
+    if (y%interval===0 && (w>=520 || y>=10)) ctx.fillText(y,left-11,py);
   }
   stroke(ctx,ticks,'#535c59',1);
   ctx.restore();
@@ -156,20 +192,27 @@ function chipLabel(ctx,c,s,ui) {
 
 // Each ratsnest hint has exactly two points. The editable guide is a
 // separate overlay, so it never changes the displayed pad connectivity.
-function bundle(group, pins) {
+function bundle(group, pins, viewport) {
   return group.nets.flatMap(net => {
     const [start,...ends]=pins[net];
-    return ends.map(end=>polyline([start,end]));
+    return ends.map(end=>viewport.path([start,end]));
   });
 }
 
-function copper(ctx, route, group, selected, scale, hit, byLayer) {
+function copper(ctx, route, group, selected, view, hit, byLayer) {
+  const {s:scale,x:ox,y:oy}=view;
   const holes=[];
   for (const path of route.paths) {
     for (let i=1;i<path.points.length;++i) {
       const [x,y,z]=path.points[i-1], [u,v,t]=path.points[i];
-      if (z!==t) { holes.push({x,y});continue; }
-      const p=polyline([{x,y},{x:u,y:v}]);
+      if (z!==t) {
+        if (view.contains(x-ox,y-oy)) holes.push({x:x-ox,y:y-oy});
+        continue;
+      }
+      const line=view.line(x,y,u,v);
+      if (!line) continue;
+      const p=new Path2D();
+      p.moveTo(line[0],line[1]);p.lineTo(line[2],line[3]);
       stroke(ctx,p,'#0a1b16',.2, .85);
       const color=byLayer ? layerColors[z] : group.color;
       const opacity=(z && !byLayer ? .65:1)*(selected ? 1:.84);
@@ -188,18 +231,23 @@ export function paint(canvas,model,view,ui) {
   const w=canvas.clientWidth,h=canvas.clientHeight,dpr=window.devicePixelRatio||1;
   const fw=Math.round(w*dpr),fh=Math.round(h*dpr);
   if (canvas.width!==fw || canvas.height!==fh) { canvas.width=fw;canvas.height=fh; }
-  const {s,left,top}=frame(model,view,w,h);
+  const visible=viewport(model,view,w,h);
+  const {s,tx,ty,x:ox,y:oy,box}=visible;
   const pins=pinMap(model);
   const hit=[];
   const nets=new Map(model.groups.flatMap(g=>g.nets.map(n=>[n,g])));
   ctx.setTransform(dpr,0,0,dpr,0,0);
-  background(ctx,model,s,w,h,left,top);
+  background(ctx,model,w,h,visible);
   ctx.save();
-  ctx.translate(left,top);
+  ctx.translate(tx,ty);
   ctx.scale(s,s);
   ctx.lineJoin='round';
   ctx.lineCap='round';
-  for (const c of model.chips) drawChip(ctx,c,nets,ui,s);
+  const chips=model.chips.map(c=>({...c,x:c.x-ox,y:c.y-oy})).filter(c=>{
+    const [l,t,r,b]=bounds(c);
+    return r>=box[0] && l<=box[2] && b>=box[1] && t<=box[3];
+  });
+  for (const c of chips) drawChip(ctx,c,nets,ui,s);
 
   const active=model.groups.find(g=>g.key===ui.selected);
   const groups=model.groups.filter(g=>g!==active && (ui.showAll || ui.keys.includes(g.key))).concat(active);
@@ -213,35 +261,37 @@ export function paint(canvas,model,view,ui) {
       if (!g.shared || !drawnGuides.has(g.shared)) routes.push(path);
       drawnGuides.add(g.shared);
       for (const route of routes) {
-        const spine=polyline(route);
+        const spine=visible.path(route,g.width/2);
         stroke(ctx,spine,g.color,g.width,selected?.13:.06);
         stroke(ctx,spine,g.color,1.8/s,selected?.95:.55,[6/s,5/s]);
       }
     }
     const r=model.routes[g.key];
     if (r) {
-      copper(ctx,r,g,selected,s,hit,ui.byLayer);
+      copper(ctx,r,g,selected,visible,hit,ui.byLayer);
     } else {
-      for (const path of bundle(g,pins)) {
+      for (const path of bundle(g,pins,visible)) {
         stroke(ctx,path,g.color,Math.max((selected||focus) ? 1.22/s:.87/s,.052),
           selected||focus ? .94 : .62);
         hit.push({path,key:g.key});
       }
     }
   }
-  for (const c of model.chips) chipLabel(ctx,c,s,ui);
+  for (const c of chips) chipLabel(ctx,c,s,ui);
   if (!ui.component && active.path.length) {
-    stroke(ctx,polyline(active.path),'#0c2318',3/s,.86);
-    stroke(ctx,polyline(active.path),active.color,1.8/s,1,[6/s,4/s]);
+    const line=visible.path(active.path);
+    stroke(ctx,line,'#0c2318',3/s,.86);
+    stroke(ctx,line,active.color,1.8/s,1,[6/s,4/s]);
     const controls=ui.sketching ? [active.path[0],active.path.at(-1)] : active.path;
     for (const [i,p] of controls.entries()) {
       const end=i===0 || i===controls.length-1;
-      circle(ctx,p.x,p.y,(end?6:4)/s,'#11221c',active.color,1.8/s);
-      if(end) circle(ctx,p.x,p.y,2/s,active.color);
+      if (!visible.contains(p.x-ox,p.y-oy)) continue;
+      circle(ctx,p.x-ox,p.y-oy,(end?6:4)/s,'#11221c',active.color,1.8/s);
+      if(end) circle(ctx,p.x-ox,p.y-oy,2/s,active.color);
     }
   }
   ctx.restore();
-  return {s,left,top,hit};
+  return {...visible,hit};
 }
 
 export function hitWire(ctx,geometry,point,touch) {
@@ -255,7 +305,7 @@ export function hitWire(ctx,geometry,point,touch) {
     ctx.lineWidth=width/geometry.s;
     for (let i=geometry.hit.length-1;i>=0;i--) {
       const r=geometry.hit[i];
-      if (ctx.isPointInStroke(r.path,point.x,point.y)) {
+      if (ctx.isPointInStroke(r.path,point.x-geometry.x,point.y-geometry.y)) {
         target=r.key;
         break outer;
       }
