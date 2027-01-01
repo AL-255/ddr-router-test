@@ -1,0 +1,115 @@
+controller: U1
+memories:
+- U2
+- U3
+clock:
+  pos: DDR_CK_P
+  neg: DDR_CK_N
+lanes:
+- memory: U3
+  dq:
+  - DDR_DQ0
+  - DDR_DQ1
+  - DDR_DQ2
+  - DDR_DQ3
+  - DDR_DQ4
+  - DDR_DQ5
+  - DDR_DQ6
+  - DDR_DQ7
+  dqs:
+    pos: DDR_DQS0_P
+    neg: DDR_DQS0_N
+  dm: DDR_DM0
+- memory: U3
+  dq:
+  - DDR_DQ10
+  - DDR_DQ11
+  - DDR_DQ12
+  - DDR_DQ13
+  - DDR_DQ14
+  - DDR_DQ15
+  - DDR_DQ8
+  - DDR_DQ9
+  dqs:
+    pos: DDR_DQS1_P
+    neg: DDR_DQS1_N
+  dm: DDR_DM1
+- memory: U2
+  dq:
+  - DDR_DQ16
+  - DDR_DQ17
+  - DDR_DQ18
+  - DDR_DQ19
+  - DDR_DQ20
+  - DDR_DQ21
+  - DDR_DQ22
+  - DDR_DQ23
+  dqs:
+    pos: DDR_DQS2_P
+    neg: DDR_DQS2_N
+  dm: DDR_DM2
+- memory: U2
+  dq:
+  - DDR_DQ24
+  - DDR_DQ25
+  - DDR_DQ26
+  - DDR_DQ27
+  - DDR_DQ28
+  - DDR_DQ29
+  - DDR_DQ30
+  - DDR_DQ31
+  dqs:
+    pos: DDR_DQS3_P
+    neg: DDR_DQS3_N
+  dm: DDR_DM3
+commands:
+- DDR_A0
+- DDR_A1
+- DDR_A10
+- DDR_A11
+- DDR_A12
+- DDR_A13
+- DDR_A14
+- DDR_A2
+- DDR_A3
+- DDR_A4
+- DDR_A5
+- DDR_A6
+- DDR_A7
+- DDR_A8
+- DDR_A9
+- DDR_BA0
+- DDR_BA1
+- DDR_BA2
+- DDR_CAS_B
+- DDR_CKE
+- DDR_CS_B
+- DDR_ODT
+- DDR_RAS_B
+- DDR_WE_B
+resets:
+- DDR_DRST_B
+topology: fly_by
+stackup: JLC06161H-3313
+limits:
+  pair_mm: 0.25
+  dq_dqs_mm: 1.65
+  acc_ck_mm: 20.0
+  pair_ps: 2.0
+  dq_dqs_ps: 10.0
+  acc_ck_ps: 125.0
+  max_byte_vias: 2
+  max_acc_vias: 4
+  equal_byte_vias: true
+  max_next_pct: 10.0
+  min_se_in_tolerance_pct: 90.0
+  min_diff_in_tolerance_pct: 90.0
+  min_coupled_pct: 80.0
+  min_ck_minus_dqs_mm: -25.0
+  max_ck_minus_dqs_mm: 206.0
+  max_dq_mm: 140.0
+  max_acc_mm: 198.0
+  max_stub_mm: 2.0
+  max_overshoot_mm: 6.35
+guides: []
+allow_dq_swaps: false

@@ -1,0 +1,29 @@
+# Synthetic test pinout with no part-specific net naming.
+interface:
+  controller: IC17
+  memories: [MEM4]
+  stackup: JLC04161H-3313
+  clock: {pos: sync+, neg: sync-}
+  lanes:
+    - memory: MEM4
+      dq: [{ref: IC17, pad: A1}, b1, b2, b3, b4, b5, b6, b7]
+      dm: mask
+      dqs: {pos: sample+, neg: sample-}
+  commands: [ca0, ca1, ca2, ca3, ca4, ca5, ca6, ca7, enable, select]
+packages:
+  IC17:
+    value: test-controller-x8
+    body_mm: [11, 5]
+    rows:
+      A: [b0, b1, b2, b3, sample+, sample-, b4, b5, b6, b7, mask, ca0]
+      B: [ca1, ca2, ca3, ca4, sync+, sync-, ca5, ca6, ca7, enable, select, '-']
+      C: ['-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-']
+      D: ['-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-']
+  MEM4:
+    value: test-memory-x8
+    body_mm: [11, 5]
+    rows:
+      A: ['-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-']
+      B: ['-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-', '-']
+      C: [ca1, ca2, ca3, ca4, sync+, sync-, ca5, ca6, ca7, enable, select, '-']
+      D: [b0, b1, b2, b3, sample+, sample-, b4, b5, b6, b7, mask, ca0]

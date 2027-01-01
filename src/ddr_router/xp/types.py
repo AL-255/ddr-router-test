@@ -43,6 +43,7 @@ class XPConfig:
     """Stackup-aware electrical, spacing, via, and bend-angle rules for XP routing."""
 
     stackup_preset: str = "JLC04161H-3313"
+    pair_guides: dict[int, list[tuple[float, float, float, float, str | None, int]]] = field(default_factory=dict)
     topology_mode: TopologyMode = "fly_by"
 
     # Controlled-impedance widths & coupled diff-pair geometry (open board, >= 90% wirelength)

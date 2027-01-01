@@ -18,6 +18,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Union
@@ -777,25 +778,14 @@ class EmFieldLut:
             except Exception:
                 pass
 
-        # Solve real 2D Laplace PDE across every LUT point
+        # Solve real 2D Laplace PDE across every LUT point concurrently (SuperLU releases the GIL)
         nw = len(self.se_w)
+        nw2, ns2 = len(self.dp_w), len(self.dp_s)
         self.se_z0 = np.zeros(nw)
         self.se_delay = np.zeros(nw)
         self.se_er_eff = np.zeros(nw)
         self.se_c11 = np.zeros(nw)
         self.se_l11 = np.zeros(nw)
-        for i, w in enumerate(self.se_w):
-            sol = solve_2d_laplace_fvm([(-0.5 * w, 0.5 * w)], self.xsec, fine_mm=0.005, ratio=1.26)
-            c11 = float(sol.C[0, 0])
-            l11 = float(sol.L[0, 0])
-            vp = 1.0 / math.sqrt(l11 * c11)
-            self.se_c11[i] = c11
-            self.se_l11[i] = l11
-            self.se_z0[i] = math.sqrt(l11 / c11)
-            self.se_delay[i] = 1e9 / vp
-            self.se_er_eff[i] = (C_LIGHT_M_PER_S / vp) ** 2
-
-        nw2, ns2 = len(self.dp_w), len(self.dp_s)
         self.dp_c11 = np.zeros((nw2, ns2))
         self.dp_c12 = np.zeros((nw2, ns2))
         self.dp_l11 = np.zeros((nw2, ns2))
@@ -806,28 +796,56 @@ class EmFieldLut:
         self.dp_delay_odd = np.zeros((nw2, ns2))
         self.dp_delay_even = np.zeros((nw2, ns2))
         self.dp_er_odd = np.zeros((nw2, ns2))
-        for i, w in enumerate(self.dp_w):
-            for j, s in enumerate(self.dp_s):
-                conds = [(-0.5 * s - w, -0.5 * s), (0.5 * s, 0.5 * s + w)]
-                sol = solve_2d_laplace_fvm(conds, self.xsec, fine_mm=0.0055, ratio=1.28)
-                c11, c12 = float(sol.C[0, 0]), float(sol.C[0, 1])
-                l11, l12 = float(sol.L[0, 0]), float(sol.L[0, 1])
-                c_e, c_o = c11 + c12, c11 - c12
-                l_e, l_o = l11 + l12, l11 - l12
-                z_e = math.sqrt(l_e / c_e)
-                z_o = math.sqrt(l_o / c_o)
-                vp_e = 1.0 / math.sqrt(l_e * c_e)
-                vp_o = 1.0 / math.sqrt(l_o * c_o)
-                self.dp_c11[i, j] = c11
-                self.dp_c12[i, j] = c12
-                self.dp_l11[i, j] = l11
-                self.dp_l12[i, j] = l12
-                self.dp_ze[i, j] = z_e
-                self.dp_zo[i, j] = z_o
-                self.dp_zdiff[i, j] = 2.0 * z_o
-                self.dp_delay_odd[i, j] = 1e9 / vp_o
-                self.dp_delay_even[i, j] = 1e9 / vp_e
-                self.dp_er_odd[i, j] = (C_LIGHT_M_PER_S / vp_o) ** 2
+
+        pde_workers = max(1, min(4, os.cpu_count() or 2))
+
+        def _solve_se_job(idx_i: int) -> Tuple[int, float, float, float, float, float]:
+            w = float(self.se_w[idx_i])
+            sol = solve_2d_laplace_fvm([(-0.5 * w, 0.5 * w)], self.xsec, fine_mm=0.005, ratio=1.26)
+            c11 = float(sol.C[0, 0])
+            l11 = float(sol.L[0, 0])
+            vp = 1.0 / math.sqrt(l11 * c11)
+            return idx_i, c11, l11, math.sqrt(l11 / c11), 1e9 / vp, (C_LIGHT_M_PER_S / vp) ** 2
+
+        def _solve_dp_job(ij: Tuple[int, int]) -> Tuple[int, int, float, float, float, float, float, float, float, float, float, float]:
+            i, j = ij
+            w = float(self.dp_w[i])
+            s = float(self.dp_s[j])
+            conds = [(-0.5 * s - w, -0.5 * s), (0.5 * s, 0.5 * s + w)]
+            sol = solve_2d_laplace_fvm(conds, self.xsec, fine_mm=0.0055, ratio=1.28)
+            c11, c12 = float(sol.C[0, 0]), float(sol.C[0, 1])
+            l11, l12 = float(sol.L[0, 0]), float(sol.L[0, 1])
+            c_e, c_o = c11 + c12, c11 - c12
+            l_e, l_o = l11 + l12, l11 - l12
+            z_e = math.sqrt(l_e / c_e)
+            z_o = math.sqrt(l_o / c_o)
+            vp_e = 1.0 / math.sqrt(l_e * c_e)
+            vp_o = 1.0 / math.sqrt(l_o * c_o)
+            return i, j, c11, c12, l11, l12, z_e, z_o, 2.0 * z_o, 1e9 / vp_o, 1e9 / vp_e, (C_LIGHT_M_PER_S / vp_o) ** 2
+
+        dp_jobs = [(i, j) for i in range(nw2) for j in range(ns2)]
+        with ThreadPoolExecutor(max_workers=pde_workers) as pool:
+            se_results = list(pool.map(_solve_se_job, range(nw)))
+            dp_results = list(pool.map(_solve_dp_job, dp_jobs))
+
+        for i, c11, l11, z0, dly, er_eff in se_results:
+            self.se_c11[i] = c11
+            self.se_l11[i] = l11
+            self.se_z0[i] = z0
+            self.se_delay[i] = dly
+            self.se_er_eff[i] = er_eff
+
+        for i, j, c11, c12, l11, l12, z_e, z_o, zdiff, dly_o, dly_e, er_o in dp_results:
+            self.dp_c11[i, j] = c11
+            self.dp_c12[i, j] = c12
+            self.dp_l11[i, j] = l11
+            self.dp_l12[i, j] = l12
+            self.dp_ze[i, j] = z_e
+            self.dp_zo[i, j] = z_o
+            self.dp_zdiff[i, j] = zdiff
+            self.dp_delay_odd[i, j] = dly_o
+            self.dp_delay_even[i, j] = dly_e
+            self.dp_er_odd[i, j] = er_o
 
         try:
             tmp_path = disk_path.with_suffix(f".{os.getpid()}.tmp.npz")

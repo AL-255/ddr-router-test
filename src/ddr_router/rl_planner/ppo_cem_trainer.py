@@ -21,6 +21,7 @@ import os
 import shutil
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -58,6 +59,14 @@ def default_trainer_workers() -> int:
     if cpus >= 12:
         return min(8, max(6, cpus // 2))
     return max(2, min(6, cpus))
+
+
+def compute_straggler_threads(
+    active_jobs: int, *, total_cores: Optional[int] = None, max_threads_per_job: int = 2,
+) -> int:
+    """Budget spare CPU cores among concurrently routing candidates."""
+    cores = total_cores if total_cores is not None else os.cpu_count() or 1
+    return max(1, min(max_threads_per_job, cores // max(1, active_jobs)))
 
 
 def _sanitize_json_tree(obj: Any) -> Any:
@@ -152,8 +161,8 @@ class EliteRecord:
             beats_board and beats_alpha,
             beats_board,
             beats_alpha,
-            -round(self.board_area_mm2, 3),
             -round(self.alpha_outline_area_mm2, 3),
+            -round(self.board_area_mm2, 3),
             round(self.reward, 4),
         )
 
@@ -342,6 +351,7 @@ class PPOCEM4LayerTrainer:
         if self.env.config.placement_bounds is not None:
             self.policy.set_placement_bounds(self.env.config.placement_bounds)
 
+        self.initial_placement: Optional[Mapping[str, float]] = None
         self.elites: List[EliteRecord] = []
         self.best_winner: Optional[EliteRecord] = None
         self.generation_summaries: List[Dict[str, Any]] = []
@@ -381,6 +391,11 @@ class PPOCEM4LayerTrainer:
         )
         raw_pol[0] = raw_det
         origins[0] = "policy_mean"
+        if gen_idx == 0 and self.initial_placement is not None:
+            raw_pol[0, SLICE_PLACEMENT] = self.policy.placement_head.encode_physical(
+                self.initial_placement, bounds_override=p_bounds,
+            )
+            origins[0] = "seed_placement"
 
         if n_perturb > 0:
             sigma = float(self.config.elite_perturb_sigma) * (0.88 ** max(0, gen_idx - 1))
@@ -409,6 +424,14 @@ class PPOCEM4LayerTrainer:
         decoded_all = [self.policy.decode_action(raw_all[i], placement_bounds=p_bounds) for i in range(bsz)]
         return raw_all, lp_all, vals_all, decoded_all, origins
 
+    _route_worker = staticmethod(_stage_b_worker)
+    _pool: Optional[ProcessPoolExecutor] = None
+
+    def _workers(self, count: int):
+        if self._pool is not None:
+            return nullcontext(self._pool)
+        return ProcessPoolExecutor(max_workers=count)
+
     def _run_stage_a_parallel(
         self,
         decoded_actions: Sequence[DecodedRL4LayerAction],
@@ -436,7 +459,7 @@ class PPOCEM4LayerTrainer:
                 idx, res_d = _stage_a_worker(job)
                 ordered[idx] = StageASurrogateOutcome.from_dict(res_d)
         else:
-            with ProcessPoolExecutor(max_workers=eff_workers) as pool:
+            with self._workers(eff_workers) as pool:
                 futs = [pool.submit(_stage_a_worker, job) for job in jobs]
                 for fut in as_completed(futs):
                     idx, res_d = fut.result()
@@ -476,17 +499,19 @@ class PPOCEM4LayerTrainer:
             )
 
         eff_workers = max(1, min(int(self.config.max_workers), len(jobs)))
+        for i, job in enumerate(jobs):
+            job["native_portfolio"] = compute_straggler_threads(min(eff_workers, len(jobs) - i))
         results: Dict[int, StageBFullOutcome] = {}
 
         if eff_workers == 1:
             for done_cnt, job in enumerate(jobs, start=1):
-                idx, res_d = _stage_b_worker(job)
+                idx, res_d = self._route_worker(job)
                 sb = StageBFullOutcome.from_dict(res_d)
                 results[idx] = sb
                 self._log_stage_b_line(gen_idx, done_cnt, len(jobs), idx, decoded_actions[idx], sb)
         else:
-            with ProcessPoolExecutor(max_workers=eff_workers) as pool:
-                fut_map = {pool.submit(_stage_b_worker, job): job for job in jobs}
+            with self._workers(eff_workers) as pool:
+                fut_map = {pool.submit(self._route_worker, job): job for job in jobs}
                 done_cnt = 0
                 for fut in as_completed(fut_map):
                     done_cnt += 1
@@ -515,8 +540,8 @@ class PPOCEM4LayerTrainer:
             f"nets={sb.routed_nets}/{sb.total_nets} DRC={sb.drc_errors}/{sb.drc_unconnected} "
             f"paths={sb.sink_paths_connected}/{sb.sink_paths_expected} | "
             f"SE/Diff={sb.se_within_10pct_pct:5.1f}/{sb.diff_within_10pct_pct:5.1f}% "
-            f"SK2={sb.sk2_worst_mm:5.2f}(u{sb.sk2_ug933_cnt}/36,j{sb.sk2_jedec_cnt}/36) "
-            f"ACC={sb.acc_ck_worst_mm:5.2f}({sb.acc_ck_jedec_cnt}/48) "
+            f"SK2={sb.sk2_worst_mm:5.2f}(u{sb.sk2_ug933_cnt}/{sb.sk2_total},j{sb.sk2_jedec_cnt}/{sb.sk2_total}) "
+            f"ACC={sb.acc_ck_worst_mm:5.2f}({sb.acc_ck_jedec_cnt}/{sb.acc_ck_total}) "
             f"vias={sb.total_hs_vias:3d}(b{sb.max_byte_lane_vias}/a{sb.max_acc_ck_vias}) | "
             f"fo={act.fanout_route.fanout_strategy:16s} R={sb.reward:7.2f} ({sb.runtime_s:.1f}s)",
             flush=True,
@@ -599,6 +624,32 @@ class PPOCEM4LayerTrainer:
         extra_history_metadata: Optional[Mapping[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Execute ``n_generations`` of 2-stage parallel Actor-Critic RL minimum-area optimization."""
+        workers = min(self.config.max_workers, self.config.surrogate_batch_size)
+        # Shutdown is guaranteed even if routing or checkpointing fails.
+        with ProcessPoolExecutor(max_workers=workers) if workers > 1 else nullcontext() as pool:
+            self._pool = pool
+            try:
+                return self._train(
+                    rollouts_jsonl_path=rollouts_jsonl_path,
+                    history_json_path=history_json_path,
+                    checkpoint_npz_path=checkpoint_npz_path,
+                    leaderboard_csv_path=leaderboard_csv_path,
+                    append_rollouts=append_rollouts,
+                    extra_history_metadata=extra_history_metadata,
+                )
+            finally:
+                self._pool = None
+
+    def _train(
+        self,
+        *,
+        rollouts_jsonl_path: Optional[Union[str, Path]] = None,
+        history_json_path: Optional[Union[str, Path]] = None,
+        checkpoint_npz_path: Optional[Union[str, Path]] = None,
+        leaderboard_csv_path: Optional[Union[str, Path]] = None,
+        append_rollouts: bool = False,
+        extra_history_metadata: Optional[Mapping[str, Any]] = None,
+    ) -> Dict[str, Any]:
         t_train_start = time.perf_counter()
         rollouts_path = (
             Path(rollouts_jsonl_path).resolve()
@@ -655,6 +706,9 @@ class PPOCEM4LayerTrainer:
                 full_eval_batch_size=self.config.full_eval_batch_size,
                 ref_board_area_mm2=self.env.config.ref_board_area_mm2,
             )
+            if (origins[0] == "seed_placement" and stage_a_list[0].feasible_stage_a
+                    and selected_b_idxs and 0 not in selected_b_idxs):
+                selected_b_idxs[-1] = 0
             print(
                 f"[RL-4L {self.config.run_tag} Gen {gen_idx:02d}] Stage-A feasible={stage_a_feas_cnt}/{len(stage_a_list)} "
                 f"-> running Stage-B on {len(selected_b_idxs)} diverse candidates (workers={self.config.max_workers})...",

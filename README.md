@@ -1,134 +1,150 @@
-# DDR Router for KiCad (Hybrid XP Engine)
+# DDR Router for KiCad
 
-> **Quick Navigation:** [docs/README.md](docs/README.md) (full module guide & new-computer handoff) · [TODO.md](TODO.md) (prioritized continuation roadmap) · [docs/RL_4LAYER_MIN_AREA_REPORT.md](docs/RL_4LAYER_MIN_AREA_REPORT.md) (`0201` 4L RL `35.3×42.4 mm` & Kintex-7 Stage-0) · [docs/PERFORMANCE_OPTIMIZATION_REPORT.md](docs/PERFORMANCE_OPTIMIZATION_REPORT.md) (`NVIDIA RTX Spark N1X` C++/Par/NEON audit, `2.8–3.9×`)
+Route a placed memory interface or generate a KiCad 10 breakout from a controller and memory ball maps. The Python library and CLI share a routing policy, a C++17 search engine, and a checker that reads the saved board back from disk.
 
-A fully automated, KiCad 10-verified DDR3/DDR3L PCB router featuring a **Five-Pillar Elastic Routing & Optimization Engine** with **Universal Arbitrary-Layout Generalization (Zero Per-Layout Tuning)** across 4-layer JLCPCB controlled-impedance stackups:
-- **Profile 1 — 32-bit Zynq-7020 (`XC7Z020-CLG400`) + 2× DDR3L (`MT41K256M16TW-107`, `U2..U3`)**: `72.0 × 64.0 mm` down to **`43.0 × 43.0 mm` (`-59.9%` area, 4L)**, **`38.0 × 41.5 mm` (`-65.8%`, 6L)**, and **`37.0 × 40.5 mm` (`-67.5%` area, `49.72%` density, 8L)**, `71` high-speed DDR3L nets (`BYTE0..3`, `125` sink paths)
-- **Profile 2 — 64-bit Kintex-7 (`XC7K325T-FFG900`) + 4× Inline DDR3L (`MT41K256M16TW-107`, `U2..U5`)**: `108.0 × 80.0 mm` down to `58.0 × 55.0 mm` (`-63.1%` area) and multi-layer condensed **`64.5 × 68.0 mm` (6L) / `60.0 × 66.5 mm` (`-53.8%`, 8L)**, `115` high-speed DDR3L nets (`BYTE0..7`, `223` sink paths)
-- **Universal Arbitrary PCB Layouts & Multi-Layer (`2/4/6/8L`) RL Database**: Connectivity-driven controller/DRAM/VTT passive auto-discovery (`SOC_CTRL`, `MEM_NORTH`/`MEM_SOUTH`, `RN_TERM*`), hierarchical JEDEC regex net classification (`/MEM/DQ*`, `/MEM/DQS*`, `/MEM/CK*`), arbitrary-axis `K`-cluster placement compaction (`compact_placement_universal`), universal 8-direction coupled diff-pair backbones, `NLAYERS = 2..6` multi-layer native octilinear routing (`--ortho-bias`, `--inner-bonus`), and a 26-board / `176`-trajectory Pass-1/fine-tune/Pass-2 RL routing dataset (`benchmarks/RL_TESTCASE_DATABASE_REPORT.md`).
+[Start with a package map](examples/interfaces/custom_x8.yaml) · [Use an existing PCB](examples/interfaces/zynq_6layer.yaml) · [See the routing guides](docs/figures/zynq_comparison.png) · [Open issues](TODO.md)
 
-Every benchmark board uses **verbatim official KiCad 10 BGA & SMD footprints** (`Xilinx_CLG400`, `Xilinx_FFG900_FFG901`, `Micron_FBGA-96_7.5x13.5mm_Layout9x16_P0.8mm`, `0402` passives) with solid inner `In1.Cu` (`GND`) and `In2.Cu` (`VDD_DDR` + `VTT` island) planes and **`0` KiCad 10 DRC errors / `0` unconnected items** in BOTH `as-saved` and `--refill-zones` states.
+## Try the browser editor
 
-## Supported Hardware, Stackups & Topologies
+Choose a **Scenario** in the [live editor](https://al-255.github.io/ddr-router-test/) or open a tested placement below. Click **Route All** to generate fresh copper from the visible guides. Click the example name to compare the run with its reference.
 
-- **Stackup Presets (JLCPCB `2/4/6/8`-Layer, 1.6 mm):**
-  - `2L` Bus-to-Bus: **`JLC02161H-2L`** (`2` sig / `0` planes, `50 Ω` SE = `0.150 mm`, `100 Ω` diff = `0.130 / 0.180 mm`)
-  - `4L` Primary: **`JLC04161H-3313`** (`2` sig / `2` planes, `50 Ω` SE = `0.140 mm`, `100 Ω` diff = `0.120 / 0.180 mm`, `3W/4W/5W` spacing)
-  - `4L` Secondary: **`JLC04161H-7628`** (`2` sig / `2` planes, `50 Ω` SE = `0.340 mm`, `100 Ω` diff = `0.200 / 0.180 mm`, automated oversubscription reporting)
-  - `6L` Condensed Stripline: **`JLC06161H-3313`** (`4` sig `F/In2/In3/B` + `2` planes `In1=GND, In4=VDD_DDR`, `0.135 mm` outer / `0.115 mm` inner stripline, 2D-FVM TEM delay `6.852 ps/mm`)
-  - `8L` Ultra-Condensed Dual-GND Stripline: **`JLC08161H-3313`** (`5` sig `F/In2/In3/In5/B` + `3` planes `In1=GND, In4=GND, In6=VDD_DDR`, `0.135 mm` outer / `0.110 mm` inner stripline, 2D-FVM TEM delay `6.852 ps/mm`)
-- **All 5 User-Selectable ACC/CK Topologies** (plus point-to-point `BYTE0..3` / `BYTE0..7` data lanes):
-  - **`fly_by`** — Monotonic `U1 -> U2 -> ... -> U_N -> R_VTT` chain
-  - **`t_topology`** — Balanced binary T-tree (`M0`) for 2× DRAM and 2-level binary H/T-tree (`M0 -> M_L/M_R -> U2..U5`) for 4× inline DRAM
-  - **`daisy_chain`** — Zero-stub sequential pin-to-pin chain
-  - **`star`** — Centralized hub with symmetric spokes
-  - **`multidrop`** — Shared trunk spine with bounded drop taps
+- [Zynq-7020 with a split clock](https://al-255.github.io/ddr-router-test/?example=matched) routes 71 signals to 98 IC receivers. The reference passes 36 data, 48 command and 5 pair length checks.
+- [Kintex-7 with four memories](https://al-255.github.io/ddr-router-test/?example=row) routes 115 signals to 196 IC receivers. The reference passes 72 data, 96 command and 9 pair length checks. The [eight byte lanes](https://al-255.github.io/ddr-router-test/?example=bank) and [four-receiver clock](https://al-255.github.io/ddr-router-test/?example=clock) can also be run separately.
 
-## Five-Pillar Elastic Routing & Optimization Engine (`--engine xp`, default)
+The [browser benchmarks](demo/README.md) count paths between IC pads. The KiCad benchmarks below include passive terminations, modeled delays, impedance, crosstalk and two DRC runs. For example, the Zynq board adds 27 termination paths to the 98 IC paths.
 
-See [docs/XP_DDR_ALGORITHMS.md](docs/XP_DDR_ALGORITHMS.md) and [docs/ALGORITHM_PLAN.md](docs/ALGORITHM_PLAN.md) for the complete mathematical & algorithmic specification:
+## Install
 
-1. **Continuous-mm Coupled Diff-Pair Backbones (`diff_pair_backbone.py`)**: Synthesizes `CK` + `DQS0..3` first in floating-point mm (`0.120/0.180 mm` on `3313`, `0.200/0.180 mm` / in-place `0.160/0.140 mm` on `7628`) with symmetric dogbone vias (`Δvias = 0`) and `45°` phase trim (**`SPEC-1 = 0.0000 mm / 0v` (`6/6`)** across all 11 upgraded Zynq-7020 boards).
-2. **Native C++17 Elastic Octilinear Core (`native_octilinear.cpp`, `native_router.py`)**: Auto-compiled MSVC ARM64 `O(1)` Dial-bucket router with `--exact-data-vias 2` (`36/36` `DQ/DM` exact `2` vias, `Δvias = 0`), hard `max_acc_vias <= 4`, smooth radial elastic corridor springs, soft forward `U1 -> U2 -> U3 -> R_VTT` chaining, `--open-r2 16` (`7628`), and `In2.Cu` void avoidance.
-3. **Sequential Sparse HiGHS Elastic Spring LPs (`elastic_optimizer.py`)**: Multi-joint `45°` hinge subdivision (`elastic_tauten_and_open_channels`, `elastic_length_breathe_and_plow_accordions`, `elastic_isometric_crosstalk_spread`) featuring rigid coupled-unit shifting (`Δx_P == Δx_N`), `>= 0.308 mm` via-hole exclusion, neighbor-plowing bay inflation, elastic via micro-sliding, and hard isometric length conservation (`|ΔL_net| <= 0.05 mm`).
-4. **Fine `0.005 mm` Impedance-Ladder Restoration & `0.15 mm` GND Stitching (`post_optimize.py`, `bus_untangler.py`)**: `0.26 mm` necked-segment subdivision lifting `SE ±10%` to **`93.54–97.30%`** and `Diff ±10%` to **`94.29–97.68%`** (`3313`), plus drill-to-pad-safe `<= 1.495 mm` GND return stitching (up to **`96.63%`** coverage).
-5. **Universal `K`-Cluster Placement Compaction & Perpendicular `3W` Gap-Capacity Calipers (`placement_compactor.py`, `channel_heatmap.py`)**: Connectivity-driven IC/cluster discovery (`discover_ic_roles_and_clusters` -> `ICClusterDiscovery`), arbitrary-axis `K`-cluster lossless compaction (`compact_placement_universal` -> `UniversalCompactionResult` across `1..N` DRAMs and arbitrary rotations with `0.0000 mm²` overlap & `0` KiCad 10 DRC errors; `72×64 mm -> 43×43 mm`, **`-59.9%` area** on Zynq-7020), and orientation-invariant discrete **perpendicular (`⊥`) `3W` gap-capacity caliper rungs (`GapRung` & `CorridorGaugeRung`)** with stackup-scaled defaults.
+Use Python 3.10 or later, KiCad 10 with `kicad-cli`, and a C++17 compiler. Install in a virtual environment from the repository root.
 
-All routed boards pass `save_filled_planes` inner-plane persistence, `require_connected_dual_drc` (`0/0` errors/opens BOTH `as-saved` and `--refill-zones`), Profile 1+2 `G0..G6` gates (`xp_gate.py`), and dual/split + channel-caliper renders (`renderer.py`). Deterministic pre-route self-calibration (`XPPipelineOptions(auto_calibrate=True)`) derives `open_r2`, `(spread, via_cost)`, and multi-regime retry schedules automatically from the board's `3W` channel capacity ratio $\kappa$ with **zero per-layout tuning**. Fast `< 30s` in-place tuning API: `tune_routed_pcb_inplace(...)`.
-
-## Repository Structure
-
-```text
-.
-├── baseline/                  # Manually engineered KiCad 10 reference PCB, schematic & renders
-├── benchmarks/                # 46-board 4D evaluation + 26-case 2/4/6/8L RL database, plots & renders
-│   ├── EVALUATION_REPORT.md   # Full 46-board 4D evaluation report (Before vs After Pareto Push + 3W Calipers)
-│   ├── RL_TESTCASE_DATABASE_REPORT.md # 26-case 2/4/6/8L Pass-1 vs Pass-2 RL report, policy & schema docs
-│   ├── evaluation_results.{json,csv}  # Unified 46-board evaluation dataset (25 Zynq-7020 + 21 Kintex-7)
-│   ├── rl_testcase_db/        # 26 unrouted + Pass-1/Pass-2 PCBs, fine_tuned_policy.json & 176-traj JSONL
-│   └── eval_plots/            # 10 dark-theme dashboards, Pareto push, 3W calipers, 2D EM & RL galleries
-├── docs/
-│   ├── README.md              # Master documentation map, module guide & new-computer handoff
-│   ├── ENVIRONMENT.md         # Local toolchain paths, versions & invocation guide
-│   ├── STACKUP_AND_CONSTRAINTS.md  # JLCPCB 3313/7628 impedance, pinouts & constraint schema
-│   ├── ALGORITHM_PLAN.md      # End-to-end automated DDR router architecture
-│   ├── XP_DDR_ALGORITHMS.md   # Hybrid XP algorithm spec & G0..G6 gates
-│   ├── RL_4LAYER_MIN_AREA_REPORT.md # 4L 0201 RL min-area & C++17 LM report (Zynq 35.3x42.4, Kintex-7 Stage-0)
-│   ├── PERFORMANCE_OPTIMIZATION_REPORT.md # Spark N1X 20-core ARM64 C++/Par/NEON audit & Amdahl model
-│   └── perf_patches/          # Isolated git-applyable optimization patches (cpp, parallelism, simd)
-├── examples/
-│   ├── build_zynq7020_ddr3_board.py        # Profile 1 unrouted board generator (72x64 mm, 71 HS nets)
-│   ├── build_kintex7_4x_ddr3_board.py      # Profile 2 unrouted board generator (108x80 mm, 115 HS nets)
-│   ├── zynq7020_ddr3_routed_*.kicad_pcb    # 6 routed Zynq-7020 boards (5 topologies + 7628)
-│   ├── compact_zynq7020/                   # 5 routed compact Zynq-7020 boards (52x50 -> 43x43 mm) + unrouted seeds
-│   ├── kintex7_7k325t_4x_ddr3_routed_*.kicad_pcb # 5 routed Kintex-7 4x DDR3L boards (5 topologies)
-│   └── legacy_v1/             # Archived & length-matched legacy v1 boards + report
-├── src/ddr_router/            # Automated KiCad DDR router, 4D evaluation & RL dataset engine (Python + C++17)
-│   ├── eval/                  # 4D evaluation engine (Placement/Routing Density, Skew/Vias, 2D Laplace EM)
-│   └── rl_dataset/            # 26-case 2/4/6/8L generator, 22-D state features, feedforward runner & tuner
-├── tests/                     # Full automated pytest suite
-├── pyproject.toml
-└── README.md
+```sh
+python -m pip install -e ".[dev]"
+ddr-router --help
 ```
 
-## 4D DDR PCB Evaluation Engine (`ddr-router evaluate`)
+The first native run builds the router and clearance library in a private temporary cache. Set `CXX` to a compiler executable if auto-detection cannot find Clang, GCC, or MSVC. Pass `--kicad-cli PATH` to select a specific KiCad installation. For the optional PCB Editor action, run `ddr-router install-kicad-plugin --directory PATH` with your KiCad scripting plugins directory and refresh action plugins. Keep the Python environment installed.
 
-The `ddr_router.eval` package (`src/ddr_router/eval/`) benchmarks **all 46 routed DDR3L PCBs** (`25` Task 1 Zynq-7020 including `5` compact boards `52×50 → 43×43 mm` + `21` Task 2 Kintex-7 boards `108×80 → 58×55 mm`) across four independent geometry, DRC, timing, and electromagnetic field engines — pushing the Zynq-7020 Pareto frontier from **`70.930`** (`zynq_codex_flyby_tuned`) to **`78.225`** (`zynq_xp_compact_46x45_t_topology`, `0/0` dual DRC, `SPEC-1 = 0.0000 mm / 0v`, `SE±10% = 94.66%`, `Diff±10% = 94.59%`, `mNEXT = 5.995%`) and achieving **`5.005%` `mNEXT`** on `72×64 mm` `t_topology`:
+## Route a design
 
-1. **Placement Density (`placement_density.py`, 20%):** Exact `Edge.Cuts` polygon extraction, per-side (`F.Cu`/`B.Cu`) component courtyard utilization, XY projected union, convex-hull/AABB packing ratios, active DDR pin density (`pins/cm²`), controller-to-DRAM courtyard gap, DRAM center-to-center pitch, and per-side STRtree overlap verification (`0.0000 mm²` on all 46 boards; strict monotonicity on both Zynq-7020 `43×43 (54.16) > 45×43 (53.38) > 46×45 (50.61) > 52×50 (45.14) > 72×64 (35.79)` and Kintex-7 `58×55 (61.98) > 72×64 (51.37) > 80×68 (46.70) > 108×80 (36.76)`).
-2. **Routing Density, Whole-Routing-Area Outlines & Perpendicular `3W` Channel Calipers (`routing_density.py` + `channel_heatmap.py`, 15%):** Buffered Shapely union of routed HS copper enclosed by **AABB**, **Convex Hull**, and **Concave Alpha-Outline** (`union.buffer(+2.5 mm).buffer(-2.0 mm)`), wirelength per alpha/hull area (`mm/mm²`), outer copper fill %, `F.Cu`/`B.Cu` share, inner-plane HS trace length, Prim octile-MST detour ratio, and discrete perpendicular (`⊥`) `3W` gap-capacity caliper rungs (`GapRung`, `CorridorGaugeRung`).
-3. **Routing Quality, Uncontrolled-Via Skew & Memory Specs (`quality_metrics.py`, 35%):** Read-only SHA-256 cached KiCad 10.0.9 DRC (`--refill-zones` + as-saved in `%TEMP%\ddr_eval_drc_cache\`), 4-layer (`F.Cu/In1.Cu/In2.Cu/B.Cu`) copper graph extraction, `G6` length parity, dangling stub detection, octilinear bend purity, `3W` spacing, return-path GND stitching coverage (`<= 1.50 mm`), **uncontrolled-via-length (`via_controlled_length_assumed = False`, `0.0 mm / 0.0 ps` per via)** pure-trace skew `ΔL (mm)` + `Δvias`, and **Xilinx UG933 / UG586 / JEDEC JESD79-3F (`MT41K256M16TW-107`)** `SPEC-1..SPEC-5` memory-spec auditing.
-4. **2D Inhomogeneous Laplace PDE & MTL Modal EM Field Solver (`em_solver.py`, 30%):** Vertex-centered finite-volume quasi-static 2D Laplace PDE (`div(eps * grad(phi)) = 0` for SPD Maxwell capacitance `C` and vacuum `C0 -> L = mu0 * eps0 * inv(C0)`) across `JLC04161H-3313` and `JLC04161H-7628` conformal soldermask/prepreg/core cross-sections (zero closed-form heuristics), 2M-port modal eigendecomposition for single-aggressor and true M-conductor multi-aggressor NEXT/FEXT (`1.35 V` swing, `t_r = 150 ps`), `S31`/`S41` at `800 MHz`, reference-plane macro void/split crossings, and accordion self-coupling delay push-out.
-
-See [benchmarks/EVALUATION_REPORT.md](benchmarks/EVALUATION_REPORT.md) for the complete 46-board scorecard, Before vs. After Pareto push, perpendicular `3W` channel gauges, and dark-theme dashboards under `benchmarks/eval_plots/`.
-
-## Multi-Layer (`2/4/6/8L`) RL Testcase & Trajectory Database
-
-The `ddr_router.rl_dataset` package (`src/ddr_router/rl_dataset/`) and `benchmarks/rl_testcase_db/` provide a **26-board multi-stackup contextual-bandit / offline-RL benchmark** (`16` plane-less `JLC02161H-2L` bus-to-bus permutation boards across `same_0deg`, `rot90`, `reversed`, and `randomized` regimes with strict `enable_pin_swap=False` + `10` condensed `4L / 6L / 8L` DDR3L subsystems with `0.0000 mm²` courtyard overlap) and **`176` causal `(state, action, outcome, advantage)` JSONL trajectories** (`rl_routing_dataset.jsonl`):
-
-- **2D Laplace FVM Stripline Physics & Area Condensation (`8L < 6L < 4L`):** Verifies $\mathbf{L}\,\mathbf{C}_0 = \mu_0 \varepsilon_0 \mathbf{I}$ (`rtol < 1e-11`), $Z_0 \in [50.95, 52.76]\ \Omega$, and TEM stripline delay `6.852 ps/mm > 6.5 ps/mm >` outer microstrip delay across `JLC06161H-3313` (`In2.Cu, In3.Cu`) and `JLC08161H-3313` (`In2.Cu, In3.Cu, In5.Cu`), condensing Zynq-7020 `72×64 -> 43×43 -> 38×41.5 -> 37×40.5 mm` (`-67.5%`) and Kintex-7 `108×80 -> 71×73.5 -> 64.5×68 -> 60×66.5 mm` (`-53.8%`).
-- **Pass-1 Uniform Baseline vs. 7-Regime Fine-Tuned Pass-2:** Single-shot deterministic XP routing (`auto_calibrate=False, native_seed=1`) improves net completion from **`25/26 (96.2%) -> 26/26 (100.0%)`**, KiCad 10 DRC-clean boards from **`20/26 -> 21/26`** (`16/16` DRC-clean on `2L`, `0`-via planar river routing on all `8` `2L_same` + `2L_rot90` boards), `6L/8L` inner-stripline copper share from **`39.01% -> 44.26%`** (`41.22%` on `6L`, `48.32%` on `8L`), and mean scalar RL reward from **`111.68 -> 127.92 (+16.25)`**.
-
-See [benchmarks/RL_TESTCASE_DATABASE_REPORT.md](benchmarks/RL_TESTCASE_DATABASE_REPORT.md) for the complete 26-case Pass-1 vs. Pass-2 tables, per-regime fine-tuned policy, area-condensation progression, dataset schema, and the 3 dark-theme RL galleries (`rl_pass1_vs_pass2_dashboard.png`, `rl_bus2l_gallery.png`, `rl_multilayer_condensation_gallery.png`).
-
-## Quick Start (Windows PowerShell)
-
-```powershell
-# 1. Route a Zynq-7020 2x DDR3L board (default --engine xp, fly_by on JLC04161H-3313)
-C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe route `
-  --input C:\Users\andy1\github\ddr-router-test\examples\zynq7020_ddr3_unrouted.kicad_pcb `
-  --output C:\Users\andy1\github\ddr-router-test\examples\zynq7020_ddr3_routed_flyby.kicad_pcb `
-  --topology fly_by --stackup JLC04161H-3313 `
-  --render-dir C:\Users\andy1\github\ddr-router-test\benchmarks\renders
-
-# 2. Route a Kintex-7 XC7K325T-FFG900 4x Inline DDR3L board (e.g. 2-level binary H/T-tree)
-C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe route `
-  --input C:\Users\andy1\github\ddr-router-test\examples\kintex7_7k325t_4x_ddr3_unrouted.kicad_pcb `
-  --output C:\Users\andy1\github\ddr-router-test\examples\kintex7_7k325t_4x_ddr3_routed_t_topology.kicad_pcb `
-  --topology t_topology --stackup JLC04161H-3313 `
-  --render-dir C:\Users\andy1\github\ddr-router-test\benchmarks\renders
-
-# 3. Run independent G0..G6 quality gate & KiCad 10 DRC audit
-C:\Users\andy1\github\ddr-router-test\.venv\Scripts\python.exe -m ddr_router.verify.xp_gate `
-  --pcb C:\Users\andy1\github\ddr-router-test\examples\zynq7020_ddr3_routed_flyby.kicad_pcb `
-  --topology fly_by
-
-# 4. Generate dual-mode & split-layer renders (by_layer, by_group, layer_vs_group, fcu_bcu_by_group)
-C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe render `
-  --input C:\Users\andy1\github\ddr-router-test\examples\kintex7_7k325t_4x_ddr3_routed_flyby.kicad_pcb `
-  --out-dir C:\Users\andy1\github\ddr-router-test\benchmarks\renders --prefix kintex7_flyby
-
-# 5. Run the 4D DDR PCB evaluation engine (Placement/Routing Density, Skew/Vias, 2D Laplace EM)
-C:\Users\andy1\github\ddr-router-test\.venv\Scripts\ddr-router.exe evaluate `
-  --task all --workers 8 --plots `
-  --output-dir C:\Users\andy1\github\ddr-router-test\benchmarks
-
-# 6. Run Pass-1 / 7-Regime Fine-Tune / Pass-2 RL sweeps across all 26 2/4/6/8-layer testcases
-C:\Users\andy1\github\ddr-router-test\.venv\Scripts\python.exe `
-  C:\Users\andy1\github\ddr-router-test\benchmarks\run_rl_database_passes.py --workers 8
-
-# 7. Run the complete automated test suite (341 tests across 36 suites)
-C:\Users\andy1\github\ddr-router-test\.venv\Scripts\python.exe -m pytest C:\Users\andy1\github\ddr-router-test\tests -v
+```sh
+ddr-router route-design --input examples/interfaces/custom_x8.yaml --output out/custom.kicad_pcb --report out/custom.json --plot out/custom.png
+ddr-router plot-ddr --report out/custom.json --output out/guide.svg
+ddr-router check-ddr --input out/custom.kicad_pcb --interface examples/interfaces/custom_x8.yaml --report out/custom_check.json
+ddr-router route-design --input examples/interfaces/shuffled_x8.yaml --output out/shuffled.kicad_pcb --report out/shuffled.json --plot out/shuffled.png --attempts 12 --search-budget 59 --first-pass
+ddr-router route-ddr --input examples/experimental/zynq_4layer_placed.kicad_pcb --interface examples/interfaces/zynq_4layer.yaml --output out/x32.kicad_pcb --report out/x32.json --plot out/x32.svg
+ddr-router check-ddr --input out/x32.kicad_pcb --interface examples/interfaces/zynq_4layer.yaml --report out/check.json
 ```
 
-See [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md) for local KiCad 10 (`kicad-cli.exe`), MSVC ARM64, and `.venv` environment setup details, [benchmarks/EVALUATION_REPORT.md](benchmarks/EVALUATION_REPORT.md) for the comprehensive 46-board 4D evaluation report & 2D EM dashboards, and [benchmarks/benchmark_scorecard.md](benchmarks/benchmark_scorecard.md) for the 7-tier 30-board routing benchmark scorecard.
+Use a separate output path. The commands return a nonzero status on failed checks. A failed candidate can still be written for diagnosis. Inspect `failures`, `warnings`, `checks`, and any `pin_swaps` before using a board.
+
+```python
+from ddr_router import Guide, MemoryDesign, plot_ddr, route_design
+
+design = MemoryDesign.load("examples/interfaces/custom_x8.yaml")
+design.interface.stackup = "JLC06161H-3313"
+design.interface.guides = [
+    Guide(nets=["sample+"], layer="In3.Cu", bounds_mm=(5, 5, 9, 15), penalty=30)
+]
+report = route_design(design, "out/guided.kicad_pcb")
+plot_ddr(report, "out/guided.png", interface=design.interface)
+print(report.passed, report.failures, report.routing_area_mm2, report.runtime_s)
+```
+
+The optional `--plot` writes PNG, SVG, or PDF. On the left, dashed lines show the planned channels, diamonds mark junctions, solid dark lines show coupled backbones and dotted boxes mark user corridors. The right panel shows the final copper at the same scale. For a search, call `plot_ddr(result.best, ...)`. New reports store the resolved interface. Reopen a saved plan with `plot_ddr(RouteReport.load("out/custom.json"), "out/guide.svg")` or use `plot-ddr`. Keep the JSON beside its board or use `--pcb` to locate it. An audit alone cannot recover the original plan.
+
+### Supply a new controller or memory
+
+- **Placed KiCad board** · Use `MemoryInterface` with `route_ddr` or `evaluate_ddr`. Use your actual net names or a pad selector such as `{ref: U17, pad: B4}`. Declare the source, ordered memories, one clock pair, data lanes, commands, optional resets, stackup, and device limits. Each lane has one receiving memory, DQ signals, a strobe pair, and an optional mask.
+- **Package map** · Use `MemoryDesign` with `route_design`. Supply a grid of rows with pitch and diameter or individual named balls with `xy_mm` relative to the package center. In a row, `null` omits a ball and `'-'` creates an unused pad. Rotations use multiples of 90 degrees. Set every package's `at_mm` and the board size for fixed placement, or omit positions for automatic placement. The generated board is a DDR breakout. Add the actual power network, termination, decoupling, and non-DDR circuitry to a production design.
+- **Guidance** · `guides` are soft rectangular preferences in board millimeters, ordered as xmin, ymin, xmax, ymax. A signal-layer name is optional. A strobe layer request applies to both rails. Routed reports expose the user requests, the planner's sketch or aligned channels, and the differential backbone geometry under `routing_guides`. The planner can bypass a sketch when it locks coupled pairs. Final copper can differ after tuning.
+- **Pin swapping** · `allow_dq_swaps` defaults to false. Only enable it when the devices and controller configuration permit exchanging DQ balls within one lane. Reconcile the reported changes with your schematic before fabrication.
+- **Timing** · Override the [limits](src/ddr_router/interface.py) with the controller and memory requirements. Set `flight_time.via_ps` and `flight_time.pads_ps` by reference and pad number for known package delays. The default uses board trace delay and zero extra via and package delay.
+
+The supported DDR presets are `JLC04161H-3313`, `JLC06161H-3313`, and `JLC08161H-3313`. The data model covers one clock domain with point-to-point data groups. The tested devices use DDR3/DDR3L. New pinouts, shared buses, and timing budgets can be infeasible. The library does not infer electrical limits from a device name.
+
+## Measured results
+
+Each row is one end-to-end run with the packaged policy, warm native builds, and serial benchmarks on ARM64 macOS with KiCad 10.0.9. Times include saved-board verification. Area is the projected DDR routing envelope from the alpha outline, measured once across signal layers. Different placements and topologies prevent attributing area differences to layer count alone.
+
+| Design | Layers | Paths | Time (s) | Covered (mm²) | Board (mm²) | Worst DQ (ps) | Worst command (ps) | NEXT (%) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [Synthetic x8](examples/verified/custom_4layer.json) | 4 | 23 | 1.87 | 112.02 | 320 | 0.753 | 19.368 | 1.52 |
+| [Synthetic x8](examples/verified/custom_6layer.json) | 6 | 23 | 2.24 | 112.01 | 320 | 0.628 | 19.615 | 1.27 |
+| [Synthetic x8](examples/verified/custom_8layer.json) | 8 | 23 | 1.80 | 112.01 | 320 | 0.628 | 19.615 | 1.27 |
+| [Single memory x16](examples/verified/single_6layer.json) | 6 | 76 | 16.05 | 398.68 | 1113 | 9.738 | 72.658 | 4.65 |
+| [Zynq x32 T](examples/verified/zynq_4layer.json) | 4 | 125 | 48.96 | 1155.73 | 1801.36 | 9.313 | 124.277 | 7.48 |
+| [Zynq x32 fly-by](examples/verified/zynq_6layer.json) | 6 | 125 | 31.17 | 775.43 | 1720 | 9.956 | 109.118 | 8.58 |
+| [Zynq x32 T](examples/verified/zynq_8layer.json) | 8 | 125 | 43.14 | 615.77 | 1537.5 | 9.261 | 120.519 | 3.67 |
+
+All seven [saved examples](examples/verified) passed KiCad DRC before and after refill and the configured engineering checks. The x32 designs each passed 36 data-to-strobe and 48 command-to-clock comparisons. Each check enforces **both** physical length and modeled delay, with these defaults.
+
+| Check | Threshold |
+|---|---|
+| Intra-pair skew | 0.25 mm and 2 ps, equal via counts |
+| DQ or DM relative to local DQS | 1.65 mm and 10 ps, equal byte via counts |
+| Address, command, or control relative to local CK | 20 mm and 125 ps |
+| Byte and command via budgets | 2 and 4 per path |
+| Estimated worst multi-aggressor NEXT | At most 10% |
+| Estimated impedance within 10% of target | At least 90% of single-ended and differential length |
+| Weakest differential pair coupling | At least 80% of exposed length |
+
+The smallest command-length margin on the four-layer design is 0.636 mm. The checker measures to the centers of pads and vias, and applies the specified vertical and package delays separately. Treat the numbers as model-based screening. The archived six- and eight-layer PCBs declare dielectric spacings that differ from the selected JLC presets. The reports flag this discrepancy. Confirm stackup, materials, package delay, termination, and signal integrity against the actual devices and fabricator before release.
+
+![Routing guide, final copper, and timing distributions for three Zynq x32 layouts](docs/figures/zynq_comparison.png)
+
+[Synthetic x8 guides and copper](docs/figures/custom_4layer.png) · [Shuffled x8 guides and copper](docs/figures/shuffled_4layer.png) · [Single-memory x16 guides and copper](docs/figures/single_6layer.png) · [Inspect the four-layer clock and command paths on both sides](docs/figures/zynq_4layer_copper.png)
+
+## Experimental Kintex-7 row
+
+Use `python benchmarks/benchmark_memory.py --output out/row --cases kintex7_4layer` to route the [terminated x64 input](examples/experimental/kintex7_4layer_placed.kicad_pcb) with [its limits](examples/interfaces/kintex7_4layer.yaml). A failing electrical check returns a nonzero status. The 83.6 × 75.7 mm board includes 35 resistors. Its shared command tracks and staged differential escapes connect all 115 DDR nets and 223 paths. The saved and refilled files passed KiCad DRC in the measured 26.89 s run.
+
+This board still fails electrical screening. The worst data skew was 33.48 mm and 204.77 ps, estimated worst NEXT was 14.06%, and 86.29% of the single-ended length met impedance tolerance. The web example measures IC paths in a different placement.
+
+## Policy and search
+
+The packaged contextual bandit estimates action rewards using measured routing trials with similar geometry, layer count, access, pin ordering, and topology. It chooses routing settings such as via cost, escape opening, strobe layers and clock length reserve. The native router constructs copper. Complete verified designs rank above failed ones, with a preference for smaller covered area. `optimize_ddr` can explore multiple actions and allowed channel widths, choosing the smallest verified absolute area. Set `first_pass=True` (CLI `--first-pass`) to stop at the first verified solution. Its search budget limits new attempts. Each running attempt finishes verification.
+
+```python
+from ddr_router import AreaPolicy, MemoryDesign, optimize_ddr
+
+model = AreaPolicy.load()
+result = optimize_ddr(MemoryDesign.load("examples/interfaces/custom_x8.yaml"),
+                      "out/best.kicad_pcb", policy=model, attempts=4,
+                      channels_mm=(4.0, 6.0), search_budget_s=55)
+model.save("out/local-policy.json")
+print(result.passed, result.best.routing_area_mm2, result.runtime_s)
+```
+
+Use `--policy` to load a local checkpoint and `--learn` to record new observations. The shipped policy includes 585 outcomes across 77 layouts, including the dense four-layer Zynq case. The detailed training records were rechecked on retained copper using center-to-center path lengths. Older records with partial metrics supply a prior and cannot earn the verified reward. Reference boards demonstrate reproducibility. The separate generalization tests use held-out pitch, geometry, rotations or pin maps.
+
+| Evaluation cases | Fixed settings | One learned action | Learned with retries |
+|---|---:|---:|---:|
+| [Aligned pin banks](benchmarks/area_policy/transfer.json) | 15/15 | 15/15 | Not run |
+| [Shuffled development maps](benchmarks/area_policy/shuffled.json) | 3/18 | 12/18 | [18/18](benchmarks/area_policy/retry.json) |
+| [Shuffled holdouts](benchmarks/area_policy/holdout/shuffled.json) | 8/18 | 15/18 | [18/18](benchmarks/area_policy/holdout/retry.json) |
+
+Across the 15 aligned layouts, covered area fell from 2,811.42 to 2,788.58 mm² (0.81% less). Some individual layouts grew. Seeds 105 and 919 informed the escape strategy. The fresh holdouts used seeds 4027 and 6271. For the six fresh layouts passing both fixed settings and the first policy action, total covered area changed from 1,021.60 to 1,018.67 mm². The longest serial holdout search took 29.45 seconds including verification, with a 59-second launch budget. These results cover synthetic single-memory x4, x8 and x16 pin banks on three stackups. They do not guarantee a solution for any arbitrary pinout or a hard runtime bound.
+
+![Held-out area changes and completion counts](docs/figures/policy_transfer.png)
+
+## Reproduction and source map
+
+```sh
+python benchmarks/benchmark_memory.py --output examples/verified
+python benchmarks/benchmark_transfer.py --output benchmarks/area_policy --jobs 3
+python benchmarks/benchmark_shuffled.py --output benchmarks/area_policy --jobs 3
+python benchmarks/benchmark_shuffled.py --output benchmarks/area_policy --arms policy --attempts 16 --search-budget 59
+python benchmarks/benchmark_shuffled.py --output benchmarks/area_policy/holdout --seeds 4027 6271 --jobs 2
+python benchmarks/benchmark_shuffled.py --output benchmarks/area_policy/holdout --seeds 4027 6271 --arms policy --attempts 16 --search-budget 59
+python benchmarks/render_ddr_results.py
+python benchmarks/train_area_policy.py --output out/model.json --report out/validation.json
+python -m pytest -q
+```
+
+| Task | Start here |
+|---|---|
+| Integrate a PCB or package map | [Public API](src/ddr_router/api.py), [interface](src/ddr_router/interface.py), [placement](src/ddr_router/design.py) |
+| Search placements and routing settings | [Search](src/ddr_router/search.py), [area policy](src/ddr_router/rl_planner/area_policy.py), [measured trials](benchmarks/area_policy) |
+| Inspect the router | [Pipeline](src/ddr_router/xp/pipeline_v2.py), [differential routing](src/ddr_router/xp/diff_pair_backbone.py), [native engine](src/ddr_router/xp/native_octilinear.cpp) |
+| Check a route | [Geometry and timing](src/ddr_router/eval/quality_metrics.py), [electrical model](src/ddr_router/eval/em_solver.py), [KiCad DRC](src/ddr_router/verify/kicad_drc.py) |
+| Inspect historical benchmarks | [Evaluation report](benchmarks/EVALUATION_REPORT.md), [26-case dataset](benchmarks/RL_TESTCASE_DATABASE_REPORT.md), [scorecard](benchmarks/benchmark_scorecard.md) |

@@ -30,6 +30,7 @@ from shapely.geometry import LineString
 
 from ..config.presets import build_preset_config
 from ..config.schema import ByteLaneConfig, RouterConfig
+from ..io.kicad_mod import find_kicad_footprint_root
 from ..io.kicad_reader import read_kicad_pcb
 from ..io.sexp_codec import find_all_children, find_child, loads_sexp
 from ..model.board import BoardModel
@@ -38,13 +39,14 @@ from .hs_auditor import audit_board
 from .kicad_drc import DRCReport, run_kicad_drc
 from .renderer import render_board_views
 
-_DEFAULT_FP_LIB = Path(r"C:\Program Files\KiCad\10.0\share\kicad\footprints")
 _OFFICIAL_MOD_PATHS = {
-    "U1_CLG400": _DEFAULT_FP_LIB / "Package_BGA.pretty" / "Xilinx_CLG400.kicad_mod",
-    "U1_FFG900": _DEFAULT_FP_LIB / "Package_BGA.pretty" / "Xilinx_FFG900_FFG901.kicad_mod",
-    "DRAM": _DEFAULT_FP_LIB / "Package_BGA.pretty" / "Micron_FBGA-96_7.5x13.5mm_Layout9x16_P0.8mm.kicad_mod",
-    "R": _DEFAULT_FP_LIB / "Resistor_SMD.pretty" / "R_0402_1005Metric.kicad_mod",
-    "C": _DEFAULT_FP_LIB / "Capacitor_SMD.pretty" / "C_0402_1005Metric.kicad_mod",
+    "U1_CLG400": "Package_BGA.pretty/Xilinx_CLG400.kicad_mod",
+    "U1_FFG900": "Package_BGA.pretty/Xilinx_FFG900_FFG901.kicad_mod",
+    "DRAM": "Package_BGA.pretty/Micron_FBGA-96_7.5x13.5mm_Layout9x16_P0.8mm.kicad_mod",
+    "R": "Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod",
+    "C": "Capacitor_SMD.pretty/C_0402_1005Metric.kicad_mod",
+    "R_0201": "Resistor_SMD.pretty/R_0201_0603Metric.kicad_mod",
+    "C_0201": "Capacitor_SMD.pretty/C_0201_0603Metric.kicad_mod",
 }
 
 BoardProfileName = Literal["zynq7020_2x_ddr3", "kintex7_4x_ddr3"]
@@ -164,7 +166,7 @@ def detect_board_profile(raw_ast: Sequence[Any]) -> BoardProfileName:
 
 def build_profile_config(
     profile: BoardProfileName,
-    stackup: Literal["JLC04161H-3313", "JLC04161H-7628"] = "JLC04161H-3313",
+    stackup: Literal["JLC04161H-3313", "JLC06161H-3313", "JLC08161H-3313"] = "JLC04161H-3313",
     topology: Literal["fly_by", "t_topology", "daisy_chain", "star", "multidrop"] = "fly_by",
 ) -> RouterConfig:
     """Build a RouterConfig matching the detected board profile (`2×` or `4×` inline DDR3L)."""
@@ -741,7 +743,7 @@ def evaluate_xp_gates(
     pcb_path: Union[str, Path],
     *,
     topology: Literal["fly_by", "t_topology", "daisy_chain", "star", "multidrop"] = "fly_by",
-    stackup: Literal["JLC04161H-3313", "JLC04161H-7628"] = "JLC04161H-3313",
+    stackup: Literal["JLC04161H-3313", "JLC06161H-3313", "JLC08161H-3313"] = "JLC04161H-3313",
     profile: Literal["auto", "zynq7020_2x_ddr3", "kintex7_4x_ddr3"] = "auto",
     config: Optional[RouterConfig] = None,
     thresholds: Optional[XPGateThresholds] = None,
@@ -842,9 +844,14 @@ def evaluate_xp_gates(
     missing_models: List[str] = []
     official_pads: Dict[str, Dict[str, Dict[str, Tuple[float, float]]]] = {}
     if th.verify_official_kicad_mods:
-        for k, mpath in _OFFICIAL_MOD_PATHS.items():
-            if mpath.exists():
-                official_pads[k] = _parse_official_mod_pads(mpath)
+        try:
+            root = find_kicad_footprint_root()
+        except FileNotFoundError:
+            fp_mismatches.append("KiCad footprint library unavailable")
+        else:
+            for k, rel_path in _OFFICIAL_MOD_PATHS.items():
+                if (root / rel_path).is_file():
+                    official_pads[k] = _parse_official_mod_pads(root / rel_path)
 
     dram_ref_set = set(th.expected_dram_refs)
     for ref, fp in sorted(board.footprints.items()):
@@ -856,7 +863,11 @@ def evaluate_xp_gates(
             if ref == "U1"
             else ("DRAM" if ref in dram_ref_set else ("R" if ref.startswith("R") else ("C" if ref.startswith("C") else None)))
         )
-        if not official_pads or off_key not in official_pads:
+        if off_key in ("R", "C") and fp.library_id.endswith(f"{off_key}_0201_0603Metric"):
+            off_key += "_0201"
+        if th.verify_official_kicad_mods and official_pads and off_key and off_key not in official_pads:
+            fp_mismatches.append(f"{ref}: missing {_OFFICIAL_MOD_PATHS.get(off_key, off_key)}")
+        if off_key not in official_pads:
             continue
         opads = official_pads[off_key]
         if len(fp.pads) != len(opads):
@@ -1152,7 +1163,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(
         "--stackup",
         default="JLC04161H-3313",
-        choices=("JLC04161H-3313", "JLC04161H-7628"),
+        choices=("JLC04161H-3313", "JLC06161H-3313", "JLC08161H-3313"),
     )
     parser.add_argument(
         "--profile",

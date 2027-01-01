@@ -84,7 +84,7 @@ def _make_spec(
 
 
 def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSpec, ...]:
-    """Build and validate the complete 46-board evaluation catalog (25 Zynq + 21 Kintex-7)."""
+    """Validate the tracked boards and any available read-only external references."""
     root = Path(repo_root).resolve() if repo_root is not None else _DEFAULT_REPO_ROOT
     specs: List[BoardSpec] = []
 
@@ -141,6 +141,9 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
         ),
     )
     for bid, stem, topo, note in codex_t1:
+        rel_pcb = f"baseline_codex/results/{stem}.kicad_pcb"
+        if not (root / rel_pcb).is_file():
+            continue
         specs.append(
             _make_spec(
                 root=root,
@@ -149,7 +152,7 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
                 tier="baseline_codex",
                 topology=topo,
                 stackup="JLC04161H-3313",
-                rel_pcb=f"baseline_codex/results/{stem}.kicad_pcb",
+                rel_pcb=rel_pcb,
                 readonly=True,
                 notes=note,
             )
@@ -353,6 +356,9 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
         ),
     )
     for bid, stem, topo, note in codex_t2_full:
+        rel_pcb = f"baseline_codex/kintex7/results/{stem}.kicad_pcb"
+        if not (root / rel_pcb).is_file():
+            continue
         specs.append(
             _make_spec(
                 root=root,
@@ -361,7 +367,7 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
                 tier="baseline_codex_108x80",
                 topology=topo,
                 stackup="JLC04161H-3313",
-                rel_pcb=f"baseline_codex/kintex7/results/{stem}.kicad_pcb",
+                rel_pcb=rel_pcb,
                 readonly=True,
                 notes=note,
             )
@@ -370,6 +376,9 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
     # 3. baseline_codex Kintex-7 placement compaction sweep (7 intermediate sizes, read-only)
     compact_sizes = ("80x68", "72x64", "64x60", "64x57", "60x59", "60x56", "58x58")
     for sz in compact_sizes:
+        rel_pcb = f"baseline_codex/kintex7/compact/results/{sz}/routed.kicad_pcb"
+        if not (root / rel_pcb).is_file():
+            continue
         specs.append(
             _make_spec(
                 root=root,
@@ -378,7 +387,7 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
                 tier="baseline_codex_compact",
                 topology="multidrop",
                 stackup="JLC04161H-3313",
-                rel_pcb=f"baseline_codex/kintex7/compact/results/{sz}/routed.kicad_pcb",
+                rel_pcb=rel_pcb,
                 readonly=True,
                 notes=f"Codex Kintex-7 compact placement sweep ({sz} mm)",
             )
@@ -418,6 +427,9 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
         ),
     )
     for bid, stem, topo, note in compact_58x55:
+        rel_pcb = f"baseline_codex/kintex7/compact/results/58x55/{stem}.kicad_pcb"
+        if not (root / rel_pcb).is_file():
+            continue
         specs.append(
             _make_spec(
                 root=root,
@@ -426,7 +438,7 @@ def build_catalog(repo_root: Optional[Union[str, Path]] = None) -> Tuple[BoardSp
                 tier="baseline_codex_compact_58x55",
                 topology=topo,
                 stackup="JLC04161H-3313",
-                rel_pcb=f"baseline_codex/kintex7/compact/results/58x55/{stem}.kicad_pcb",
+                rel_pcb=rel_pcb,
                 readonly=True,
                 notes=note,
             )

@@ -121,6 +121,8 @@ class RLStateFeatures:
     min_clearance_mm: float
     channel_capacity_ratio_kappa: float
     p15_free_3w_tracks: float
+    # Additional bandit context. Keep the PPO/CEM vector schema intact.
+    surface_access: Optional[float] = None
 
     FEATURE_NAMES: ClassVar[Tuple[str, ...]] = (
         "num_copper_layers",
@@ -174,6 +176,7 @@ class RLStateFeatures:
             "min_clearance_mm": float(self.min_clearance_mm),
             "channel_capacity_ratio_kappa": float(self.channel_capacity_ratio_kappa),
             "p15_free_3w_tracks": float(self.p15_free_3w_tracks),
+            "surface_access": self.surface_access,
         }
 
     @classmethod
@@ -201,6 +204,7 @@ class RLStateFeatures:
             min_clearance_mm=float(data["min_clearance_mm"]),
             channel_capacity_ratio_kappa=float(data["channel_capacity_ratio_kappa"]),
             p15_free_3w_tracks=float(data["p15_free_3w_tracks"]),
+            surface_access=float(data["surface_access"]) if data.get("surface_access") is not None else None,
         )
 
 
@@ -223,10 +227,29 @@ class RLActionParams:
     max_accordion_amplitude_mm: float = 4.8
     elastic_tauten_rounds: int = 4
     elastic_xtalk_rounds: int = 4
+    # 0 selects the back layer. Positive entries index the inner signal layers.
+    strobe_pattern: Tuple[int, ...] = ()
+    native_seed: int = 1
+    surface_data: bool = False
+    surface_clock: bool = False
+    aligned_channel: bool = False
+    strobe_headroom_mm: float | None = None
+    clock_stem_mm: float | None = None
+    clock_branch_mm: float | None = None
+    compact_escapes: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "pass_name": str(self.pass_name),
+            "strobe_pattern": list(self.strobe_pattern),
+            "native_seed": int(self.native_seed),
+            "surface_data": self.surface_data,
+            "surface_clock": self.surface_clock,
+            "aligned_channel": self.aligned_channel,
+            "strobe_headroom_mm": self.strobe_headroom_mm,
+            "clock_stem_mm": self.clock_stem_mm,
+            "clock_branch_mm": self.clock_branch_mm,
+            "compact_escapes": self.compact_escapes,
             "via_cost": int(self.via_cost),
             "spread_cost": int(self.spread_cost),
             "ortho_layer_bias": float(self.ortho_layer_bias),
@@ -247,6 +270,15 @@ class RLActionParams:
     def from_dict(cls, data: Mapping[str, Any]) -> "RLActionParams":
         return cls(
             pass_name=str(data.get("pass_name", "pass1_baseline")),
+            strobe_pattern=tuple(int(v) for v in data.get("strobe_pattern", ())),
+            native_seed=int(data.get("native_seed", 1)),
+            surface_data=bool(data.get("surface_data", False)),
+            surface_clock=bool(data.get("surface_clock", False)),
+            aligned_channel=bool(data.get("aligned_channel", False)),
+            strobe_headroom_mm=_opt_float(data.get("strobe_headroom_mm")),
+            clock_stem_mm=_opt_float(data.get("clock_stem_mm")),
+            clock_branch_mm=_opt_float(data.get("clock_branch_mm")),
+            compact_escapes=bool(data.get("compact_escapes", False)),
             via_cost=int(data.get("via_cost", 420)),
             spread_cost=int(data.get("spread_cost", 6)),
             ortho_layer_bias=float(data.get("ortho_layer_bias", 0.0)),

@@ -100,6 +100,8 @@ class DDRNetGroups:
     power_net_ids: Set[int] = field(default_factory=set)
     vtt_net_ids: Set[int] = field(default_factory=set)
     vref_net_ids: Set[int] = field(default_factory=set)
+    explicit_source: Optional[str] = None
+    explicit_drams: List[str] = field(default_factory=list)
 
     @property
     def all_ddr_net_ids(self) -> Set[int]:
@@ -108,7 +110,7 @@ class DDRNetGroups:
         }
 
     def get(self, net_id: int) -> NetSpec:
-        return self.specs_by_id.get(
-            net_id,
-            NetSpec(net_id=net_id, name=f"NET_{net_id}", signal_class=SignalClass.OTHER),
-        )
+        spec = self.specs_by_id.get(net_id)
+        if spec is not None:
+            return spec
+        return NetSpec(net_id=net_id, name=f"NET_{net_id}", signal_class=SignalClass.OTHER)

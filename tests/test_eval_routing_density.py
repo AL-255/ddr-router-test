@@ -242,7 +242,12 @@ def test_real_boards_across_all_families(
     expected_hs: int,
     check_inner: bool,
 ) -> None:
-    spec = get_board(board_id)
+    try:
+        spec = get_board(board_id)
+    except KeyError:
+        if "codex_" in board_id or "compact_58x55" in board_id:
+            pytest.skip(f"External reference {board_id} is unavailable")
+        raise
     m = evaluate_routing_density(spec.pcb_path, spec=spec)
 
     assert m.hs_net_count == expected_hs
@@ -271,6 +276,18 @@ def test_real_board_comparative_sanity() -> None:
     z_xp = evaluate_routing_density(
         get_board("zynq_xp_flyby").pcb_path, spec=get_board("zynq_xp_flyby")
     )
+    # XP routes far tighter and more directly than the sprawling Zynq baseline
+    assert z_xp.routing_alpha_area_mm2 < 0.65 * z_base.routing_alpha_area_mm2
+    assert z_xp.octile_detour_ratio < z_base.octile_detour_ratio
+    assert z_xp.routing_density_score_100 > z_base.routing_density_score_100 + 30.0
+
+
+def test_external_kintex_comparative_sanity() -> None:
+    try:
+        get_board("kintex7_codex_108x80_guided_tuned")
+        get_board("kintex7_compact_58x55_guided_tuned")
+    except KeyError:
+        pytest.skip("External Kintex-7 comparison boards are unavailable")
     k_108 = evaluate_routing_density(
         get_board("kintex7_codex_108x80_guided_tuned").pcb_path,
         spec=get_board("kintex7_codex_108x80_guided_tuned"),
@@ -279,11 +296,6 @@ def test_real_board_comparative_sanity() -> None:
         get_board("kintex7_compact_58x55_guided_tuned").pcb_path,
         spec=get_board("kintex7_compact_58x55_guided_tuned"),
     )
-
-    # XP routes far tighter and more directly than the sprawling Zynq baseline
-    assert z_xp.routing_alpha_area_mm2 < 0.65 * z_base.routing_alpha_area_mm2
-    assert z_xp.octile_detour_ratio < z_base.octile_detour_ratio
-    assert z_xp.routing_density_score_100 > z_base.routing_density_score_100 + 30.0
 
     # Compact 58x55 Kintex-7 packs routing into much smaller area & higher board utilization
     assert k_58.routing_alpha_area_mm2 < 0.65 * k_108.routing_alpha_area_mm2

@@ -22,7 +22,7 @@ struct Pad {
 
 struct Layout {
     int period, half_pitch, track_pitch, clock_y, window, beam;
-    std::vector<Pad> pads;
+    std::vector<Pad> pads, obstacles;
     int negative() const { return int(pads.size()) - 2; }
     int positive() const { return int(pads.size()) - 1; }
 };
@@ -39,6 +39,58 @@ inline int capacity(Pad lower, Pad upper, int period, int count) {
     int gap = 2;
     while (gap <= count && dy >= 2 * gap + 4 - std::max(0, dx - gap)) ++gap;
     return gap - 1;
+}
+
+// A fixed via sits between tracks. Its rank counts the tracks above it.
+// Each directed edge bounds the difference of ranks. Propagating the
+// bounds through intervening vias finds bottlenecks in a staggered fence.
+inline int limit(Pad a, Pad b, int period, int count) {
+    if (a.id >= 0 && b.id >= 0) return capacity(b, a, period, count);
+    int dx = std::abs(a.x - b.x), dy = b.y - a.y;
+    dx = std::min(dx, period - dx);
+    const bool fixed = a.id < 0 && b.id < 0;
+    int gap = 1;
+    while (gap <= count && dy >= 2 * gap + (fixed ? 6 : gap == 1 ? 2 : 4)
+           - std::max(0, dx - gap - int(fixed))) ++gap;
+    return gap - 1 - int(a.id < 0 && b.id >= 0);
+}
+
+using Limits = std::vector<std::vector<int>>;
+
+inline Limits bounds(const Layout &layout, std::vector<Pad> nodes) {
+    const int start = int(nodes.size());
+    nodes.insert(nodes.end(), layout.obstacles.begin(), layout.obstacles.end());
+    const int size = int(nodes.size());
+    Limits matrix(size, std::vector<int>(size));
+    for (int i = 0; i < size; i++)
+        for (int j = 0; j < size; j++)
+            matrix[i][j] = limit(nodes[i], nodes[j], layout.period, int(layout.pads.size()));
+    for (int k = start; k < size; k++)
+        for (int i = 0; i < size; i++)
+            for (int j = 0; j < size; j++)
+                matrix[i][j] = std::min(matrix[i][j], matrix[i][k] + matrix[k][j]);
+    return matrix;
+}
+
+inline std::vector<int> partitions(const Layout &layout, const std::vector<Pad> &taps, int n) {
+    const int count = int(taps.size()), total = count + int(layout.obstacles.size());
+    auto matrix = bounds(layout, taps);
+    std::vector<int> q(total), lo(total), hi(total, count);
+    for (int i = 0; i < count; ++i) q[i] = lo[i] = hi[i] = i;
+    for (int j = count; j < total; ++j) {
+        for (int i = 0; i < count; ++i) {
+            lo[j] = std::max(lo[j], i - matrix[j][i]);
+            hi[j] = std::min(hi[j], i + matrix[i][j]);
+        }
+        if (lo[j] > hi[j]) return {};
+        const auto &p = layout.obstacles[j-count];
+        const int ideal = n + int(std::ceil(double(p.y - layout.clock_y) / layout.track_pitch));
+        q[j] = std::clamp(ideal, lo[j], hi[j]);
+    }
+    for (int i = count; i < total; ++i)
+        for (int j = count; j < total; ++j)
+            q[j] = std::min(q[j], q[i] + matrix[i][j]);
+    return q;
 }
 
 struct Prefix {
@@ -71,10 +123,14 @@ inline std::vector<Pad> order_taps(const Layout &layout, int clock_rank, int clo
         }
     }
     const int size = int(taps.size());
-    std::vector<std::vector<int>> limit(size, std::vector<int>(size));
-    for (int i = 0; i < size; ++i)
-        for (int j = 0; j < size; ++j)
-            limit[i][j] = capacity(taps[i], taps[j], layout.period, count);
+    const auto limits = bounds(layout, taps);
+    for (int i = 0; i < size; ++i) {
+        for (const auto &p : layout.obstacles) {
+            int dx = std::abs(taps[i].x - p.x), dy = taps[i].y - p.y;
+            dx = std::min(dx, layout.period - dx);
+            if (dx * dx + dy * dy < 25) forced[i] = -2;
+        }
+    }
 
     constexpr char used = char(0xff);
     std::vector<Prefix> beam(1);
@@ -96,7 +152,7 @@ inline std::vector<Pad> order_taps(const Layout &layout, int clock_rank, int clo
                     if (remaining[i] == used) continue;
                     int latest = -1;
                     for (int j = i; j < i + 4; ++j) {
-                        int when = std::min(int(remaining[j]), k + limit[t][j]);
+                        int when = std::min(int(remaining[j]), k + std::max(0, limits[j][t]));
                         remaining[j] = char(when);
                         if (forced[j] == -2 || when < forced[j]) continue;
                         choices += when > k;
@@ -200,11 +256,22 @@ inline int bound(int n, int dx) {
 
 inline Tracks tracks(const Layout &layout, const std::vector<Pad> &taps, int n) {
     const int count = int(taps.size()), period = layout.period;
+    const auto split = partitions(layout, taps, n);
+    if (split.empty()) return {};
     Tracks lo(count, std::vector<int>(period + 1, -10000));
     Tracks hi(count, std::vector<int>(period + 1, 10000));
     Tracks rows(count, std::vector<int>(period + 1));
     for (int k = 0; k <= period; ++k) {
         int x = k + taps[n].x;
+        for (int j = 0; j < int(layout.obstacles.size()); j++) {
+            const auto &p = layout.obstacles[j];
+            int d = std::abs(x - p.x) % period, q = split[count+j];
+            d = std::min(d, period - d);
+            for (int i = 0; i < count; i++) {
+                if (i >= q) lo[i][k] = std::max(lo[i][k], p.y + bound(i-q+1,d));
+                else hi[i][k] = std::min(hi[i][k], p.y - bound(q-i,d));
+            }
+        }
         for (int j = 0; j < count; ++j) {
             int d = std::abs(x - taps[j].x) % period;
             d = std::min(d, period - d);
@@ -265,11 +332,23 @@ inline int run(const std::string &source, const std::string &destination) {
             throw std::runtime_error("Bad row pad");
         layout.pads.push_back(p);
     }
+    int obstacles = 0;
+    if (in >> obstacles) {
+        if (obstacles < 0 || obstacles > 256) throw std::runtime_error("Bad row via count");
+        for (int i = 0; i < obstacles; ++i) {
+            Pad p{-1,0,0};
+            if (!(in >> p.x >> p.y) || p.x < -layout.period / 2 ||
+                p.x > layout.period / 2 || p.y < -512 || p.y > 512)
+                throw std::runtime_error("Bad row via");
+            layout.obstacles.push_back(p);
+        }
+    }
     const Pad a = layout.pads[layout.negative()], b = layout.pads[layout.positive()];
     if (a.x != b.x || b.y <= a.y) return 1;
     int rank = 0;
     for (const auto &p : layout.pads) rank += p.y < a.y || (p.y == a.y && p.x < a.x);
-    for (int delta : {0, 1, -1, 2, -2}) for (int side : {1,-1}) {
+    for (int delta : {0, 1, -1, 2, -2, -3, 3, -4, 4, -5, 5}) for (int side : {1,-1}) {
+        if (layout.obstacles.empty() && std::abs(delta) > 2) continue;
         const int n = rank + delta;
         if (n < 0 || n > count - 2) continue;
         auto taps = order_taps(layout, n, layout.half_pitch * side);

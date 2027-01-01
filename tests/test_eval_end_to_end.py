@@ -56,11 +56,14 @@ def test_catalog_discovers_all_46_boards_and_resolves_pro_paths() -> None:
     t1_specs = list_boards("zynq7020")
     t2_specs = list_boards("kintex7")
 
-    assert len(t1_specs) == 25
-    assert len(t2_specs) == 21
-    assert len(all_specs) == 46
-    assert len({s.board_id for s in all_specs}) == 46
-    assert len({s.pcb_path for s in all_specs}) == 46
+    # The 21 external reference experiments are distributed separately.
+    assert sum("baseline_codex" not in s.pcb_path for s in t1_specs) == 20
+    assert sum("baseline_codex" not in s.pcb_path for s in t2_specs) == 5
+    assert len(all_specs) == len(t1_specs) + len(t2_specs)
+    if (REPO_ROOT / "baseline_codex/results").is_dir() and (REPO_ROOT / "baseline_codex/kintex7").is_dir():
+        assert (len(t1_specs), len(t2_specs)) == (25, 21)
+    assert len({s.board_id for s in all_specs}) == len(all_specs)
+    assert len({s.pcb_path for s in all_specs}) == len(all_specs)
 
     for sp in all_specs:
         assert sp.pcb_file.is_file(), f"Missing PCB file for {sp.board_id}: {sp.pcb_path}"
@@ -76,7 +79,7 @@ def test_catalog_discovers_all_46_boards_and_resolves_pro_paths() -> None:
     assert sp_by_id == sp_by_path
     sp_compact = get_board("zynq_xp_compact_46x45_t_topology")
     assert sp_compact.tier == "xp_compact"
-    assert len(build_catalog()) == 46
+    assert len(build_catalog()) == len(all_specs)
 
 
 def test_end_to_end_evaluate_boards_json_csv_pareto_and_plots(tmp_path: Path) -> None:
@@ -88,6 +91,9 @@ def test_end_to_end_evaluate_boards_json_csv_pareto_and_plots(tmp_path: Path) ->
         "kintex7_xp_flyby",
         "kintex7_compact_58x55_guided_tuned",
     ]
+    external = sample_ids[-1] in {sp.board_id for sp in list_boards("kintex7")}
+    if not external:
+        sample_ids[-1] = "kintex7_xp_t_topology"
     specs = [get_board(bid) for bid in sample_ids]
     results = evaluate_boards(specs, workers=1, run_drc=False, rank_pareto_by_task=True)
     assert len(results) == 4
@@ -129,13 +135,14 @@ def test_end_to_end_evaluate_boards_json_csv_pareto_and_plots(tmp_path: Path) ->
     assert by_id["zynq_xp_flyby"].routing_quality.inner_plane_hs_mm == 0.0
     assert by_id["zynq_xp_flyby"].routing_quality.paths_found == 125
     assert by_id["kintex7_xp_flyby"].routing_quality.paths_found == 223
-    assert by_id["kintex7_compact_58x55_guided_tuned"].routing_quality.paths_found == 223
+    assert by_id[sample_ids[-1]].routing_quality.paths_found == 223
 
     # Kintex-7 compact 58x55 must have strictly higher placement density than 108x80
-    pd_58 = by_id["kintex7_compact_58x55_guided_tuned"].placement_density
-    pd_108 = by_id["kintex7_xp_flyby"].placement_density
-    assert pd_58.board_placement_density_pct > pd_108.board_placement_density_pct
-    assert pd_58.placement_density_score_100 > pd_108.placement_density_score_100
+    if external:
+        pd_58 = by_id["kintex7_compact_58x55_guided_tuned"].placement_density
+        pd_108 = by_id["kintex7_xp_flyby"].placement_density
+        assert pd_58.board_placement_density_pct > pd_108.board_placement_density_pct
+        assert pd_58.placement_density_score_100 > pd_108.placement_density_score_100
 
     # At least one Pareto-optimal board per task
     assert any(r.pareto_optimal for r in results if r.spec.task == "zynq7020")

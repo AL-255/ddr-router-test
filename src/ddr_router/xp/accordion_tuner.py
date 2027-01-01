@@ -1885,11 +1885,9 @@ class VectorizedSpace:
             obs_is_via.append(False)
             obs_drill_r.append(0.0)
 
-        # Static non-DDR board support traces on outer layers
+        # Static non-DDR support traces on every signal layer
         for s_sup in getattr(board, "segments", ()):
             if s_sup.net_id in ddr_net_ids or s_sup.length_mm < 1e-6:
-                continue
-            if s_sup.layer not in ("F.Cu", "B.Cu"):
                 continue
             obs_layer.append(s_sup.layer)
             obs_geo.append(_ShpLineString([s_sup.start.as_tuple(), s_sup.end.as_tuple()]))
@@ -1911,19 +1909,16 @@ class VectorizedSpace:
             obs_is_via.append(True)
             obs_drill_r.append(0.5 * v.drill_mm)
 
+        self.pad_start = len(obs_geo)
         # Exact rotated board pads (BGA circles + rotated 0402 rectangular pads)
         for fp in board.footprints.values():
             for pad in fp.pads:
                 pgeom, prad = _pad_exact_geometry(pad, fp.reference, board)
                 is_pth = getattr(pad, "pad_type", "") in ("thru_hole", "np_thru_hole")
                 p_dr = 0.5 * float(getattr(pad, "drill_mm", 0.0) or 0.0) if is_pth else 0.0
-                pad_lyrs = (
-                    [l for l in ("F.Cu", "B.Cu") if l in pad.layers or "*.Cu" in pad.layers]
-                    or [fp.layer]
-                )
+                pad_lyrs = (["ALL"] if is_pth or "*.Cu" in pad.layers else
+                            [ly for ly in pad.layers if ly.endswith(".Cu")] or [fp.layer])
                 for lyr in pad_lyrs:
-                    if lyr not in ("F.Cu", "B.Cu"):
-                        continue
                     obs_layer.append(lyr)
                     obs_geo.append(pgeom)
                     obs_rad.append(prad)
@@ -1952,7 +1947,12 @@ class VectorizedSpace:
         self.net_ids = np.array(obs_net, dtype=int)
         self.is_via = np.array(obs_is_via, dtype=bool)
         self.drill_radii = np.array(obs_drill_r, dtype=float)
+        self.max_radius = float(self.radii.max(initial=0.0))
+        self.max_drill_radius = float(self.drill_radii.max(initial=0.0))
         self.tree = _ShpSTRtree(self.geos) if len(self.geos) > 0 else None
+        from .native_clearance import NativeClearance
+
+        self.native = NativeClearance.create(self.geos)
         # Tuple entries: (layer, geom, half_width_mm, net_id)
         self.extra: List[Tuple[str, BaseGeometry, float, int]] = []
 
@@ -1979,16 +1979,26 @@ class VectorizedSpace:
         search_dist = max(gap_mm, eff_self_gap, self.min_hole_clearance_mm) + half_width_mm + max_rad + 0.06
         skip_oid = self.seg_idx_to_obs.get(seg_idx, -1)
 
-        a, c = self.tree.query(candidates, predicate="dwithin", distance=search_dist)
-        if len(a) > 0:
+        if self.native is not None:
+            from shapely.geometry import box
+
+            xy = np.asarray(candidate_polys_xy)
+            x0, y0 = xy.min(axis=(0, 1)) - search_dist
+            x1, y1 = xy.max(axis=(0, 1)) + search_dist
+            c = self.tree.query(box(x0, y0, x1, y1))
+        else:
+            a, c = self.tree.query(candidates, predicate="dwithin", distance=search_dist)
+        if len(c) > 0:
             use = ((self.layers[c] == "ALL") | (self.layers[c] == layer)) & (c != skip_oid)
             # Same-net vias/pads are attachment anchors; only check foreign vias/pads & same-net non-anchor segments!
             same_net_anchor = (self.net_ids[c] == net_id) & (
                 self.is_via[c] | (c >= len(self.seg_idx_to_obs))
             )
             use = use & (~same_net_anchor)
-            a, c = a[use], c[use]
-        if len(a) > 0:
+            if self.native is None:
+                a = a[use]
+            c = c[use]
+        if len(c) > 0:
             is_same_net = self.net_ids[c] == net_id
             req_e2e = np.where(is_same_net, eff_self_gap, gap_mm)
             req_cu = req_e2e + half_width_mm + self.radii[c]
@@ -2001,8 +2011,11 @@ class VectorizedSpace:
                 0.0,
             )
             req = np.maximum(req_cu, req_hole)
-            dists = _shp_distance(candidates[a], self.geos[c])
-            valid[a[dists < req - 1e-6]] = False
+            if self.native is not None:
+                valid = self.native.test(xy, c, req - 1e-6)
+            else:
+                dists = _shp_distance(candidates[a], self.geos[c])
+                valid[a[dists < req - 1e-6]] = False
 
         if self.board_safe_area is not None and valid.any():
             for idx in np.flatnonzero(valid):
@@ -2029,32 +2042,34 @@ def measure_em_uncontrolled_sink_paths(
     config: RouterConfig,
     *,
     stackup: Optional[str] = None,
-    via_delay_ps: float = 0.0,
+    via_delay_ps: Optional[float] = None,
+    net_ids: Optional[Set[int]] = None,
 ) -> Dict[int, Dict[str, Tuple[float, float, int]]]:
     """Verify exact ``U1 -> sink`` paths via ``quality_metrics._build_em_net_graph``.
 
-    Returns ``paths[net_id][sink_ref] = (pure_trace_em_delay_ps, trace_length_mm, path_vias)``.
+    Returns ``paths[net_id][sink_ref] = (flight_time_ps, trace_length_mm, path_vias)``.
     """
     eff_stackup = stackup or config.stackup.preset
     ddr_ids = set(board.ddr_groups.all_ddr_net_ids)
     src_ref = config.topology.addr_cmd_ctrl_clock.source_ref
 
     b_view = copy.copy(board)
-    b_view.segments = [s for s in board.segments if s.net_id not in ddr_ids] + [
-        s for s in segments if s.net_id in ddr_ids
-    ]
-    b_view.vias = [v for v in board.vias if v.net_id not in ddr_ids] + [
-        v for v in vias if v.net_id in ddr_ids
-    ]
+    # Each delay graph only touches its own tracks and vias. Avoid copying
+    # unrelated copper into the graph for each local trial.
+    selected = ddr_ids if net_ids is None else ddr_ids & net_ids
+    b_view.segments = [s for s in segments if s.net_id in selected]
+    b_view.vias = [v for v in vias if v.net_id in selected]
     # Clear cached per-net lookups if BoardModel caches them
     if hasattr(b_view, "_segs_by_net"):
         b_view._segs_by_net = None  # type: ignore[attr-defined]
     if hasattr(b_view, "_vias_by_net"):
         b_view._vias_by_net = None  # type: ignore[attr-defined]
 
+    if via_delay_ps is None:
+        via_delay_ps = config.flight_time.via_ps
     em_dm = _MemoizedEmDelay(eff_stackup, config, via_delay_ps=via_delay_ps)
     out: Dict[int, Dict[str, Tuple[float, float, int]]] = {}
-    for nid in sorted(ddr_ids):
+    for nid in sorted(selected):
         spec = board.ddr_groups.get(nid)
         g, ref_to_nodes, _ll, _vc, _lt = _build_em_net_graph(
             b_view,

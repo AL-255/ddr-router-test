@@ -26,8 +26,9 @@ from __future__ import annotations
 import copy
 import heapq
 import math
+import os
 from collections import defaultdict, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import networkx as nx
@@ -556,11 +557,15 @@ class _BackboneCollisionChecker:
                 self.safe_board_poly = sp
 
         self.in2_solid_poly: Optional[BaseGeometry] = self._extract_in2_solid_plane(board)
+        self._plane_cache = None
 
         self._items_by_layer: Dict[str, List[Tuple[int, str, BaseGeometry]]] = defaultdict(list)
         self._trees_by_layer: Dict[str, Optional[STRtree]] = {}
         self._dirty: Set[str] = set()
+        from .spatial import BoundsIndex
+
         self._all_vias: List[Via] = []
+        self._via_index = BoundsIndex()
 
         all_cu_layers = ("F.Cu", "In1.Cu", "In2.Cu", "In3.Cu", "In4.Cu", "In5.Cu", "In6.Cu", "B.Cu")
         self._inner_signal_layers: Set[str] = {
@@ -618,6 +623,27 @@ class _BackboneCollisionChecker:
             macro = macro.difference(unary_union(other))
         return macro
 
+    def plane_mask(self, bounds, step):
+        """Test edge midpoints at half-grid pitch. Keep only the last window."""
+        import numpy as np
+        import shapely as shp
+
+        shape = self.in2_solid_poly
+        if shape is None:
+            return None
+        key = (bounds, step)
+        if self._plane_cache is not None:
+            old_shape, old_key, mask = self._plane_cache
+            if old_shape is shape and old_key == key:
+                return mask
+        x0, y0, x1, y1 = bounds
+        xs = (x0 + np.arange(2 * (x1-x0) + 1) * 0.5) * step
+        ys = (y0 + np.arange(2 * (y1-y0) + 1) * 0.5) * step
+        # Include the boundary, matching polygon.covers(Point(...)).
+        mask = shp.intersects_xy(shape, xs[None, :], ys[:, None])
+        self._plane_cache = shape, key, mask
+        return mask
+
     def _add_item(self, layer: str, net_id: int, kind: str, geom: BaseGeometry) -> None:
         self._items_by_layer[layer].append((net_id, kind, geom))
         self._dirty.add(layer)
@@ -632,6 +658,7 @@ class _BackboneCollisionChecker:
         return self._trees_by_layer[layer]
 
     def register_via(self, via: Via) -> None:
+        self._via_index.add_via(len(self._all_vias), via)
         self._all_vias.append(via)
         v_cu = Point(via.pos.x, via.pos.y).buffer(0.5 * via.pad_mm, quad_segs=10)
         for lyr in ("F.Cu", "B.Cu"):
@@ -732,6 +759,7 @@ class _BackboneCollisionChecker:
         pad_fcu_clr = max(self.min_cu_clr, 0.120)
 
         by_net_layer: Dict[Tuple[int, str], List[TraceSegment]] = defaultdict(list)
+        shapes = {}
         for seg in segments:
             if seg.length_mm <= 1e-5:
                 continue
@@ -746,7 +774,10 @@ class _BackboneCollisionChecker:
             s_xmax = max(seg.start.x, seg.end.x)
             s_ymin = min(seg.start.y, seg.end.y)
             s_ymax = max(seg.start.y, seg.end.y)
-            for ov in self._all_vias:
+            shapes[id(seg)] = poly, line, (s_xmin, s_ymin, s_xmax, s_ymax)
+            via_margin = hw + max(req_cu, self.min_hole_clr) + 0.05
+            for vi in self._via_index.query(s_xmin, s_ymin, s_xmax, s_ymax, via_margin):
+                ov = self._all_vias[vi]
                 if ov.net_id == seg.net_id:
                     continue
                 is_partner = partner_net_id is not None and ov.net_id == partner_net_id
@@ -790,8 +821,7 @@ class _BackboneCollisionChecker:
             n_seg = len(lsegs)
             if n_seg < 2:
                 continue
-            polys = [s.to_copper_polygon() for s in lsegs]
-            lines = [LineString([(s.start.x, s.start.y), (s.end.x, s.end.y)]) for s in lsegs]
+            polys, lines, bounds = zip(*(shapes[id(s)] for s in lsegs))
             adj: List[List[int]] = [[] for _ in range(n_seg)]
             for i in range(n_seg):
                 si = lsegs[i]
@@ -819,6 +849,16 @@ class _BackboneCollisionChecker:
                             q.append(nb)
                 for j in range(i + 1, n_seg):
                     hd = hop_dist.get(j, 999)
+                    ax, ay, bx, by = bounds[i]
+                    cx, cy, dx, dy = bounds[j]
+                    bound = max(cx - bx, ax - dx, cy - by, ay - dy)
+                    if hd <= 5 and bound > 0.0:
+                        continue
+                    if hd > 5 and bound > 0.005 and (
+                        bound - 0.5 * (lsegs[i].width_mm + lsegs[j].width_mm)
+                        >= min_margin + min_self_e2e_mm
+                    ):
+                        continue
                     if hd == 1:
                         inter = lines[i].intersection(lines[j])
                         if float(getattr(inter, "length", 0.0)) > 1e-4:
@@ -846,6 +886,9 @@ class _BackboneCollisionChecker:
 
 def _discover_ctrl_and_dram_refs(board: BoardModel) -> Tuple[str, List[str]]:
     """Auto-discover controller reference and 2D chain-ordered DRAM references from connectivity."""
+    groups = board.ddr_groups
+    if groups.explicit_source and groups.explicit_drams:
+        return groups.explicit_source, list(groups.explicit_drams)
     dram_set: Set[str] = {
         bl.dram_ref
         for bl in board.ddr_groups.byte_lanes.values()
@@ -1898,12 +1941,21 @@ def _measure_net_sink_paths(
     *,
     source_ref: Optional[str] = None,
     snap_mm: float = 0.010,
+    contact_estimate: bool = False,
 ) -> Dict[str, Tuple[float, int]]:
+    """Measure in-plane centerline distance and count layer transitions.
+
+    During escape selection only, overlapping contacts can form one
+    routing node. Never use that estimate for exported lengths or tuning.
+    """
     if not source_ref or source_ref not in board.footprints:
         source_ref, _ = _discover_ctrl_and_dram_refs(board)
     g = nx.Graph()
-    outer_layers = ("F.Cu", "B.Cu")
-    net_segs = [s for s in segments if s.net_id == net_id and s.layer in outer_layers and s.length_mm > 1e-5]
+    signal_layers = {"F.Cu", "B.Cu"} | {
+        name for name, layer in board.layers.items()
+        if name.endswith(".Cu") and layer.layer_type == "signal"
+    }
+    net_segs = [s for s in segments if s.net_id == net_id and s.layer in signal_layers and s.length_mm > 1e-5]
     net_vias = [v for v in vias if v.net_id == net_id]
     net_pads = board.get_pads_by_net(net_id)
 
@@ -1929,7 +1981,7 @@ def _measure_net_sink_paths(
         for lyr in segs_by_layer:
             anchors_by_layer[lyr].append((v.pos, r))
     for pad in net_pads:
-        plyrs = [lyr for lyr in outer_layers if lyr in pad.layers or "*.Cu" in pad.layers] or ["F.Cu"]
+        plyrs = [lyr for lyr in signal_layers if lyr in pad.layers or "*.Cu" in pad.layers] or ["F.Cu"]
         r = 0.5 * max(pad.size_mm) + 0.06
         for lyr in plyrs:
             anchors_by_layer[lyr].append((pad.pos, r))
@@ -1988,7 +2040,7 @@ def _measure_net_sink_paths(
             for j in range(i + 1, len(items)):
                 v, pv = items[j]
                 if not g.has_edge(u, v) and pu.distance_to(pv) <= 0.045:
-                    g.add_edge(u, v, length_mm=0.0)
+                    g.add_edge(u, v, length_mm=0.0 if contact_estimate else pu.distance_to(pv))
 
     for vidx, via in enumerate(net_vias):
         vnode = ("VIA", vidx)
@@ -1996,21 +2048,22 @@ def _measure_net_sink_paths(
         for lyr, nmap in layer_nodes.items():
             for nd, pt in nmap.items():
                 if pt.distance_to(via.pos) <= vr:
-                    g.add_edge(vnode, nd, length_mm=0.0)
+                    g.add_edge(vnode, nd, length_mm=0.0 if contact_estimate else pt.distance_to(via.pos))
 
     ref_to_nodes: Dict[str, List[Tuple[Any, ...]]] = defaultdict(list)
     for pidx, pad in enumerate(net_pads):
-        plyrs = tuple(lyr for lyr in outer_layers if lyr in pad.layers or "*.Cu" in pad.layers) or ("F.Cu",)
+        plyrs = tuple(lyr for lyr in signal_layers if lyr in pad.layers or "*.Cu" in pad.layers) or ("F.Cu",)
         pnode = ("PAD", pad.footprint_ref, pidx)
         g.add_node(pnode, pad_layers=frozenset(plyrs))
         pr = 0.5 * max(pad.size_mm) + 0.06
         for lyr in plyrs:
             for nd, pt in layer_nodes.get(lyr, {}).items():
                 if pt.distance_to(pad.pos) <= pr:
-                    g.add_edge(pnode, nd, length_mm=0.0)
+                    g.add_edge(pnode, nd, length_mm=0.0 if contact_estimate else pt.distance_to(pad.pos))
             for vidx, via in enumerate(net_vias):
-                if via.pos.distance_to(pad.pos) <= pr + 0.5 * via.pad_mm:
-                    g.add_edge(pnode, ("VIA", vidx), length_mm=0.0)
+                overlap = 0.5 * (max(pad.size_mm) + via.pad_mm)
+                if via.pos.distance_to(pad.pos) <= overlap + (0.06 if contact_estimate else 0.0):
+                    g.add_edge(pnode, ("VIA", vidx), length_mm=0.0 if contact_estimate else via.pos.distance_to(pad.pos))
         ref_to_nodes[pad.footprint_ref].append(pnode)
 
     def _via_transitions(path: Sequence[Tuple[Any, ...]]) -> int:
@@ -2022,13 +2075,13 @@ def _measure_net_sink_paths(
                 continue
             prv, nxt = path[idx - 1], path[idx + 1]
             pk, nk = prv[0], nxt[0]
-            if pk in outer_layers and nk in outer_layers and pk != nk:
+            if pk in signal_layers and nk in signal_layers and pk != nk:
                 cnt += 1
                 seen.add(nd)
-            elif pk == "PAD" and nk in outer_layers and nk not in g.nodes[prv].get("pad_layers", frozenset()):
+            elif pk == "PAD" and nk in signal_layers and nk not in g.nodes[prv].get("pad_layers", frozenset()):
                 cnt += 1
                 seen.add(nd)
-            elif pk in outer_layers and nk == "PAD" and pk not in g.nodes[nxt].get("pad_layers", frozenset()):
+            elif pk in signal_layers and nk == "PAD" and pk not in g.nodes[nxt].get("pad_layers", frozenset()):
                 cnt += 1
                 seen.add(nd)
         return cnt
@@ -3663,6 +3716,11 @@ def _route_coupled_centerline_astar(
             (ov.net_id, ov.pos.x, ov.pos.y, rv)
         )
     max_via_pad = max_req_v + guard_soft_mm + 0.08
+    from .native_clearance import RailClearance
+
+    rail_index = RailClearance.create(
+        checker, layer, (start_p, start_n, goal_p, goal_n), hw, g_diff, guard_soft_mm,
+    )
 
     def _leg_line_ok(
         ax: float,
@@ -3688,6 +3746,10 @@ def _route_coupled_centerline_astar(
         elif safe_poly is not None:
             if not safe_poly.covers(LineString([(ax, ay), (bx, by)]).buffer(hw, quad_segs=4)):
                 return False, -1.0
+
+        if rail_index is not None:
+            margin = rail_index.margin(ax, ay, bx, by, net_id, partner_id, miter_extra)
+            return margin >= 0, margin
 
         s_xmin = ax if ax < bx else bx
         s_xmax = bx if ax < bx else ax
@@ -4120,6 +4182,10 @@ def _route_coupled_centerline_astar(
                 best_h = h
         return best_h
 
+    # Treat the pair as a unit. Boxes on either rail form alternative
+    # corridors, with the same radial spring as the native 0.10 mm grid.
+    guides = [guide for nid in (pos_net_id, neg_net_id)
+              for guide in checker.xcfg.pair_guides.get(nid, ())]
     edge_cache: Dict[Tuple[int, int, int, float], Tuple[bool, float]] = {}
     banned_edges: Set[Tuple[int, int, int]] = set()
 
@@ -4156,6 +4222,15 @@ def _route_coupled_centerline_astar(
         step_len = step * _OCT_STEP_MULT[d_idx]
         mx, my = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
         soft = 0.0
+        if guides:
+            best = float("inf")
+            for xlo, ylo, xhi, yhi, preferred, penalty in guides:
+                r = 10.0 * math.hypot(max(0.0, xlo - mx, mx - xhi), max(0.0, ylo - my, my - yhi))
+                spring = min(2.0 * penalty, r * penalty / 24.0 + r * r / 160.0)
+                if preferred and layer != preferred:
+                    spring += penalty * 0.5
+                best = min(best, spring)
+            soft += step_len * best / 10.0
         min_m = min(mp, mn)
         if min_m < guard_soft_mm:
             soft += 0.65 * step_len * (1.0 - max(0.0, min_m) / max(guard_soft_mm, 1e-6))
@@ -4176,84 +4251,125 @@ def _route_coupled_centerline_astar(
         edge_cache[ck] = res_val
         return res_val
 
-    for min_turn_run in (2, 1):
-        for _attempt in range(3):
-            pq: List[Tuple[float, float, int, Tuple[int, int, int, int, int]]] = []
-            best_g: Dict[Tuple[int, int, int, int, int], float] = {}
-            parent: Dict[Tuple[int, int, int, int, int], Optional[Tuple[int, int, int, int, int]]] = {}
-            portal_of_root: Dict[Tuple[int, int, int, int, int], int] = {}
-            push_id = 0
+    def _python_search(min_turn_run: int):
+        pq: List[Tuple[float, float, int, Tuple[int, int, int, int, int]]] = []
+        best_g: Dict[Tuple[int, int, int, int, int], float] = {}
+        parent: Dict[Tuple[int, int, int, int, int], Optional[Tuple[int, int, int, int, int]]] = {}
+        push_id = 0
 
-            for pidx, (gx1, gy1, d0, psgn, _c0, _fp, _fn, cost0) in enumerate(start_portals):
-                if psgn not in goal_xy_by_sign:
+        for gx1, gy1, d0, psgn, _c0, _fp, _fn, cost0 in start_portals:
+            if psgn not in goal_xy_by_sign:
+                continue
+            ps_i = 1 if psgn > 0 else -1
+            st0 = (gx1, gy1, d0, ps_i, 1)
+            if cost0 < best_g.get(st0, 1e18):
+                best_g[st0] = cost0
+                parent[st0] = None
+                h0 = _heuristic(gx1, gy1, psgn)
+                heapq.heappush(pq, (cost0 + 1.12 * h0, cost0, push_id, st0))
+                push_id += 1
+
+        best_goal_total = 1e18
+        best_goal_state: Optional[Tuple[int, int, int, int, int]] = None
+        best_goal_key: Optional[Tuple[int, int, int, float]] = None
+        expansions = 0
+
+        while pq and expansions < max_expansions:
+            f_cur, g_cur, _pid, st = heapq.heappop(pq)
+            if f_cur >= best_goal_total:
+                break
+            if g_cur > best_g.get(st, 1e18) + 1e-7:
+                continue
+            expansions += 1
+            gx, gy, d_idx, ps_i, run_cap = st
+            psgn = 1.0 if ps_i > 0 else -1.0
+
+            if run_cap >= min_turn_run or min_turn_run == 1:
+                gkey = (gx, gy, d_idx, psgn)
+                g_portal = goal_portals.get(gkey)
+                if g_portal is not None:
+                    tot = g_cur + g_portal[3]
+                    if tot < best_goal_total:
+                        best_goal_total = tot
+                        best_goal_state = st
+                        best_goal_key = gkey
+                        break
+
+            cand_dirs = (d_idx,) if run_cap < min_turn_run else (d_idx, (d_idx + 1) % 8, (d_idx - 1) % 8)
+            for ndir in cand_dirs:
+                ok_e, e_cost = _check_dual_edge(gx, gy, ndir, psgn)
+                if not ok_e:
                     continue
-                ps_i = 1 if psgn > 0 else -1
-                st0 = (gx1, gy1, d0, ps_i, 1)
-                if cost0 < best_g.get(st0, 1e18):
-                    best_g[st0] = cost0
-                    parent[st0] = None
-                    portal_of_root[st0] = pidx
-                    h0 = _heuristic(gx1, gy1, psgn)
-                    heapq.heappush(pq, (cost0 + 1.12 * h0, cost0, push_id, st0))
+                turn_pen = 0.0 if ndir == d_idx else 0.34
+                ng = g_cur + e_cost + turn_pen
+                ngx = gx + _OCT_STEPS[ndir][0]
+                ngy = gy + _OCT_STEPS[ndir][1]
+                nrun = min(2, run_cap + 1) if ndir == d_idx else 1
+                nst = (ngx, ngy, ndir, ps_i, nrun)
+                if ng + 1e-6 < best_g.get(nst, 1e18):
+                    best_g[nst] = ng
+                    parent[nst] = st
+                    nh = _heuristic(ngx, ngy, psgn)
+                    heapq.heappush(pq, (ng + 1.12 * nh, ng, push_id, nst))
                     push_id += 1
 
-            best_goal_total = 1e18
-            best_goal_state: Optional[Tuple[int, int, int, int, int]] = None
-            best_goal_key: Optional[Tuple[int, int, int, float]] = None
-            expansions = 0
-            max_expansions = 85000
+        if best_goal_state is None or best_goal_key is None:
+            return []
 
-            while pq and expansions < max_expansions:
-                f_cur, g_cur, _pid, st = heapq.heappop(pq)
-                if f_cur >= best_goal_total:
-                    break
-                if g_cur > best_g.get(st, 1e18) + 1e-7:
-                    continue
-                expansions += 1
-                gx, gy, d_idx, ps_i, run_cap = st
-                psgn = 1.0 if ps_i > 0 else -1.0
+        chain_states: List[Tuple[int, int, int, int, int]] = []
+        cur_s: Optional[Tuple[int, int, int, int, int]] = best_goal_state
+        while cur_s is not None:
+            chain_states.append(cur_s)
+            cur_s = parent.get(cur_s)
+        chain_states.reverse()
+        return chain_states
 
-                if run_cap >= min_turn_run or min_turn_run == 1:
-                    gkey = (gx, gy, d_idx, psgn)
-                    g_portal = goal_portals.get(gkey)
-                    if g_portal is not None:
-                        tot = g_cur + g_portal[3]
-                        if tot < best_goal_total:
-                            best_goal_total = tot
-                            best_goal_state = st
-                            best_goal_key = gkey
-                            break
+    max_expansions = 85000
+    use_native = rail_index is not None and safe_rect is not None and not os.getenv("DDR_ROUTER_PYTHON_PAIR")
+    grid = (gx_min, gy_min, gx_max, gy_max)
+    local = grid
+    if (gx_max-gx_min+1) * (gy_max-gy_min+1) > 250_000:
+        # On an oversized outline, include the full portals and all guides.
+        # Keep the uncropped sparse search available for obstacle detours.
+        xs = [p[0] for p in start_portals] + [p[0] for p in goal_portals]
+        ys = [p[1] for p in start_portals] + [p[1] for p in goal_portals]
+        for xlo, ylo, xhi, yhi, *_ in guides:
+            xs.extend((math.floor(xlo/step), math.ceil(xhi/step)))
+            ys.extend((math.floor(ylo/step), math.ceil(yhi/step)))
+        halo = math.ceil(16.0 / step)
+        local = (max(gx_min, min(xs)-halo), max(gy_min, min(ys)-halo),
+                 min(gx_max, max(xs)+halo), min(gy_max, max(ys)+halo))
+    cells = (local[2]-local[0]+1) * (local[3]-local[1]+1)
+    use_native = use_native and 0 < cells <= 4_000_000 and max(map(abs, local)) <= 1_000_000_000
+    plane_mask = checker.plane_mask(local, step) if use_native and in2_solid is not None else None
+    packed_guides = [
+        (xlo, ylo, xhi, yhi, pen, pen*0.5 if pref and pref != layer else 0.0)
+        for xlo, ylo, xhi, yhi, pref, pen in guides
+    ]
+    roots = {}
+    for idx, p in enumerate(start_portals):
+        state = (*p[:3], int(p[3]), 1)
+        if state not in roots or start_portals[roots[state]][-1] > p[-1]:
+            roots[state] = idx
 
-                cand_dirs = (d_idx,) if run_cap < min_turn_run else (d_idx, (d_idx + 1) % 8, (d_idx - 1) % 8)
-                for ndir in cand_dirs:
-                    ok_e, e_cost = _check_dual_edge(gx, gy, ndir, psgn)
-                    if not ok_e:
-                        continue
-                    turn_pen = 0.0 if ndir == d_idx else 0.34
-                    ng = g_cur + e_cost + turn_pen
-                    ngx = gx + _OCT_STEPS[ndir][0]
-                    ngy = gy + _OCT_STEPS[ndir][1]
-                    nrun = min(2, run_cap + 1) if ndir == d_idx else 1
-                    nst = (ngx, ngy, ndir, ps_i, nrun)
-                    if ng + 1e-6 < best_g.get(nst, 1e18):
-                        best_g[nst] = ng
-                        parent[nst] = st
-                        nh = _heuristic(ngx, ngy, psgn)
-                        heapq.heappush(pq, (ng + 1.12 * nh, ng, push_id, nst))
-                        push_id += 1
-
-            if best_goal_state is None or best_goal_key is None:
+    for min_turn_run in (2, 1):
+        for _attempt in range(3):
+            chain_states = None
+            if use_native:
+                chain_states = rail_index.pair_path(
+                    bounds=local, safe_rect=safe_rect,
+                    step=step, half=half_c2c, pos=pos_net_id, neg=neg_net_id,
+                    starts=[(*p[:4], p[-1]) for p in start_portals],
+                    goals=[(*key, val[-1]) for key, val in goal_portals.items()],
+                    guides=packed_guides, foreign=foreign_bga_bboxes, source=start_bga_bboxes,
+                    plane=plane_mask, banned=banned_edges, min_run=min_turn_run, limit=max_expansions,
+                )
+            if chain_states is None or (local != grid and not chain_states):
+                chain_states = _python_search(min_turn_run)
+            if not chain_states:
                 break
-
-            chain_states: List[Tuple[int, int, int, int, int]] = []
-            cur_s: Optional[Tuple[int, int, int, int, int]] = best_goal_state
-            while cur_s is not None:
-                chain_states.append(cur_s)
-                cur_s = parent.get(cur_s)
-            chain_states.reverse()
-
-            root_st = chain_states[0]
-            pidx = portal_of_root[root_st]
+            pidx = roots[chain_states[0]]
+            best_goal_key = chain_states[-1][:4]
             _gx1, _gy1, d_start, psgn, c0_pt, fp_tup, fn_tup, _c0 = start_portals[pidx]
             c1_pt, efp_tup, efn_tup, _lc = goal_portals[best_goal_key]
             d_end = best_goal_key[2]
@@ -4643,6 +4759,7 @@ def _clone_collision_checker(src: _BackboneCollisionChecker) -> _BackboneCollisi
     dst._trees_by_layer = {}
     dst._dirty = set(dst._items_by_layer.keys())
     dst._all_vias = list(src._all_vias)
+    dst._via_index = src._via_index.copy()
     return dst
 
 
@@ -4661,6 +4778,7 @@ def _build_universal_dqs_pair_scaffold(
     all_bga_bboxes: Sequence[Tuple[float, float, float, float]],
     dram_bbox: Tuple[float, float, float, float],
     prefer_bridged_fcu_alley: bool = False,
+    probe_bridge: bool = False,
     ctrl_reservation: Optional[
         Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]
     ] = None,
@@ -4850,6 +4968,14 @@ def _build_universal_dqs_pair_scaffold(
     to_c_l = max(1e-6, math.hypot(to_c_dx, to_c_dy))
     lx_0, ly_0 = -(to_c_dy / to_c_l), (to_c_dx / to_c_l)
     lat_s0 = 1.0 if ((ctrl_mid.x - dr_cx) * lx_0 + (ctrl_mid.y - dr_cy) * ly_0) >= 0.0 else -1.0
+
+    if probe_bridge:
+        # If another strobe already occupies the diagonal, try crossing it
+        # on the front side with a transition opposite the blocked pads.
+        side = (dr_mid.x - dr_cx)*lx_0 + (dr_mid.y - dr_cy)*ly_0
+        bridge = _try_bridged_fcu_alley((1.55,), (-math.copysign(1.65, side),))
+        if bridge is not None:
+            return bridge
 
     dram_center_pt = _pt(dr_cx, dr_cy)
     dram_cands = _rank_paired_dogbone_vias(
@@ -5209,11 +5335,7 @@ def _route_universal_vtt_tail(
                     pos_on_positive_sep=pos_pos,
                     search_radii=(0.0, 0.60, 1.20, 1.80, 2.50),
                 )
-                trial_chk = copy.copy(checker)
-                trial_chk._items_by_layer = defaultdict(list, {k: list(v) for k, v in checker._items_by_layer.items()})
-                trial_chk._trees_by_layer = {}
-                trial_chk._dirty = set(trial_chk._items_by_layer.keys())
-                trial_chk._all_vias = list(checker._all_vias)
+                trial_chk = _clone_collision_checker(checker)
                 trial_chk.register_via(vo_p)
                 trial_chk.register_via(vo_n)
 
@@ -6703,6 +6825,7 @@ def _assemble_backbone_plan(
     reserve_bay_keepouts: bool,
     apply_phase_trim: bool,
     phase_trim_tol_mm: float = 0.018,
+    contact_estimate: bool = False,
     probe_beyond_reserved: bool = False,
     fallback_pairs: Optional[Mapping[str, CoupledPairBackbone]] = None,
     ctrl_ref: Optional[str] = None,
@@ -6814,10 +6937,12 @@ def _assemble_backbone_plan(
                 stem_hop = next((h for h in sc.hops if h.hop_id == "STEM"), None)
                 if stem_hop is not None and len(sc.sink_refs) >= 2:
                     p_p0 = _measure_net_sink_paths(
-                        board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref
+                        board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref,
+                        contact_estimate=contact_estimate,
                     )
                     n_p0 = _measure_net_sink_paths(
-                        board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref
+                        board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref,
+                        contact_estimate=contact_estimate,
                     )
                     signed_diffs = [
                         n_p0[r][0] - p_p0[r][0] for r in sc.sink_refs if r in p_p0 and r in n_p0
@@ -6872,10 +6997,12 @@ def _assemble_backbone_plan(
 
                 for sref in ordered_sinks:
                     p_paths = _measure_net_sink_paths(
-                        board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref
+                        board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref,
+                        contact_estimate=contact_estimate,
                     )
                     n_paths = _measure_net_sink_paths(
-                        board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref
+                        board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref,
+                        contact_estimate=contact_estimate,
                     )
                     if sref not in p_paths or sref not in n_paths:
                         continue
@@ -6917,10 +7044,12 @@ def _assemble_backbone_plan(
                     cand_trims[sref] = round(added, 5)
 
             p_pf = _measure_net_sink_paths(
-                board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref
+                board, cand_segs, sc.vias, sc.pos_net_id, source_ref=resolved_ctrl_ref,
+                contact_estimate=contact_estimate,
             )
             n_pf = _measure_net_sink_paths(
-                board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref
+                board, cand_segs, sc.vias, sc.neg_net_id, source_ref=resolved_ctrl_ref,
+                contact_estimate=contact_estimate,
             )
             r_skew = max(
                 (
@@ -7105,14 +7234,47 @@ def synthesize_coupled_diff_backbones(
     stackup_preset: str = "JLC04161H-3313",
     extra_slack_mm: Optional[Union[float, Mapping[str, float]]] = None,
     reserve_bay_keepouts: bool = True,
+    max_byte_vias: Optional[int] = None,
+    max_acc_vias: Optional[int] = None,
+    prefer_controller_order: bool = False,
+    compact_escapes: bool = False,
 ) -> DiffBackbonePlan:
-    """Synthesize all differential pairs FIRST in exact floating-point mm with reserved trombone bays."""
+    """Synthesize coupled pairs with reserved trombone bays.
+
+    With compact_escapes the initial shape is chosen by balancing copper
+    outside contacts. A subsequent sink trim is required in this mode.
+    Returned lengths and skew always include copper inside the contacts.
+    """
     canon_preset, w_diff, g_diff, eff_xcfg = _resolve_diff_geometry(stackup_preset, xcfg)
     eff_xcfg.topology_mode = topology_mode
 
     ctrl_ref, dram_refs = _discover_ctrl_and_dram_refs(board)
     ctrl_bbox = _footprint_pad_bbox(board, ctrl_ref)
     dram_bboxes = {r: _footprint_pad_bbox(board, r) for r in dram_refs}
+
+    def finish(plan: DiffBackbonePlan) -> DiffBackbonePlan:
+        if not compact_escapes:
+            return plan
+        worst = 0.0
+        for pair in plan.pairs.values():
+            for net_id, lengths, transitions in (
+                (pair.pos_net_id, pair.sink_lengths_pos_mm, pair.sink_path_vias_pos),
+                (pair.neg_net_id, pair.sink_lengths_neg_mm, pair.sink_path_vias_neg),
+            ):
+                paths = _measure_net_sink_paths(
+                    board, pair.segments, pair.vias, net_id, source_ref=ctrl_ref,
+                )
+                lengths.clear()
+                transitions.clear()
+                for ref, (length, count) in paths.items():
+                    lengths[ref] = round(length, 5)
+                    transitions[ref] = count
+            for ref in pair.sink_refs:
+                if ref not in pair.sink_lengths_pos_mm or ref not in pair.sink_lengths_neg_mm:
+                    raise RuntimeError(f"Disconnected differential escape at {pair.pair_name} / {ref}")
+                worst = max(worst, abs(pair.sink_lengths_pos_mm[ref] - pair.sink_lengths_neg_mm[ref]))
+        plan.diagnostics.update(compact_escapes=True, worst_intra_pair_skew_mm=round(worst, 5))
+        return plan
 
     diff_ids: Set[int] = set()
     for ck in board.ddr_groups.clock_pairs:
@@ -7156,7 +7318,12 @@ def synthesize_coupled_diff_backbones(
         )
 
     # Fast Zynq-7020 South-of-2-DRAM coupled-backbone scaffold path (strictly gated & verified)
-    if _is_south_of_2dram_horizontal_layout(ctrl_bbox, dram_refs, dram_bboxes):
+    surface_dqs = max_byte_vias is not None and max_byte_vias < 2
+    surface_ck = max_acc_vias is not None and max_acc_vias < 2
+    guided = bool(diff_ids.intersection(eff_xcfg.pair_guides))
+    if not (surface_dqs or surface_ck or guided) and _is_south_of_2dram_horizontal_layout(
+        ctrl_bbox, dram_refs, dram_bboxes
+    ):
         try:
             fast_checker = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
             fast_scaffolds: List[_PairScaffold] = []
@@ -7233,6 +7400,7 @@ def synthesize_coupled_diff_backbones(
                 reserve_bay_keepouts=reserve_bay_keepouts,
                 apply_phase_trim=True,
                 phase_trim_tol_mm=0.015,
+                contact_estimate=compact_escapes,
                 probe_beyond_reserved=False,
                 ctrl_ref=ctrl_ref,
             )
@@ -7241,7 +7409,7 @@ def synthesize_coupled_diff_backbones(
                 fast_plan.diagnostics["used_fast_zynq_scaffold"] = True
                 fast_plan.diagnostics["ctrl_ref"] = ctrl_ref
                 fast_plan.diagnostics["dram_refs"] = list(dram_refs)
-                return fast_plan
+                return finish(fast_plan)
         except Exception:
             pass
 
@@ -7328,6 +7496,38 @@ def synthesize_coupled_diff_backbones(
         key=lambda it: (round(ctrl_depth_by_lane.get(it[1], 0.0), 2), it[0], it[1]),
     )
 
+    def _surface_pair(chk, pair, sink_ref, lane_id=None):
+        pname = "CK" if lane_id is None else f"DQS{lane_id}"
+        pads = [board.get_pads_by_net(n) for n in (pair.pos_net_id, pair.neg_net_id)]
+        if any(len(row) != 2 for row in pads):
+            raise ValueError("Surface pair routing needs two endpoints per rail")
+        if any("F.Cu" not in p.layers for row in pads for p in row):
+            raise ValueError("Surface pair routing needs top-side pads")
+        start_p, start_n, goal_p, goal_n = (
+            next(p.pos for p in row if p.footprint_ref == ref)
+            for ref in (ctrl_ref, sink_ref) for row in pads
+        )
+        guard = max(0.420, eff_xcfg.inter_group_gap_mm)
+        route = _route_coupled_centerline_astar(
+            board, chk, layer="F.Cu", pos_net_id=pair.pos_net_id, neg_net_id=pair.neg_net_id,
+            w_diff=w_diff, g_diff=g_diff, start_p=start_p, start_n=start_n,
+            goal_p=goal_p, goal_n=goal_n, bga_bboxes=all_bga_bboxes, guard_soft_mm=guard,
+        )
+        hop = _extract_hop_from_universal_route(
+            route, chk, pair_name=pname, hop_id="P2P", layer="F.Cu",
+            pos_net_id=pair.pos_net_id, neg_net_id=pair.neg_net_id,
+            w_diff=w_diff, g_diff=g_diff, guard_clearance_mm=guard,
+            half_pitch_mm=round(2.0 * w_diff + g_diff + max(0.380, 0.90 * guard), 4),
+            initial_extra_mm=_resolve_extra_slack(extra_slack_mm, pname, 0.0),
+            sink_refs_affected=(sink_ref,), bga_bboxes=all_bga_bboxes,
+        )
+        return _PairScaffold(
+            pair_name=pname, signal_class="DDR_CK" if lane_id is None else "DDR_DQS",
+            byte_lane_id=lane_id, pos_net_id=pair.pos_net_id, neg_net_id=pair.neg_net_id,
+            pos_net_name=pair.pos_name, neg_net_name=pair.neg_name, sink_refs=(sink_ref,),
+            width_mm=w_diff, gap_mm=g_diff, fixed_segments=[], vias=[], hops=[hop],
+        )
+
     def _run_uni_order(
         ck_first: bool,
         use_reservations: bool = False,
@@ -7336,12 +7536,12 @@ def synthesize_coupled_diff_backbones(
         chk = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
         scs: List[_PairScaffold] = []
         ctrl_res: Dict[int, Tuple[float, Point2D, Point2D, TraceSegment, TraceSegment, Via, Via]] = (
-            _reserve_ctrl_dogbones(chk) if use_reservations else {}
+            _reserve_ctrl_dogbones(chk) if use_reservations and not surface_dqs else {}
         )
         active_queue = uni_lane_queue_depth if by_ctrl_depth else uni_lane_queue
         if ck_first:
             for ck_pair in board.ddr_groups.clock_pairs:
-                ck_sc = _build_universal_ck_pair_scaffold(
+                ck_sc = _surface_pair(chk, ck_pair, dram_refs[0]) if surface_ck else _build_universal_ck_pair_scaffold(
                     board,
                     chk,
                     ck_pair,
@@ -7361,8 +7561,15 @@ def synthesize_coupled_diff_backbones(
                     chk.register_segments(ps0 + ns0)
                 scs.append(ck_sc)
 
+        finished_lanes = set()
         for _dist_k, lane_id, bl, use_bridge in active_queue:
-            dqs_sc = _build_universal_dqs_pair_scaffold(
+            crossing = False
+            if prefer_controller_order and by_ctrl_depth and not surface_dqs:
+                lanes = lanes_by_dram[bl.dram_ref]
+                _, _, start, end = next(q for q in lanes if q[0] == lane_id)
+                crossing = any(other in finished_lanes and _segments_properly_cross_2d(start, end, p, q)
+                               for other, _, p, q in lanes)
+            dqs_sc = _surface_pair(chk, bl.dqs_pair, bl.dram_ref, lane_id) if surface_dqs else _build_universal_dqs_pair_scaffold(
                 board,
                 chk,
                 lane_id,
@@ -7376,8 +7583,10 @@ def synthesize_coupled_diff_backbones(
                 all_bga_bboxes=all_bga_bboxes,
                 dram_bbox=dram_bboxes[bl.dram_ref],
                 prefer_bridged_fcu_alley=use_bridge,
+                probe_bridge=crossing,
                 ctrl_reservation=ctrl_res.get(lane_id),
             )
+            finished_lanes.add(lane_id)
             for h in dqs_sc.hops:
                 ps0, ns0, _, _, _ = _materialize_hop_segments(h, [h.bay_origin, h.bay_end])
                 chk.register_segments(ps0 + ns0)
@@ -7385,7 +7594,7 @@ def synthesize_coupled_diff_backbones(
 
         if not ck_first:
             for ck_pair in board.ddr_groups.clock_pairs:
-                ck_sc = _build_universal_ck_pair_scaffold(
+                ck_sc = _surface_pair(chk, ck_pair, dram_refs[0]) if surface_ck else _build_universal_ck_pair_scaffold(
                     board,
                     chk,
                     ck_pair,
@@ -7430,6 +7639,11 @@ def synthesize_coupled_diff_backbones(
             (False, False, False),
             (True, True, True),
         ]
+    if prefer_controller_order:
+        # On dense rows, secure the outermost controller escapes before
+        # inner pairs take their channels. Retain all fallback orders.
+        order_trials.sort(key=lambda trial: not trial[2])
+
     def _assemble_uni(scs: List[_PairScaffold]) -> DiffBackbonePlan:
         scs_sorted = sorted(scs, key=lambda s: (0 if s.pair_name == "CK" else 1, s.byte_lane_id or 0, s.pair_name))
         mat_chk = _BackboneCollisionChecker(board, eff_xcfg, exclude_net_ids=diff_ids)
@@ -7449,6 +7663,7 @@ def synthesize_coupled_diff_backbones(
             reserve_bay_keepouts=False,
             apply_phase_trim=True,
             phase_trim_tol_mm=0.015,
+            contact_estimate=compact_escapes,
             probe_beyond_reserved=False,
             ctrl_ref=ctrl_ref,
         )
@@ -7469,12 +7684,12 @@ def synthesize_coupled_diff_backbones(
             last_uni_err = exc
             continue
         if _verify_backbone_plan_clean(board, plan_try, eff_xcfg, max_skew_mm=0.030):
-            return plan_try
+            return finish(plan_try)
         if first_plan is None:
             first_plan = plan_try
     if first_plan is not None:
         first_plan.diagnostics["universal_verify_clean"] = False
-        return first_plan
+        return finish(first_plan)
     raise RuntimeError(f"Universal coupled backbone synthesis failed: {last_uni_err}")
 
 
@@ -7489,6 +7704,44 @@ def _lookup_dqs_target_override(
         if k in dqs_targets_mm:
             return float(dqs_targets_mm[k])  # type: ignore[index]
     return None
+
+
+def assign_strobe_layers(
+    board: BoardModel, plan: DiffBackbonePlan, xcfg: XPConfig,
+    assignments: Mapping[int, str],
+) -> DiffBackbonePlan:
+    """Move complete strobe trunks between through vias, preserving both rails."""
+    scaffolds = copy.deepcopy(plan._scaffold.get("scaffolds", ()))
+    if not scaffolds or not assignments:
+        return plan
+    checker = _BackboneCollisionChecker(board, xcfg, exclude_net_ids=plan.locked_net_ids)
+    for sc in scaffolds:
+        target = assignments.get(sc.byte_lane_id)
+        if target and target != "B.Cu":
+            if target not in checker._inner_signal_layers:
+                raise ValueError(f"Strobe layer {target!r} is not an inner signal layer")
+            sc.fixed_segments = [
+                replace(s, layer=target) if s.layer == "B.Cu" else s for s in sc.fixed_segments
+            ]
+            for hop in sc.hops:
+                if hop.layer == "B.Cu":
+                    hop.layer = target
+        for via in sc.vias:
+            checker.register_via(via)
+        checker.register_segments(sc.fixed_segments)
+    candidate = _assemble_backbone_plan(
+        board, scaffolds, checker, xcfg, topology_mode=plan.topology_mode,
+        stackup_preset=plan.stackup_preset, w_diff=plan.diff_width_mm, g_diff=plan.diff_gap_mm,
+        reserve_bay_keepouts=bool(plan.reserved_keepout_segments), apply_phase_trim=True,
+        phase_trim_tol_mm=0.015, ctrl_ref=plan._scaffold.get("ctrl_ref"),
+    )
+    if not _verify_backbone_plan_clean(board, candidate, xcfg, max_skew_mm=0.25):
+        return plan
+    for key in ("synthesizer_mode", "used_fast_zynq_scaffold", "ctrl_ref", "dram_refs"):
+        if key in plan.diagnostics:
+            candidate.diagnostics[key] = plan.diagnostics[key]
+    candidate.diagnostics["strobe_layers"] = dict(assignments)
+    return candidate
 
 
 def retune_coupled_diff_backbones(

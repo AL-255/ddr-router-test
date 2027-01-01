@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 import networkx as nx
 import numpy as np
+import shapely as shp
 from scipy.optimize import linear_sum_assignment
 from shapely.geometry import LineString, Point
 
@@ -41,6 +42,7 @@ from ..model.board import BGAInfo, BoardModel, Pad
 from ..model.geometry import Point2D, SpatialIndex, TraceSegment, Via
 from ..model.netlist import DDRNetGroups, DiffPairSpec, SignalClass
 from ..model.solution import PinSwapMap
+from .spatial import BoundsIndex
 from .types import (
     BundleKind,
     EscapePortal,
@@ -977,6 +979,27 @@ def _salvage_pin_astar_fcu(
     return _chamfer_polyline_obtuse(raw_pts, chamfer_mm=0.06)
 
 
+class _EscapeObstacles:
+    """Index centerlines with their half-widths, including proposed promotions."""
+
+    def __init__(self, records):
+        self.items = list(records)
+        self.index = BoundsIndex()
+        for i, (_, radius, geometry) in enumerate(self.items):
+            x0, y0, x1, y1 = geometry.bounds
+            self.index.add(i, x0 - radius, y0 - radius, x1 + radius, y1 + radius)
+
+    def clear(self, geometry, half_width, clearance, margin, *, net=None, exempt=None):
+        reach = half_width + clearance + margin + 1e-9
+        for i in self.index.query(*geometry.bounds, reach):
+            other, radius, shape = self.items[i]
+            if (net is not None and other == net) or (exempt is not None and exempt(i)):
+                continue
+            if geometry.distance(shape) < radius + half_width + clearance + margin:
+                return False
+        return True
+
+
 def _solve_bcu_two_lane_mcmf(
     bga: BGAInfo,
     dogbones: Dict[Tuple[int, int], DogboneCandidate],
@@ -1021,28 +1044,22 @@ def _solve_bcu_two_lane_mcmf(
     bcu_lines = [
         (s, LineString([s.start.as_tuple(), s.end.as_tuple()])) for s in existing_bcu_segs
     ]
+    obstacles = _EscapeObstacles(
+        [(None, vr, Point(vpos.x, vpos.y)) for vpos, vr in all_via_obs]
+        + [(s.net_id, s.width_mm / 2.0, sl) for s, sl in bcu_lines]
+    )
 
     def _clr_pt(p: Point2D) -> bool:
-        pt = Point(p.x, p.y)
-        for vpos, vr in all_via_obs:
-            if p.distance_to(vpos) < (vr + neck_w / 2.0 + min_clr + margin_mm):
-                return False
-        for s, sl in bcu_lines:
-            if pt.distance(sl) < (s.width_mm / 2.0 + neck_w / 2.0 + min_clr + margin_mm):
-                return False
-        return True
+        return obstacles.clear(Point(p.x, p.y), neck_w / 2.0, min_clr, margin_mm)
 
     def _clr_ln(p1: Point2D, p2: Point2D, excl: Optional[Point2D] = None) -> bool:
         ln = LineString([p1.as_tuple(), p2.as_tuple()])
-        for vpos, vr in all_via_obs:
-            if excl is not None and vpos.distance_to(excl) < 1e-4:
-                continue
-            if ln.distance(Point(vpos.x, vpos.y)) < (vr + neck_w / 2.0 + min_clr + margin_mm):
-                return False
-        for s, sl in bcu_lines:
-            if ln.distance(sl) < (s.width_mm / 2.0 + neck_w / 2.0 + min_clr + margin_mm):
-                return False
-        return True
+
+        def own_via(i):
+            return i < len(all_via_obs) and all_via_obs[i][0].distance_to(excl) < 1e-4
+
+        return obstacles.clear(ln, neck_w / 2.0, min_clr, margin_mm,
+                               exempt=own_via if excl is not None else None)
 
     valid_nodes: Dict[Tuple[int, int, int, int], Point2D] = {}
     for r in range(r_min, r_max + 1):
@@ -1477,39 +1494,16 @@ def _promote_clear_widths(
 
     promoted: Dict[int, TraceSegment] = {}
     for layer, recs in by_lyr.items():
-        stat_lines = stat_by_lyr.get(layer, ())
+        if not recs:
+            continue
+        obstacles = _EscapeObstacles(
+            (pad_obs if layer == "F.Cu" else []) + via_obs + stat_by_lyr.get(layer, [])
+            + [(s.net_id, 0.5 * max(s.width_mm, w), line) for s, w, line in recs]
+        )
         for seg, nom_w, line in recs:
             if seg.width_mm + 1e-4 >= nom_w:
                 continue
-            hw = 0.5 * nom_w
-            ok = True
-            if layer == "F.Cu":
-                for pnid, prad, ppt in pad_obs:
-                    if pnid != seg.net_id and line.distance(ppt) < (prad + hw + min_clr + margin):
-                        ok = False
-                        break
-            if not ok:
-                continue
-            for vnid, vrad, vpt in via_obs:
-                if vnid != seg.net_id and line.distance(vpt) < (vrad + hw + min_clr + margin):
-                    ok = False
-                    break
-            if not ok:
-                continue
-            for snid, shw, sline in stat_lines:
-                if snid != seg.net_id and line.distance(sline) < (shw + hw + min_clr + margin):
-                    ok = False
-                    break
-            if not ok:
-                continue
-            for oseg, onom_w, oline in recs:
-                if oseg.net_id == seg.net_id:
-                    continue
-                ohw = 0.5 * max(oseg.width_mm, onom_w)
-                if line.distance(oline) < (ohw + hw + min_clr + margin):
-                    ok = False
-                    break
-            if ok:
+            if obstacles.clear(line, 0.5 * nom_w, min_clr, margin, net=seg.net_id):
                 promoted[id(seg)] = TraceSegment(
                     seg.net_id, seg.layer, seg.start, seg.end, nom_w, is_neckdown=False
                 )
@@ -1647,69 +1641,49 @@ def escape_bga_ordered(
     static_l4_edges: Set[Tuple[Tuple[int, int], Tuple[int, int]]] = set()
 
     if existing_vias or existing_fcu_segs or existing_bcu_segs or existing_inner_segs:
-        fcu_lines = [(s, LineString([s.start.as_tuple(), s.end.as_tuple()])) for s in existing_fcu_segs]
-        bcu_lines = [(s, LineString([s.start.as_tuple(), s.end.as_tuple()])) for s in existing_bcu_segs]
-        inner_lines = [(s, LineString([s.start.as_tuple(), s.end.as_tuple()])) for s in existing_inner_segs]
-        via_pts = [(v, Point(v.pos.x, v.pos.y)) for v in existing_vias]
+        # Build each lattice edge once. Query candidate obstacles by their
+        # expanded bounds, then apply the original point/edge distances.
         signal_half = {(2 * r, 2 * c) for (r, c) in signal_rcs}
-        via_pad_r = cfg.via_rules.signal_via.pad_mm / 2.0
+        sites = {(r, c): _to_world((r, c)).as_tuple()
+                 for r in range(r_min, r_max + 1) for c in range(c_min, c_max + 1)}
+        nodes = [key for key in sites if key not in signal_half]
+        edges = [(u, v) for u in sites for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1))
+                 if (v := (u[0] + dr, u[1] + dc)) in sites]
+        points = shp.points([sites[u] for u in nodes])
+        lines = shp.linestrings([(sites[u], sites[v]) for u, v in edges])
 
-        for gr in range(r_min, r_max + 1):
-            for gc in range(c_min, c_max + 1):
-                grc = (gr, gc)
-                if grc in signal_half:
-                    continue
-                wpt = _to_world(grc)
-                spt = Point(wpt.x, wpt.y)
-                for v, _ in via_pts:
-                    if wpt.distance_to(v.pos) < (v.pad_mm / 2.0 + neck_w / 2.0 + min_clr + obs_margin):
-                        static_via_nodes.add(grc)
-                        break
-                # Only dogbone vias pierce In1.Cu/In2.Cu -> keep F.Cu/B.Cu trace channels open!
-                for s, sl in inner_lines:
-                    if spt.distance(sl) < (via_pad_r + s.width_mm / 2.0 + min_clr + obs_margin):
-                        static_inner_via_nodes.add(grc)
-                        break
-                for s, sl in fcu_lines:
-                    if spt.distance(sl) < (s.width_mm / 2.0 + neck_w / 2.0 + min_clr + obs_margin):
-                        static_l1_nodes.add(grc)
-                        break
-                for s, sl in bcu_lines:
-                    if spt.distance(sl) < (s.width_mm / 2.0 + neck_w / 2.0 + min_clr + obs_margin):
-                        static_l4_nodes.add(grc)
-                        break
+        def _blocked(shapes, obs, radii, half_width):
+            if not obs or not len(shapes):
+                return ()
+            reach = np.asarray(radii) + half_width + min_clr + obs_margin
+            tree = shp.STRtree(obs)
+            bounds = shp.bounds(shapes).T
+            r = reach.max() + 1e-9
+            i, j = tree.query(shp.box(bounds[0] - r, bounds[1] - r, bounds[2] + r, bounds[3] + r))
+            return np.unique(i[shp.distance(shapes[i], tree.geometries[j]) < reach[j]])
 
-        def _mark_edges(
-            lines: Sequence[Tuple[TraceSegment, LineString]],
-            out_e: Set[Tuple[Tuple[int, int], Tuple[int, int]]],
-        ) -> None:
-            for gr in range(r_min, r_max + 1):
-                for gc in range(c_min, c_max + 1):
-                    u = (gr, gc)
-                    pu = _to_world(u)
-                    for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
-                        nr, nc = gr + dr, gc + dc
-                        if not (r_min <= nr <= r_max and c_min <= nc <= c_max):
-                            continue
-                        v_rc = (nr, nc)
-                        pv = _to_world(v_rc)
-                        el = LineString([pu.as_tuple(), pv.as_tuple()])
-                        blk = False
-                        for ev, evp in via_pts:
-                            if el.distance(evp) < (ev.pad_mm / 2.0 + neck_w / 2.0 + min_clr + obs_margin):
-                                blk = True
-                                break
-                        if not blk:
-                            for es, esl in lines:
-                                if el.distance(esl) < (es.width_mm / 2.0 + neck_w / 2.0 + min_clr + obs_margin):
-                                    blk = True
-                                    break
-                        if blk:
-                            out_e.add((u, v_rc))
-                            out_e.add((v_rc, u))
-
-        _mark_edges(fcu_lines, static_l1_edges)
-        _mark_edges(bcu_lines, static_l4_edges)
+        for copper, blocked, layer_edges in (
+            (existing_vias, static_via_nodes, (static_l1_edges, static_l4_edges)),
+            (existing_inner_segs, static_inner_via_nodes, ()),
+            (existing_fcu_segs, static_l1_nodes, (static_l1_edges,)),
+            (existing_bcu_segs, static_l4_nodes, (static_l4_edges,)),
+        ):
+            if not copper:
+                continue
+            if blocked is static_via_nodes:
+                obs = [Point(v.pos.x, v.pos.y) for v in copper]
+                radii = [v.pad_mm * 0.5 for v in copper]
+            else:
+                obs = [LineString([s.start.as_tuple(), s.end.as_tuple()]) for s in copper]
+                radii = [s.width_mm * 0.5 for s in copper]
+            # Inner traces obstruct through holes but leave both outer layers available.
+            half_width = 0.5 * (neck_w if layer_edges else cfg.via_rules.signal_via.pad_mm)
+            blocked.update(nodes[i] for i in _blocked(points, obs, radii, half_width))
+            if layer_edges:
+                for i in _blocked(lines, obs, radii, half_width):
+                    u, v = edges[i]
+                    for target in layer_edges:
+                        target.update(((u, v), (v, u)))
 
     existing_via_cells: Set[Tuple[int, int]] = {
         (int(round((v.pos.y - min_y) / half_p)), int(round((v.pos.x - min_x) / half_p)))

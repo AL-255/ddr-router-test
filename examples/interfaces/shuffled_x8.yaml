@@ -1,0 +1,35 @@
+interface:
+  controller: AP6
+  memories: [DR15]
+  clock: {pos: clock.p, neg: clock.n}
+  lanes:
+  - memory: DR15
+    dq: ['bus_0[0]', 'bus_0[1]', 'bus_0[2]', 'bus_0[3]', 'bus_0[4]', 'bus_0[5]', 'bus_0[6]', 'bus_0[7]']
+    dqs: {pos: strobe_0+, neg: strobe_0-}
+    dm: valid_0
+  commands: ['cmd:0', 'cmd:1', 'cmd:2', 'cmd:3', 'cmd:4', 'cmd:5', 'cmd:6', 'cmd:7', 'cmd:8', 'cmd:9', 'cmd:10',
+    'cmd:11']
+packages:
+  AP6:
+    value: synthetic-soc-x8
+    body_mm: [10.0, 7.0]
+    diameter_mm: 0.45
+    pitch_mm: 1.0
+    rows:
+      A: ['-', 'bus_0[1]', 'bus_0[5]', 'bus_0[2]', strobe_0+, strobe_0-, 'bus_0[7]', '-', '-']
+      B: ['-', 'bus_0[4]', 'bus_0[3]', 'bus_0[0]', '-', valid_0, '-', 'bus_0[6]', '-']
+      C: ['cmd:11', '-', 'cmd:3', 'cmd:9', clock.p, clock.n, 'cmd:0', 'cmd:7', '-']
+      D: ['cmd:6', 'cmd:5', 'cmd:1', 'cmd:10', 'cmd:8', 'cmd:4', 'cmd:2', '-', '-']
+      E: ['-', '-', '-', '-', '-', '-', '-', '-', '-']
+      F: ['-', '-', '-', '-', '-', '-', '-', '-', '-']
+  DR15:
+    value: synthetic-ram-x8
+    body_mm: [8.2, 5.800000000000001]
+    rows:
+      A: ['-', '-', '-', '-', '-', '-', '-', '-', '-']
+      B: ['-', '-', '-', '-', '-', '-', '-', '-', '-']
+      C: ['cmd:11', 'cmd:5', '-', 'cmd:2', '-', 'cmd:3', 'cmd:7', 'cmd:8', 'cmd:0']
+      D: ['cmd:4', 'cmd:6', 'cmd:9', clock.p, clock.n, '-', 'cmd:1', 'cmd:10', '-']
+      E: ['-', 'bus_0[7]', 'bus_0[3]', '-', 'bus_0[0]', 'bus_0[5]', 'bus_0[6]', 'bus_0[4]', '-']
+      F: ['-', 'bus_0[2]', '-', strobe_0+, strobe_0-, 'bus_0[1]', '-', valid_0, '-']
+channel_mm: 6.0

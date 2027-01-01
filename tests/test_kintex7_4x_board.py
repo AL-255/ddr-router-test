@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from collections import Counter
@@ -14,15 +15,27 @@ from ddr_router.config import RouterConfig
 from ddr_router.io import read_kicad_pcb
 from ddr_router.io.sexp_codec import loads_sexp
 from ddr_router.verify.xp_gate import detect_board_profile
+from ddr_router.verify.kicad_drc import copy_drc_bundle, find_kicad_cli
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PCB_PATH = REPO_ROOT / "examples" / "kintex7_7k325t_4x_ddr3_unrouted.kicad_pcb"
 PRO_PATH = REPO_ROOT / "examples" / "kintex7_7k325t_4x_ddr3_unrouted.kicad_pro"
-KICAD_CLI = Path(r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe")
-KINTEX7_SYM = Path(r"C:\Program Files\KiCad\10.0\share\kicad\symbols\FPGA_Xilinx_Kintex7.kicad_sym")
+try:
+    KICAD_CLI = find_kicad_cli()
+except FileNotFoundError:
+    KICAD_CLI = Path("kicad-cli")
+_SYMBOL_ROOTS = [
+    Path(os.environ.get("KICAD10_SYMBOL_DIR", "/usr/share/kicad/symbols")),
+    KICAD_CLI.parent.parent / "SharedSupport/symbols",
+    KICAD_CLI.parent.parent / "share/kicad/symbols",
+]
+KINTEX7_SYM = next((p for root in _SYMBOL_ROOTS
+                   if (p := root / "FPGA_Xilinx_Kintex7.kicad_sym").is_file()), None)
 
 
 def _load_xc7k325t_symbol_pins() -> dict[str, str]:
+    if KINTEX7_SYM is None:
+        pytest.skip("Kintex-7 symbol library unavailable. Set KICAD10_SYMBOL_DIR.")
     txt = KINTEX7_SYM.read_text(encoding="utf-8")
     start = txt.find('(symbol "XC7K325T-FFG900"')
     assert start >= 0
@@ -191,7 +204,7 @@ def test_kicad10_drc_zero_errors_only_115_hs_unconnected(tmp_path: Path) -> None
             "--severity-all",
             "--refill-zones",
             "--output", str(out_json),
-            str(PCB_PATH),
+            str(copy_drc_bundle(PCB_PATH, tmp_path)),
         ],
         capture_output=True,
         text=True,

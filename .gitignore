@@ -18,8 +18,12 @@ htmlcov/
 venv/
 ENV/
 
+# Optional read-only reference boards
+/baseline_codex/
+
 # KiCad lock, backup, cache, and transient files
 *-backups/
+.history/
 *.lck
 ~*.lck
 *.kicad_pcb-bak

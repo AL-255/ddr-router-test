@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Union
+from typing import Annotated, Dict, List, Literal, Optional, Union
 
 import yaml
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class PlaneLayerConfig(BaseModel):
@@ -277,6 +277,7 @@ class ByteLaneConfig(BaseModel):
 class NetGroupsConfig(BaseModel):
     """Regex and explicit net-group classifiers for 2x DDR3L (32-bit) and 4x DDR3L (64-bit)."""
 
+    infer_unlisted_nets: bool = True
     clock_pairs: List[ClockPairConfig] = Field(
         default_factory=lambda: [ClockPairConfig(name="CK", pos="DDR_CK_P", neg="DDR_CK_N")]
     )
@@ -317,6 +318,14 @@ class NetGroupsConfig(BaseModel):
     )
 
 
+class FlightTime(BaseModel):
+    """Electrical delay additions in ps, indexed by component and physical pad."""
+
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    via_ps: float = Field(0.0, ge=0)
+    pads_ps: Dict[str, Dict[str, Annotated[float, Field(ge=0)]]] = Field(default_factory=dict)
+
+
 class RouterConfig(BaseModel):
     """Top-level configuration model for the automated DDR router and auditor."""
 
@@ -329,6 +338,7 @@ class RouterConfig(BaseModel):
     via_rules: ViaRulesConfig = Field(default_factory=ViaRulesConfig)
     topology: TopologyConfig = Field(default_factory=TopologyConfig)
     pin_swapping: PinSwappingConfig = Field(default_factory=PinSwappingConfig)
+    flight_time: FlightTime = Field(default_factory=FlightTime)
     skew_budgets: SkewBudgetsConfig = Field(default_factory=SkewBudgetsConfig)
     net_groups: NetGroupsConfig = Field(default_factory=NetGroupsConfig)
 

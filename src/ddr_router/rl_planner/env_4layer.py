@@ -48,7 +48,7 @@ from ..topology.base import resolve_source_ref
 from ..verify.xp_gate import BoardProfileName, build_profile_config, detect_board_profile
 from ..xp import placement_compactor as _pc_mod
 from ..xp.pipeline_v2 import XPPipelineOptions, run_xp_pipeline
-from ..xp.post_optimize import require_connected_dual_drc
+from ..xp.post_optimize import verify_sink_paths
 from .policy_net import (
     DecodedRL4LayerAction,
     KINTEX7_PLACEMENT_BOUNDS,
@@ -306,6 +306,8 @@ def compute_stage_b_area_reward(
     min_diff_within_10pct_pct: float = 88.0,
     max_sk2_gate_mm: float = 7.5,
     min_acc_ck_jedec_cnt: int = 46,
+    byte_count: int = 36,
+    command_count: int = 48,
     ref_board_area_mm2: float = ZYNQ7020_REF_BOARD_AREA_MM2,
     ref_alpha_area_mm2: float = ZYNQ7020_REF_ALPHA_AREA_MM2,
 ) -> Tuple[bool, float]:
@@ -370,16 +372,16 @@ def compute_stage_b_area_reward(
     # Lexicographic Tier Dominance + continuous LM gradient (#537)
     s2_v = _finite(sk2_mm, 99.0) if sk2_mm is not None else 99.0
     a_v = _finite(acc_ck_mm, 99.0) if acc_ck_mm is not None else 99.0
-    u_cnt = int(sk2_ug933_cnt) if sk2_ug933_cnt is not None else (36 if s2_v <= 1.65 else 0)
-    j_cnt = int(sk2_jedec_cnt) if sk2_jedec_cnt is not None else (36 if s2_v <= 4.13 else 0)
-    ac_cnt = int(acc_ck_jedec_cnt) if acc_ck_jedec_cnt is not None else (48 if a_v <= 20.0 else 0)
+    u_cnt = int(sk2_ug933_cnt) if sk2_ug933_cnt is not None else (byte_count if s2_v <= 1.65 else 0)
+    j_cnt = int(sk2_jedec_cnt) if sk2_jedec_cnt is not None else (byte_count if s2_v <= 4.13 else 0)
+    ac_cnt = int(acc_ck_jedec_cnt) if acc_ck_jedec_cnt is not None else (command_count if a_v <= 20.0 else 0)
 
     tier_bonus = 0.0
-    if bool(meets_jedec_1066) or (u_cnt >= 36 and ac_cnt >= 48 and s2_v <= 1.65 and a_v <= 20.0):
+    if bool(meets_jedec_1066) or (u_cnt >= byte_count > 0 and ac_cnt >= command_count > 0 and s2_v <= 1.65 and a_v <= 20.0):
         tier_bonus = 150.0  # Tier 1: full JEDEC DDR3L-1066 (36/36 UG933 + 48/48 ACC-CK)
-    elif j_cnt >= 36 and ac_cnt >= 48 and s2_v <= 4.13 and a_v <= 20.0:
+    elif j_cnt >= byte_count > 0 and ac_cnt >= command_count > 0 and s2_v <= 4.13 and a_v <= 20.0:
         tier_bonus = 80.0   # Tier 2: 36/36 JEDEC SK2 + 48/48 ACC-CK
-    elif ac_cnt >= 48 and a_v <= 20.0:
+    elif ac_cnt >= command_count > 0 and a_v <= 20.0:
         tier_bonus = 40.0   # Tier 3: 48/48 ACC-CK
 
     lm_grad = (
@@ -395,8 +397,8 @@ def compute_stage_b_area_reward(
             150.0
             + tier_bonus
             + lm_grad
-            + 160.0 * (ref_b - b_area) / ref_b
-            + 100.0 * (ref_a - a_area) / ref_a
+            + 40.0 * (ref_b - b_area) / ref_b
+            + 220.0 * (ref_a - a_area) / ref_a
             + 0.35 * _finite(em_si_score_100)
             + 0.30 * _finite(routing_quality_score_100)
             - 0.10 * float(max(0, int(total_hs_vias)))
@@ -604,6 +606,8 @@ class StageBFullOutcome:
     sk2_jedec_cnt: int = 0
     acc_ck_worst_mm: float = 0.0
     acc_ck_jedec_cnt: int = 0
+    sk2_total: int = 0
+    acc_ck_total: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -1119,6 +1123,7 @@ class RL4LayerMinAreaEnv:
         output_routed_pcb: Union[str, Path],
         *,
         kappa_4l_hint: float = 0.0,
+        native_portfolio: int = 1,
         verbose: bool = False,
     ) -> StageBFullOutcome:
         """Run Stage-B full 4-layer routing + dual KiCad 10 DRC + outlines + 2D-Laplace EM eval."""
@@ -1136,6 +1141,7 @@ class RL4LayerMinAreaEnv:
             verbose=verbose,
         )
 
+        opts.native_portfolio = native_portfolio
         native_conflicts = 0
         pipe_routed: Optional[int] = None
         pipe_bad_bends: Optional[int] = None
@@ -1227,14 +1233,11 @@ class RL4LayerMinAreaEnv:
         )
         if dual_drc_ok:
             try:
-                strict_dual = require_connected_dual_drc(
-                    out_pcb,
+                sink_conn, _, _ = verify_sink_paths(
+                    routed_board,
                     expected_sink_paths=sink_exp if sink_exp > 0 else None,
-                    mode=self.config.topology_mode,  # type: ignore[arg-type]
                     config=self.router_cfg,
                 )
-                dual_drc_ok = bool(strict_dual.passed)
-                sink_conn = int(strict_dual.measured_sink_paths)
             except ValueError:
                 dual_drc_ok = False
             finally:
@@ -1298,6 +1301,8 @@ class RL4LayerMinAreaEnv:
             sk9_pass=bool(rq.sk9_pass),
             meets_jedec_1066=bool(rq.meets_jedec_ddr3l_1066_window),
             enforce_length_matching=True,
+            byte_count=rq.sk2_total_signals,
+            command_count=rq.sk4_total_paths,
             ref_board_area_mm2=self.config.ref_board_area_mm2,
             ref_alpha_area_mm2=self.config.ref_alpha_area_mm2,
         )
@@ -1346,6 +1351,8 @@ class RL4LayerMinAreaEnv:
             routed_pcb_path=str(out_pcb),
             runtime_s=elapsed,
             backside_overshoot_mm=backside_ov_mm,
+            sk2_total=rq.sk2_total_signals,
+            acc_ck_total=rq.sk4_total_paths,
             sk2_worst_mm=round(_finite(rq.sk2_worst_byte_dq_dqs_mm, 99.0), 4),
             sk2_ug933_cnt=int(rq.sk2_pass_ug933_1p65mm_count),
             sk2_jedec_cnt=int(rq.sk2_pass_jedec_4p13mm_count),
@@ -1402,6 +1409,7 @@ def _stage_b_worker(job: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         Path(job["unrouted_pcb"]),
         Path(job["output_routed_pcb"]),
         kappa_4l_hint=float(job.get("kappa_4l_hint", 0.0)),
+        native_portfolio=int(job.get("native_portfolio", 1)),
         verbose=False,
     )
     return idx, res.to_dict()

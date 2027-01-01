@@ -636,6 +636,9 @@ def classify_ddr_nets(
 ) -> DDRNetGroups:
     """Classify all PCB nets into DDR byte lanes, ACC, CK, RST, and power/GND groups."""
     groups = DDRNetGroups()
+    if not config.net_groups.infer_unlisted_nets:
+        groups.explicit_source = config.topology.addr_cmd_ctrl_clock.source_ref
+        groups.explicit_drams = list(config.topology.addr_cmd_ctrl_clock.dram_order)
     name_to_id = {info.name: nid for nid, info in nets.items()}
     dram_order_set = set(config.topology.addr_cmd_ctrl_clock.dram_order)
 
@@ -686,7 +689,7 @@ def classify_ddr_nets(
             lane_assigned[dqs_pid] = (SignalClass.DDR_DQS, bl.id, (dqs_spec.name, "P", dqs_nid))
             lane_assigned[dqs_nid] = (SignalClass.DDR_DQS, bl.id, (dqs_spec.name, "N", dqs_pid))
 
-        dm_id = name_to_id.get(bl.dm)
+        dm_id = name_to_id.get(bl.dm) if bl.dm else None
         if dm_id is not None:
             lane_assigned[dm_id] = (SignalClass.DDR_DM, bl.id, None)
 
@@ -718,7 +721,7 @@ def classify_ddr_nets(
     fb_ck_by_idx: Dict[int, Dict[str, Tuple[int, str]]] = {}
     fb_dqs_by_lane: Dict[int, Dict[str, Tuple[int, str]]] = {}
 
-    for nid, info in sorted(nets.items()):
+    for nid, info in sorted(nets.items()) if config.net_groups.infer_unlisted_nets else ():
         if nid <= 0 or nid in clock_assigned or nid in lane_assigned or nid in rst_assigned or nid in acc_assigned:
             continue
         leaf, stem = _strip_net_hierarchy_and_prefix(info.name)
@@ -829,7 +832,7 @@ def classify_ddr_nets(
             continue
         cfg_dram = lane_cfg_dram.get(lid, f"U{2 + lid // 2}")
         resolved_dram = cfg_dram
-        if net_to_dram_refs:
+        if net_to_dram_refs and config.net_groups.infer_unlisted_nets:
             lane_nids = list(dq_ids)
             if dm_id is not None:
                 lane_nids.append(dm_id)
@@ -926,6 +929,15 @@ def read_kicad_pcb(
         th = find_child(gen_node, "thickness")
         if th and len(th) >= 2:
             board.thickness_mm = _as_float(th[1], 1.60)
+
+    setup = find_child(ast, "setup")
+    stack = find_child(setup, "stackup") if setup else None
+    if stack:
+        board.dielectric_gaps_mm = tuple(
+            _as_float(th[1]) for layer in find_all_children(stack, "layer")
+            if len(layer) > 1 and _as_str(layer[1]).lower().startswith("dielectric")
+            if (th := find_child(layer, "thickness")) and len(th) >= 2
+        )
 
     layers_node = find_child(ast, "layers")
     if layers_node:

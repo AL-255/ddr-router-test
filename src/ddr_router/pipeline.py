@@ -119,11 +119,12 @@ def strip_ddr_copper_from_board(board: BoardModel, ddr_net_ids: Set[int]) -> Boa
 
 def _sync_kicad_project_file(source_pcb: Path, dest_pcb: Path) -> None:
     """Copy companion .kicad_pro design rules if present so kicad-cli DRC inherits JLC rules."""
-    src_pro = source_pcb.with_suffix(".kicad_pro")
-    dst_pro = dest_pcb.with_suffix(".kicad_pro")
-    if src_pro.exists() and src_pro.resolve() != dst_pro.resolve():
-        dst_pro.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_pro, dst_pro)
+    for suffix in (".kicad_pro", ".kicad_dru"):
+        src = source_pcb.with_suffix(suffix)
+        dst = dest_pcb.with_suffix(suffix)
+        if src.is_file() and src.resolve() != dst.resolve():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst)
 
 
 def strip_ddr_copper_from_pcb(

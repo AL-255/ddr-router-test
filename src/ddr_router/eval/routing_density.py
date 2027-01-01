@@ -121,6 +121,8 @@ def extract_hs_net_ids(board: BoardModel) -> Set[int]:
     and legacy_v1 naming styles while excluding power, ground, VTT, VREF, VRN/VRP, and ZQ.
     """
     hs_ids: Set[int] = set(board.ddr_groups.all_ddr_net_ids)
+    if board.ddr_groups.explicit_source:
+        return hs_ids
     for nid, info in board.nets.items():
         if nid <= 0 or nid in hs_ids:
             continue

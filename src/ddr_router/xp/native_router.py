@@ -1,15 +1,8 @@
-"""Python wrapper for the generalized C++17 ARM64 octilinear corridor &
-atomic neighborhood rip-up router (``native_octilinear.cpp``).
-
-Auto-compiles via MSVC ARM64 (``vcvarsarm64.bat`` + ``cl /std:c++17 /EHsc /O2``)
-into a temporary cache directory outside the repository working tree.
-"""
+"""Python wrapper for the C++17 octilinear corridor and rip-up router."""
 
 from __future__ import annotations
 
-import hashlib
 import math
-import os
 import subprocess
 import tempfile
 import time
@@ -23,6 +16,7 @@ from ..model.board import BoardModel
 from ..model.geometry import Point2D, TraceSegment, Via
 from ..model.netlist import SignalClass
 from ..topology.base import resolve_dram_order, resolve_source_ref
+from .window import clip_line, routing_window
 from .types import OrderedEscapeResult, SketchPlan, XPConfig, count_non_obtuse_bends
 
 _CPP_SOURCE = Path(__file__).resolve().parent / "native_octilinear.cpp"
@@ -73,33 +67,6 @@ def _resolve_ordered_copper_layers(
         return ("F.Cu", "In1.Cu", "In2.Cu", "B.Cu")
     return tuple(sorted(set(sig_layers), key=lambda nm: _CU_SORT_RANK.get(nm, 50)))
 
-_VCVARS_CANDIDATES = (
-    Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    / "Microsoft Visual Studio"
-    / "18"
-    / "Community"
-    / "VC"
-    / "Auxiliary"
-    / "Build"
-    / "vcvarsarm64.bat",
-    Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
-    / "Microsoft Visual Studio"
-    / "2022"
-    / "Community"
-    / "VC"
-    / "Auxiliary"
-    / "Build"
-    / "vcvarsarm64.bat",
-    Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"))
-    / "Microsoft Visual Studio"
-    / "2022"
-    / "BuildTools"
-    / "VC"
-    / "Auxiliary"
-    / "Build"
-    / "vcvarsarm64.bat",
-)
-
 
 @dataclass
 class NativeRouteResult:
@@ -123,75 +90,21 @@ class NativeRouteResult:
     diagnostics: Dict[str, object] = field(default_factory=dict)
 
 
-def _find_vcvarsarm64() -> Path:
-    for cand in _VCVARS_CANDIDATES:
-        if cand.is_file():
-            return cand
-    raise FileNotFoundError(
-        "Could not locate vcvarsarm64.bat for MSVC ARM64 compilation. "
-        f"Checked: {[str(c) for c in _VCVARS_CANDIDATES]}"
-    )
-
-
-def _default_build_dir() -> Path:
-    return Path(tempfile.gettempdir()) / "ddr_router_native"
-
-
 def ensure_native_octilinear_binary(
     *,
     force_rebuild: bool = False,
     build_dir: Optional[Path] = None,
 ) -> Path:
-    """Compile ``native_octilinear.cpp`` into a cached exe outside the repo."""
-    if not _CPP_SOURCE.is_file():
-        raise FileNotFoundError(f"Missing C++ source: {_CPP_SOURCE}")
-    bdir = Path(build_dir) if build_dir is not None else _default_build_dir()
-    bdir.mkdir(parents=True, exist_ok=True)
-    src_bytes = _CPP_SOURCE.read_bytes()
-    digest = hashlib.sha256(src_bytes).hexdigest()[:12]
-    exe = bdir / f"native_octilinear_{digest}.exe"
-    obj = bdir / f"native_octilinear_{digest}.obj"
-    if exe.is_file() and not force_rebuild:
-        return exe
+    """Build the native router once per compiler, platform and source revision."""
+    from .native_build import build_native
 
-    vcvars = _find_vcvarsarm64()
-    pid = os.getpid()
-    tmp_obj = bdir / f"native_octilinear_{digest}_{pid}.obj"
-    tmp_exe = bdir / f"native_octilinear_{digest}_{pid}.exe"
-    cmd_script = bdir / f"compile_{digest}_{pid}.cmd"
-    cmd_script.write_text(
-        "@echo off\r\n"
-        f'call "{vcvars}" >nul\r\n'
-        f'cl /std:c++17 /EHsc /O2 /W3 /nologo "{_CPP_SOURCE}" /Fo"{tmp_obj}" /Fe"{tmp_exe}"\r\n',
-        encoding="utf-8",
-    )
-    proc = subprocess.run(
-        ["cmd.exe", "/c", str(cmd_script)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0 or not tmp_exe.is_file():
-        raise RuntimeError(
-            f"MSVC ARM64 compile failed (rc={proc.returncode}):\n"
-            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-        )
-    try:
-        os.replace(tmp_exe, exe)
-    except OSError:
-        if not exe.is_file():
-            raise
-    for p in (tmp_obj, cmd_script):
-        try:
-            p.unlink(missing_ok=True)
-        except OSError:
-            pass
-    return exe
-
+    return build_native(_CPP_SOURCE, force_rebuild=force_rebuild, build_dir=build_dir)
 
 def _discover_ddr_net_ids(board: BoardModel) -> List[int]:
     """Return sorted HS DDR net IDs across arbitrary net naming and 1..N DRAM buses."""
     ids = set(board.ddr_groups.all_ddr_net_ids)
+    if board.ddr_groups.explicit_source:
+        return sorted(ids)
     for nid, ninfo in board.nets.items():
         if nid <= 0 or nid in ids:
             continue
@@ -199,6 +112,20 @@ def _discover_ddr_net_ids(board: BoardModel) -> List[int]:
         if _classify_jedec_stem(leaf, stem) is not None:
             ids.add(nid)
     return sorted(ids)
+
+
+def _native_name(board: BoardModel, nid: int) -> str:
+    """Keep the whitespace-delimited native format unambiguous for any KiCad net."""
+    name = board.nets[nid].name
+    return f"@id{nid}" if name.startswith("@id") or any(c.isspace() for c in name) else name
+
+
+def _native_flags(board: BoardModel, nid: int) -> Tuple[bool, bool]:
+    signal = board.ddr_groups.get(nid).signal_class
+    if signal.is_ddr_high_speed:
+        return signal.is_differential, signal in (SignalClass.DDR_DQ, SignalClass.DDR_DM, SignalClass.DDR_DQS)
+    name = board.nets[nid].name
+    return _is_pair_net(name), _is_data_net(name)
 
 
 def _is_pair_net(name: str) -> bool:
@@ -441,7 +368,7 @@ def _extract_sketch_guidance(
                 corr_nids.extend(corr.net_ids)
             for nid in corr_nids:
                 if nid in board.nets and nid in ddr_net_ids:
-                    nname = board.nets[nid].name
+                    nname = _native_name(board, nid)
                     corridors.append((nname, x0, y0, x1, y1, lpref, eff_corr_pen))
             jp = getattr(corr, "junction_point", None)
             branch_role = str(getattr(corr, "branch_role", ""))
@@ -512,17 +439,11 @@ def _extract_sketch_guidance(
                 d_sp = max(2.5, md_r * max(4.0, (ctrl_lx - proj_x) * nx + (ctrl_ly - proj_y) * ny))
                 hub_pts.append(_clamp_hub_grid(proj_x + nx * d_sp, proj_y + ny * d_sp, 1))
 
-        acc_nids = [
-            nid
-            for nid in ddr_net_ids
-            if (not _is_data_net(board.nets[nid].name) and not _is_pair_net(board.nets[nid].name))
-            or board.ddr_groups.get(nid).signal_class == SignalClass.DDR_CK
-            or (_is_pair_net(board.nets[nid].name) and "DQS" not in board.nets[nid].name.upper())
-        ]
+        acc_nids = [nid for nid in ddr_net_ids if not _native_flags(board, nid)[1]]
         n_acc = max(1, len(acc_nids))
         used_hub_cells: Set[Tuple[int, int, int]] = set()
         for k_idx, nid in enumerate(acc_nids):
-            nname = board.nets[nid].name
+            nname = _native_name(board, nid)
             # Stagger each net cleanly along the 2D DRAM chain axis \hat{t} at 0.30 mm pitch
             off_s = (k_idx - 0.5 * (n_acc - 1)) * 3.0
             for hx, hy, hz in hub_pts:
@@ -680,6 +601,7 @@ def export_board_spec(
     locked_net_ids: Optional[Set[int]] = None,
     locked_segments: Optional[Sequence[TraceSegment]] = None,
     locked_vias: Optional[Sequence[Via]] = None,
+    feeder_exits: Optional[Mapping[int, Point2D]] = None,
     extra_fixed_segments: Optional[Sequence[TraceSegment]] = None,
     extra_fixed_vias: Optional[Sequence[Via]] = None,
     exclude_net_ids: Optional[Set[int]] = None,
@@ -700,6 +622,20 @@ def export_board_spec(
     locked_set = set(locked_net_ids or ())
     exclude_set = set(exclude_net_ids or ())
     active_ddr_net_ids = [nid for nid in ddr_net_ids if nid not in exclude_set]
+
+    # A partially routed command bus has one front-layer lead per net.
+    # Expose just that lead to its owner. The rest of the row remains fixed.
+    exits = dict(feeder_exits or {})
+    if exits.keys() - (set(active_ddr_net_ids) - locked_set):
+        raise ValueError("Feeder exits must belong to active, unlocked DDR nets")
+    if exits and "F.Cu" not in sig_layer_to_idx:
+        raise ValueError("Feeder exits require a front signal layer")
+    contacts = set()
+    for seg in locked_segments or ():
+        if seg.layer == "F.Cu" and exits.get(seg.net_id) in (seg.start, seg.end):
+            contacts.add(seg.net_id)
+    if exits.keys() - contacts:
+        raise ValueError("Each feeder exit must terminate a fixed front-layer trace")
 
     # Auto-relax grid edge margin ONLY when a target DDR pad (e.g. condensed R_RST at 0.97 mm)
     # sits closer than margin_mm + 0.25 mm to the board outline; preserves m_g=12 on all standard boards.
@@ -893,13 +829,18 @@ def export_board_spec(
     if eff_inner_bonus > 0:
         lines.append(f"inner_bonus {eff_inner_bonus}")
     for _ref, (x0, y0, x1, y1) in sorted(neck_boxes.items()):
+        if x1 < ox or y1 < oy or x0 > maxx or y0 > maxy:
+            continue
         lines.append(
             f"neck {int(round((x0 - ox)*10))} {int(round((y0 - oy)*10))} "
             f"{int(round((x1 - ox)*10))} {int(round((y1 - oy)*10))}"
         )
     for nname, x0, y0, x1, y1, lpref, pen in corridors:
         lines.append(f"corridor {nname} {x0} {y0} {x1} {y1} {lpref} {pen}")
+    terminated = {_native_name(board, nid) for nid in exits.keys() | locked_set if nid in board.nets}
     for nname, hx, hy, hz in hubs:
+        if nname in terminated:
+            continue
         lines.append(f"hub {nname} {hx} {hy} {hz}")
 
     # Soft reference-plane macro-void avoidance penalties (e.g., In2.Cu voids -> B.Cu penalty)
@@ -913,7 +854,10 @@ def export_board_spec(
         for li, x0g, y0g, x1g, y1g, pen in v_rects:
             lines.append(f"void_rect {li} {x0g} {y0g} {x1g} {y1g} {pen}")
         for li, ax, ay, bx, by, r_mm, pen in v_segs:
-            lines.append(f"void_seg {li} {ax:.4f} {ay:.4f} {bx:.4f} {by:.4f} {r_mm:.4f} {pen}")
+            line = clip_line(ax, ay, bx, by, bw_mm, bh_mm, 1.0+r_mm)
+            if line is not None:
+                ax, ay, bx, by = line
+                lines.append(f"void_seg {li} {ax:.4f} {ay:.4f} {bx:.4f} {by:.4f} {r_mm:.4f} {pen}")
         for li, pen, pts in v_polys:
             pts_toks = " ".join(f"{px:.3f} {py:.3f}" for px, py in pts)
             lines.append(f"void_poly {li} {pen} {len(pts)} {pts_toks}")
@@ -926,6 +870,13 @@ def export_board_spec(
         pts_toks = " ".join(f"{px:.3f} {py:.3f}" for px, py in anti_loop_soft_poly)
         for li in range(len(sig_layers)):
             lines.append(f"void_poly {li} 4 {len(anti_loop_soft_poly)} {pts_toks}")
+
+    def fixed(layer, owner, x, y, u, v, radius):
+        line = clip_line(x, y, u, v, bw_mm, bh_mm, 1.0+radius)
+        if line is None:
+            return
+        ax, ay, bx, by = line
+        lines.append(f"fixed {layer} {owner} {ax:.4f} {ay:.4f} {bx:.4f} {by:.4f} {radius:.4f}")
 
     # Fixed footprint pads (locked nets become permanent owner=-1 keepouts)
     for fp in board.footprints.values():
@@ -971,35 +922,32 @@ def export_board_spec(
                 pad_li = sig_layer_to_idx.get("F.Cu", fp_layer)
             else:
                 pad_li = fp_layer
-            lines.append(
-                f"fixed {pad_li} {owner} {px_l:.4f} {py_l:.4f} {px_l:.4f} {py_l:.4f} {r:.4f}"
-            )
+            fixed(pad_li, owner, px_l, py_l, px_l, py_l, r)
 
     # Fixed pre-routed support vias (-1 = all signal layers + via hole) and segments (-2 = non-signal plane copper)
     for v in board.vias:
         if exclude_net_ids and v.net_id in exclude_net_ids:
             continue
         vx_l, vy_l = v.pos.x - ox, v.pos.y - oy
-        lines.append(f"fixed -1 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
+        fixed(-1, -1, vx_l, vy_l, vx_l, vy_l, v.pad_mm * 0.5)
     for s in board.segments:
         if s.net_id in ddr_set and (not exclude_net_ids or s.net_id not in exclude_net_ids):
             continue
         li = sig_layer_to_idx.get(s.layer, -2)
-        lines.append(
-            f"fixed {li} -1 {s.start.x - ox:.4f} {s.start.y - oy:.4f} "
-            f"{s.end.x - ox:.4f} {s.end.y - oy:.4f} {s.width_mm * 0.5:.4f}"
-        )
+        fixed(li, -1, s.start.x-ox, s.start.y-oy, s.end.x-ox, s.end.y-oy, s.width_mm * 0.5)
 
     # Continuous-mm locked net copper & explicit extra_fixed keepouts (zero grid quantization!)
     for v in list(locked_vias or ()) + list(extra_fixed_vias or ()):
         vx_l, vy_l = v.pos.x - ox, v.pos.y - oy
-        lines.append(f"fixed -1 -1 {vx_l:.4f} {vy_l:.4f} {vx_l:.4f} {vy_l:.4f} {v.pad_mm * 0.5:.4f}")
-    for s in list(locked_segments or ()) + list(extra_fixed_segments or ()):
+        fixed(-1, -1, vx_l, vy_l, vx_l, vy_l, v.pad_mm * 0.5)
+    for s in locked_segments or ():
         li = sig_layer_to_idx.get(s.layer, -2)
-        lines.append(
-            f"fixed {li} -1 {s.start.x - ox:.4f} {s.start.y - oy:.4f} "
-            f"{s.end.x - ox:.4f} {s.end.y - oy:.4f} {s.width_mm * 0.5:.4f}"
-        )
+        contact = s.layer == "F.Cu" and exits.get(s.net_id) in (s.start, s.end)
+        fixed(li, s.net_id if contact else -1, s.start.x-ox, s.start.y-oy,
+              s.end.x-ox, s.end.y-oy, s.width_mm * 0.5)
+    for s in extra_fixed_segments or ():
+        li = sig_layer_to_idx.get(s.layer, -2)
+        fixed(li, -1, s.start.x-ox, s.start.y-oy, s.end.x-ox, s.end.y-oy, s.width_mm * 0.5)
     for wli, wx0, wy0, wx1, wy1, wr in anti_loop_wall_lines:
         lines.append(
             f"fixed {wli} -1 {wx0:.4f} {wy0:.4f} {wx1:.4f} {wy1:.4f} {wr:.4f}"
@@ -1010,7 +958,7 @@ def export_board_spec(
         for cnid, boxes in per_net_corridors.items():
             if cnid in exclude_set or cnid in locked_set or cnid not in board.nets:
                 continue
-            cname = board.nets[cnid].name
+            cname = _native_name(board, cnid)
             for x0_mm, y0_mm, x1_mm, y1_mm, lyr_pref, cpen in boxes:
                 x0g = max(m_g, min(w_g - m_g, int(round((float(x0_mm) - ox) * 10.0))))
                 y0g = max(m_g, min(h_g - m_g, int(round((float(y0_mm) - oy) * 10.0))))
@@ -1036,13 +984,13 @@ def export_board_spec(
             for bnid in list(bl_obj.dq_net_ids) + ([bl_obj.dm_net_id] if bl_obj.dm_net_id is not None else []):
                 if bnid in exclude_set or bnid in locked_set or bnid not in board.nets:
                     continue
-                lines.append(f"byte_group {board.nets[bnid].name} {lid_bl} {dqs_octi}")
+                lines.append(f"byte_group {_native_name(board, bnid)} {lid_bl} {dqs_octi}")
 
     # Target nets (exclude locked nets stamped as keepouts and subset-excluded nets)
     for nid in active_ddr_net_ids:
         if nid in locked_set:
             continue
-        nname = board.nets[nid].name
+        nname = _native_name(board, nid)
         pins = _order_net_pins(
             board,
             nid,
@@ -1054,10 +1002,24 @@ def export_board_spec(
         )
         if len(pins) < 2:
             continue
-        is_pair = 1 if _is_pair_net(nname) else 0
-        is_data = 1 if (_is_data_net(nname) or (_is_pair_net(nname) and "DQS" in nname.upper())) else 0
+        if nid in exits:
+            point = exits[nid]
+            x, y = (point.x-ox)*10, (point.y-oy)*10
+            if (abs(x-round(x)) + abs(y-round(y)) > 1e-5 or
+                    not m_g <= round(x) < w_g-m_g or not m_g <= round(y) < h_g-m_g):
+                raise ValueError(f"Feeder exit for {nname} is outside the native grid")
+            pins = [pins[0], (round(x), round(y), sig_layer_to_idx["F.Cu"])]
+        is_pair, is_data = map(int, _native_flags(board, nid))
         pin_toks = " ".join(f"{x} {y} {z}" for x, y, z in pins)
         lines.append(f"net {nid} {nname} {is_pair} {is_data} {len(pins)} {pin_toks}")
+        receiver_count = sum(
+            p.footprint_ref != ctrl_ref and (p.footprint_ref in dram_set or p.footprint_ref in board.bgas)
+            for p in board.get_pads_by_net(nid)
+        )
+        if nid in exits:
+            receiver_count = 1
+        if 0 < receiver_count < len(pins):
+            lines.append(f"receivers {nid} {receiver_count}")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -1086,7 +1048,7 @@ def _write_locked_routes_txt(
     for nid in sorted(locked_net_ids):
         if nid not in board.nets:
             continue
-        nname = board.nets[nid].name
+        nname = _native_name(board, nid)
         nsegs = [s for s in segments if s.net_id == nid and s.layer in sig_layer_to_idx]
         if not nsegs:
             continue
@@ -1197,12 +1159,13 @@ def _parse_routes_txt(
     if not routes_path.is_file():
         return segs, vias, routed
 
+    native_ids = {_native_name(board, n): n for n in board.nets}
     for line in routes_path.read_text(encoding="utf-8").splitlines():
         toks = line.strip().split()
         if len(toks) < 7:
             continue
         nname = toks[0]
-        nid = board.net_name_to_id.get(nname)
+        nid = native_ids.get(nname)
         if nid is None or nid in locked_set:
             continue
         coords = list(map(int, toks[1:]))
@@ -1214,7 +1177,7 @@ def _parse_routes_txt(
             )
             for k in range(0, len(coords) - 2, 3)
         ]
-        is_diff = _is_pair_net(nname)
+        is_diff, _ = _native_flags(board, nid)
         for (ax, ay, az), (bx, by, bz) in zip(pts[:-1], pts[1:]):
             if az != bz:
                 vkey = (nid, int(round(ax * 100)), int(round(ay * 100)))
@@ -1284,10 +1247,10 @@ def _compute_route_via_diagnostics(
     for nid in sorted(routed_ids):
         if nid not in board.nets:
             continue
-        nname = board.nets[nid].name
+        nname = _native_name(board, nid)
         nv = len(by_net_vias.get(nid, ()))
-        is_dqs = _is_pair_net(nname) and "DQS" in nname.upper()
-        if _is_data_net(nname) or is_dqs:
+        _, is_data = _native_flags(board, nid)
+        if is_data:
             if nid not in locked_set:
                 data_via_counts[nname] = nv
                 if exact_data_vias > 0 and nv != exact_data_vias:
@@ -1384,6 +1347,7 @@ def route_with_native_octilinear(
     signal_layers: Optional[Sequence[str]] = None,
     ortho_bias: int = 0,
     inner_bonus: int = 0,
+    data_inner_cost: int = 0,
     escape_result: Optional[OrderedEscapeResult] = None,
     sketch_plan: Optional[SketchPlan] = None,
     xcfg: Optional[XPConfig] = None,
@@ -1393,9 +1357,14 @@ def route_with_native_octilinear(
     extra_fixed_segments: Optional[Sequence[TraceSegment]] = None,
     extra_fixed_vias: Optional[Sequence[Via]] = None,
     exclude_net_ids: Optional[Set[int]] = None,
+    feeder_exits: Optional[Mapping[int, Point2D]] = None,
     topology_mode: str = "fly_by",
     style: str = "compact",
+    margin_mm: float = 1.2,
+    distance_weight_pct: int = 0,
+    clean_passes: int = 6,
     seed: int = 1,
+    portfolio: int = 1,
     via_cost: int = 420,
     spread: int = 6,
     max_iters: int = 160,
@@ -1418,12 +1387,18 @@ def route_with_native_octilinear(
     timeout_sec: float = 180.0,
     work_dir: Optional[Path] = None,
 ) -> NativeRouteResult:
-    """Run the generalized C++17 ARM64 octilinear router on ``board`` (2..6 signal layers)."""
+    """Run the generalized C++17 octilinear router on ``board`` (2..6 signal layers)."""
     t0 = time.perf_counter()
     cfg_x = xcfg if xcfg is not None else XPConfig()
     sig_layers = _resolve_signal_layers(board, signal_layers)
+    physical_bounds = board.outline.bounds
+    board = routing_window(board, set(_discover_ddr_net_ids(board)) - set(exclude_net_ids or ()),
+                           sketch_plan, per_net_corridors)
+    grid_bounds = board.outline.bounds
     exe = ensure_native_octilinear_binary()
 
+    if not 1 <= portfolio <= 16:
+        raise ValueError("portfolio must be in [1, 16]")
     eff_seed = int(round(float(seed)))
     eff_via_cost = int(round(float(via_cost)))
     eff_spread = int(round(float(spread)))
@@ -1453,6 +1428,8 @@ def route_with_native_octilinear(
             inner_bonus=eff_inner_bonus,
             sketch_plan=sketch_plan,
             topology_mode=topology_mode,
+            margin_mm=margin_mm,
+            feeder_exits=feeder_exits,
             max_data_vias=eff_max_dv,
             max_acc_vias=eff_max_av,
             exact_data_vias=eff_exact_dv,
@@ -1483,16 +1460,20 @@ def route_with_native_octilinear(
             "--board", str(board_txt),
             "--out", str(out_txt),
             "--seed", str(eff_seed),
+            "--portfolio", str(portfolio),
             "--via-cost", str(eff_via_cost),
             "--spread", str(eff_spread),
             "--iters", str(eff_max_iters),
             "--refine-rounds", str(eff_refine_rounds),
+            "--distance-weight-pct", str(int(distance_weight_pct)),
+            "--clean-passes", str(int(clean_passes)),
             "--mode", topology_mode,
             "--style", style,
             "--exact-data-vias", str(eff_exact_dv),
             "--open-r2", str(eff_open_r2),
             "--ortho-bias", str(eff_ortho_bias),
             "--inner-bonus", str(eff_inner_bonus),
+            "--data-inner-cost", str(int(data_inner_cost)),
             "--max-data-vias", str(eff_max_dv),
             "--max-acc-vias", str(eff_max_av),
             "--length-match", "1" if enable_cpp_length_match else "0",
@@ -1544,6 +1525,13 @@ def route_with_native_octilinear(
             returncode=proc.returncode,
             stderr_tail="\n".join(proc.stderr.splitlines()[-15:]),
             diagnostics={
+                "cpp_length_match_ran": any(
+                    line.startswith("length_match ") for line in proc.stderr.splitlines()
+                ),
+                "portfolio": portfolio,
+                "physical_bounds_mm": physical_bounds,
+                "grid_bounds_mm": grid_bounds,
+                "grid_shape": [round((grid_bounds[i+2]-grid_bounds[i])*10) for i in range(2)],
                 "total_ddr_nets": len(ddr_set),
                 "routed_count": len(routed),
                 "segment_count": len(segs),

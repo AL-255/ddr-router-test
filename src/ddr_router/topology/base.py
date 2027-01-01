@@ -31,6 +31,8 @@ def resolve_source_ref(
     config: Optional[RouterConfig] = None,
 ) -> str:
     """Resolve controller/SoC source footprint reference on ``board`` without hardcoded designators."""
+    if board.ddr_groups.explicit_source:
+        return board.ddr_groups.explicit_source
     configured_src = (
         config.topology.addr_cmd_ctrl_clock.source_ref if config is not None else "U1"
     )
@@ -149,6 +151,8 @@ def resolve_dram_order(
     config: Optional[RouterConfig] = None,
 ) -> List[str]:
     """Resolve ordered DRAM references via 2D nearest-neighbor chain ordering from ``src_ref``."""
+    if board.ddr_groups.explicit_drams:
+        return list(board.ddr_groups.explicit_drams)
     src_ref = resolve_source_ref(board, config)
     cfg_order = (
         list(config.topology.addr_cmd_ctrl_clock.dram_order)

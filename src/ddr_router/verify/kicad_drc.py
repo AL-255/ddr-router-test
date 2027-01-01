@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
-_WINDOWS_KICAD_CANDIDATES = (
+_KICAD_CANDIDATES = (
+    Path("/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"),
     Path(r"C:\Program Files\KiCad\10.0\bin\kicad-cli.exe"),
     Path(r"C:\Program Files\KiCad\9.0\bin\kicad-cli.exe"),
     Path(r"C:\Program Files\KiCad\8.0\bin\kicad-cli.exe"),
@@ -18,7 +19,7 @@ _WINDOWS_KICAD_CANDIDATES = (
 
 
 def find_kicad_cli(explicit_path: Optional[Union[str, Path]] = None) -> Path:
-    """Locate ``kicad-cli`` executable on PATH or standard Windows install paths."""
+    """Locate ``kicad-cli`` on PATH or in a standard KiCad installation."""
     if explicit_path is not None:
         p = Path(explicit_path)
         if not p.exists():
@@ -29,12 +30,12 @@ def find_kicad_cli(explicit_path: Optional[Union[str, Path]] = None) -> Path:
     if on_path:
         return Path(on_path)
 
-    for candidate in _WINDOWS_KICAD_CANDIDATES:
-        if candidate.exists():
+    for candidate in _KICAD_CANDIDATES:
+        if candidate.is_file():
             return candidate
 
     raise FileNotFoundError(
-        "Could not locate kicad-cli on PATH or under C:\\Program Files\\KiCad"
+        "Could not locate kicad-cli on PATH or in a standard KiCad installation"
     )
 
 
@@ -102,6 +103,19 @@ def _extract_item_positions(
     return tuple(positions), tuple(descs)
 
 
+def copy_drc_bundle(
+    pcb: Path, work_dir: Path, *, pro: Optional[Path] = None, dru: Optional[Path] = None,
+) -> Path:
+    """Copy only the inputs KiCad needs, preserving project and custom rule lookup."""
+    copied = work_dir / pcb.name
+    shutil.copy2(pcb, copied)
+    for suffix, source in ((".kicad_pro", pro), (".kicad_dru", dru)):
+        source = source or pcb.with_suffix(suffix)
+        if source.is_file():
+            shutil.copy2(source, copied.with_suffix(suffix))
+    return copied
+
+
 def run_kicad_drc(
     pcb_path: Union[str, Path],
     *,
@@ -132,16 +146,17 @@ def run_kicad_drc(
         cmd.append("--severity-all")
     if refill_zones:
         cmd.append("--refill-zones")
-    cmd.extend(["--exit-code-violations", "--output", str(out_json), str(pcb)])
-
     try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="ddr_check_") as folder:
+            copy = copy_drc_bundle(pcb, Path(folder))
+            cmd.extend(["--exit-code-violations", "--output", str(out_json), str(copy)])
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
         # KiCad returns 0 (clean) or 5 (violations present); other codes are fatal errors
         if proc.returncode not in (0, 5) or not out_json.exists():
             raise RuntimeError(

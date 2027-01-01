@@ -41,7 +41,7 @@ def _build_e2e_ddr_board() -> str:
     ]
     net_lines = "\n".join(f'\t(net {nid} "{name}")' for nid, name in nets)
 
-    # Space pads generously (>= 1.5mm) so all 5 topologies + 3W/4W/5W + 7628 preset route cleanly with 0 DRC
+    # Space pads generously (>= 1.5mm) so all 5 topologies + 3W/4W/5W + 3313 preset route cleanly with 0 DRC
     return f"""(kicad_pcb
 \t(version 20241229)
 \t(generator "ddr_router_e2e_test")
@@ -231,12 +231,12 @@ def test_end_to_end_pipeline_all_5_topologies(tmp_path: Path, topology_mode: str
     assert summary["stackup_preset"] == "JLC04161H-3313"
 
 
-def test_pipeline_jlc7628_preset_and_cli_commands(tmp_path: Path) -> None:
-    in_pcb = tmp_path / "in_7628.kicad_pcb"
-    out_pcb = tmp_path / "out_7628.kicad_pcb"
+def test_pipeline_jlc3313_preset_and_cli_commands(tmp_path: Path) -> None:
+    in_pcb = tmp_path / "in_3313.kicad_pcb"
+    out_pcb = tmp_path / "out_3313.kicad_pcb"
     _write_e2e_board_with_jlc_pro(in_pcb)
 
-    # Test CLI `route` with JLC04161H-7628 preset
+    # Test CLI `route` with JLC04161H-3313 preset
     rep_json = tmp_path / "route_report.json"
     rc = cli_main(
         [
@@ -248,7 +248,7 @@ def test_pipeline_jlc7628_preset_and_cli_commands(tmp_path: Path) -> None:
             "--topology",
             "daisy_chain",
             "--stackup",
-            "JLC04161H-7628",
+            "JLC04161H-3313",
             "--max-vias",
             "2",
             "--grid-step",
@@ -262,13 +262,13 @@ def test_pipeline_jlc7628_preset_and_cli_commands(tmp_path: Path) -> None:
     assert out_pcb.exists()
     assert rep_json.exists()
     data = json.loads(rep_json.read_text(encoding="utf-8"))
-    assert data["stackup_preset"] == "JLC04161H-7628"
+    assert data["stackup_preset"] == "JLC04161H-3313"
     assert data["unrouted_nets"] == 0
     assert data["max_vias_per_net"] <= 2
-    # Verify actual copper width emitted is JLC04161H-7628 SE width (0.340 mm)
-    routed_board = read_kicad_pcb(out_pcb, build_preset_config("JLC04161H-7628", "50_100", "daisy_chain"))
+    # Verify actual copper width emitted is JLC04161H-3313 SE width (0.140 mm)
+    routed_board = read_kicad_pcb(out_pcb, build_preset_config("JLC04161H-3313", "50_100", "daisy_chain"))
     dq0_segs = routed_board.get_segments_by_net(routed_board.net_name_to_id["DDR_DQ0"])
-    assert dq0_segs and dq0_segs[0].width_mm == pytest.approx(0.340)
+    assert dq0_segs and dq0_segs[0].width_mm == pytest.approx(0.140)
 
     # Test CLI `verify`
     ver_json = tmp_path / "verify.json"
@@ -278,7 +278,7 @@ def test_pipeline_jlc7628_preset_and_cli_commands(tmp_path: Path) -> None:
             "--input",
             str(out_pcb),
             "--stackup",
-            "JLC04161H-7628",
+            "JLC04161H-3313",
             "--topology",
             "daisy_chain",
             "--out-json",
@@ -288,15 +288,15 @@ def test_pipeline_jlc7628_preset_and_cli_commands(tmp_path: Path) -> None:
     )
     assert ver_json.exists()
     vdata = json.loads(ver_json.read_text(encoding="utf-8"))
-    assert vdata["audit"]["stackup_preset"] == "JLC04161H-7628"
+    assert vdata["audit"]["stackup_preset"] == "JLC04161H-3313"
 
     # Test CLI `render`
     ren_dir = tmp_path / "renders"
     rc_ren = cli_main(
-        ["render", "--input", str(out_pcb), "--out-dir", str(ren_dir), "--prefix", "test7628", "--zoom", "2"]
+        ["render", "--input", str(out_pcb), "--out-dir", str(ren_dir), "--prefix", "test3313", "--zoom", "2"]
     )
     assert rc_ren == 0
-    assert (ren_dir / "test7628_composite.png").exists()
+    assert (ren_dir / "test3313_composite.png").exists()
 
 
 def test_benchmark_suite_strips_and_compares_topologies(tmp_path: Path) -> None:

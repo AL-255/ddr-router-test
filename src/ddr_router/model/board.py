@@ -165,6 +165,7 @@ class BoardModel:
     vias: List[Via] = field(default_factory=list)
     zones: List[Zone] = field(default_factory=list)
     ddr_groups: DDRNetGroups = field(default_factory=DDRNetGroups)
+    dielectric_gaps_mm: Tuple[float, ...] = ()
 
     def get_footprint(self, ref: str) -> Optional[Footprint]:
         return self.footprints.get(ref)

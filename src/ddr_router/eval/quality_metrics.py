@@ -15,10 +15,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -28,12 +28,12 @@ from shapely.geometry import Point
 from shapely.strtree import STRtree
 
 from ..config.presets import build_preset_config
-from ..config.schema import RouterConfig
+from ..config.schema import FlightTime, RouterConfig
 from ..io.kicad_reader import read_kicad_pcb
 from ..model.board import BoardModel
 from ..model.geometry import Point2D, SpatialIndex, TraceSegment
 from ..verify.hs_auditor import _check_spacing_and_neckdown
-from ..verify.kicad_drc import find_kicad_cli
+from ..verify.kicad_drc import copy_drc_bundle, find_kicad_cli
 from ..verify.xp_gate import (
     check_copper_graph_length_parity,
     check_same_net_self_shorts,
@@ -256,7 +256,7 @@ def run_cached_kicad_drc(
     """Run read-only, SHA-256 cached KiCad 10 DRC (`--refill-zones` + optional as-saved).
 
     NEVER writes into the source PCB directory. Copies `.kicad_pcb`, `.kicad_pro`,
-    and optional `.kicad_dru` into ``<cache_dir>/<sha256>/input/`` before invoking
+    and optional `.kicad_dru` into private per-mode temporary directories before invoking
     ``kicad-cli``, ensuring even lock files (`~*.lck`) and `.kicad_prl` stay isolated.
     Handles legacy boards with 1,000+ DRC errors gracefully without crashing.
     """
@@ -306,75 +306,50 @@ def run_cached_kicad_drc(
     refilled_json = entry_dir / "drc_refilled.json"
     as_saved_json = entry_dir / "drc_as_saved.json"
 
-    # Fast cache hit check
-    have_refilled = refilled_json.is_file()
-    have_as_saved = (not run_as_saved) or as_saved_json.is_file()
-    if have_refilled and have_as_saved:
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    modes = {"refilled": refilled_json}
+    if run_as_saved:
+        modes["as_saved"] = as_saved_json
+    reports: Dict[str, Dict[str, Any]] = {}
+    for mode, path in modes.items():
         try:
-            ref_raw = json.loads(refilled_json.read_text(encoding="utf-8", errors="replace"))
-            ref_err, ref_unc, ref_warn, kver = _parse_drc_json_counts(ref_raw)
-            if run_as_saved:
-                as_raw = json.loads(as_saved_json.read_text(encoding="utf-8", errors="replace"))
-                as_err, as_unc, _, _ = _parse_drc_json_counts(as_raw)
-            else:
-                as_err, as_unc = ref_err, ref_unc
-            return CachedDRCResult(
-                drc_ran=True,
-                drc_clean=(ref_err == 0 and ref_unc == 0),
-                drc_errors=ref_err,
-                drc_unconnected=ref_unc,
-                drc_warnings=ref_warn,
-                drc_as_saved_errors=as_err,
-                drc_as_saved_unconnected=as_unc,
-                drc_refilled_errors=ref_err,
-                drc_refilled_unconnected=ref_unc,
-                kicad_version=kver or cli_ver,
-                cache_hit=True,
-                cache_key=cache_key,
-                cache_dir=str(entry_dir),
-            )
-        except Exception:
-            # Corrupted cache entry — fall through and regenerate cleanly.
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(cached, dict) and all(
+                isinstance(cached.get(key), list) for key in ("violations", "unconnected_items")
+            ):
+                reports[mode] = cached
+        except (OSError, ValueError):
             pass
 
-    # Copy input artifacts into isolated scratch directory inside cache entry
-    input_dir = entry_dir / "input"
-    input_dir.mkdir(parents=True, exist_ok=True)
-    copied_pcb = input_dir / pcb.name
-    shutil.copy2(pcb, copied_pcb)
-    if resolved_pro is not None and resolved_pro.is_file():
-        shutil.copy2(resolved_pro, input_dir / f"{pcb.stem}.kicad_pro")
-    if dru_path is not None and dru_path.is_file():
-        shutil.copy2(dru_path, input_dir / f"{pcb.stem}.kicad_dru")
+    def run_mode(mode: str) -> Dict[str, Any]:
+        # Private inputs and temporary JSON prevent two processes racing on a
+        # cold key from ever seeing a truncated report or a KiCad lock file.
+        with tempfile.TemporaryDirectory(dir=entry_dir) as tmp:
+            scratch = Path(tmp).resolve()
+            copied = copy_drc_bundle(pcb, scratch, pro=resolved_pro, dru=dru_path)
+            out = scratch / modes[mode].name
+            raw = _run_single_drc_mode(
+                cli, copied, out, refill_zones=(mode == "refilled"), timeout_s=timeout_s
+            )
+            if not all(isinstance(raw.get(key), list) for key in ("violations", "unconnected_items")):
+                raise ValueError("KiCad DRC report lacks violations or unconnected_items")
+            out.replace(modes[mode])
+            return raw
 
     err_msgs: List[str] = []
-    ref_raw: Optional[Dict[str, Any]] = None
-    as_raw: Optional[Dict[str, Any]] = None
+    missing = [mode for mode in modes if mode not in reports]
+    if missing:
+        with ThreadPoolExecutor(max_workers=len(missing)) as pool:
+            pending = {mode: pool.submit(run_mode, mode) for mode in missing}
+            for mode, job in pending.items():
+                try:
+                    reports[mode] = job.result()
+                except Exception as exc:
+                    err_msgs.append(f"{mode}_drc: {exc}")
+    ref_raw = reports.get("refilled")
+    as_raw = reports.get("as_saved") if run_as_saved else ref_raw
 
-    try:
-        if refilled_json.is_file():
-            ref_raw = json.loads(refilled_json.read_text(encoding="utf-8", errors="replace"))
-        else:
-            ref_raw = _run_single_drc_mode(
-                cli, copied_pcb, refilled_json, refill_zones=True, timeout_s=timeout_s
-            )
-    except Exception as exc:
-        err_msgs.append(f"refilled_drc: {exc}")
-
-    if run_as_saved:
-        try:
-            if as_saved_json.is_file():
-                as_raw = json.loads(as_saved_json.read_text(encoding="utf-8", errors="replace"))
-            else:
-                as_raw = _run_single_drc_mode(
-                    cli, copied_pcb, as_saved_json, refill_zones=False, timeout_s=timeout_s
-                )
-        except Exception as exc:
-            err_msgs.append(f"as_saved_drc: {exc}")
-    else:
-        as_raw = ref_raw
-
-    if ref_raw is None and as_raw is None:
+    if ref_raw is None or as_raw is None:
         return CachedDRCResult(
             drc_ran=False,
             drc_clean=False,
@@ -392,23 +367,13 @@ def run_cached_kicad_drc(
             error_message="; ".join(err_msgs),
         )
 
-    if ref_raw is not None:
-        ref_err, ref_unc, ref_warn, kver = _parse_drc_json_counts(ref_raw)
-    else:
-        ref_err, ref_unc, ref_warn, kver = 0, 0, 0, cli_ver
-
-    if as_raw is not None:
-        as_err, as_unc, as_warn, as_ver = _parse_drc_json_counts(as_raw)
-        if not kver:
-            kver = as_ver
-        if ref_raw is None:
-            ref_err, ref_unc, ref_warn = as_err, as_unc, as_warn
-    else:
-        as_err, as_unc = ref_err, ref_unc
+    ref_err, ref_unc, ref_warn, kver = _parse_drc_json_counts(ref_raw)
+    as_err, as_unc, _, as_ver = _parse_drc_json_counts(as_raw)
+    kver = kver or as_ver
 
     return CachedDRCResult(
         drc_ran=True,
-        drc_clean=(ref_err == 0 and ref_unc == 0),
+        drc_clean=not (ref_err or ref_unc or as_err or as_unc),
         drc_errors=ref_err,
         drc_unconnected=ref_unc,
         drc_warnings=ref_warn,
@@ -417,7 +382,7 @@ def run_cached_kicad_drc(
         drc_refilled_errors=ref_err,
         drc_refilled_unconnected=ref_unc,
         kicad_version=kver or cli_ver,
-        cache_hit=False,
+        cache_hit=not missing,
         cache_key=cache_key,
         cache_dir=str(entry_dir),
         error_message="; ".join(err_msgs),
@@ -645,6 +610,20 @@ def _build_em_net_graph(
         layer_node_pts[arc.layer][ub] = arc.end
         _add_edge(ua, ub, arc.length_mm, arc.length_mm * tpd, False)
 
+    def contact(u, v, distance, layer, *, via=False):
+        # Snapping models a copper contact, not a zero-length shortcut
+        # through a pad or via annulus. Attribute in-plane travel to the
+        # adjoining trace. Vertical delay is counted per layer change.
+        tpd = 0.0
+        if distance > 1e-9:
+            edges = g[v].values() if v in g else ()
+            tpd = next((e["delay_ps"]/e["length_mm"] for e in edges
+                        if not e["is_via"] and e["length_mm"] > 1e-9), None)
+            if tpd is None:
+                tpd = delay_model.segment_delay_ps_per_mm(config.se_width(layer), layer, is_diff=is_diff)
+        _add_edge(u, v, distance, distance*tpd + (half_via_delay if via else 0), via)
+
+    half_via_delay = 0.5 * delay_model.via_delay_ps
     # Bridge tiny same-layer endpoint gaps (<= 0.045 mm) using bucketed spatial lookup
     merge_tol = 0.045
     for lyr, nmap in layer_node_pts.items():
@@ -666,10 +645,10 @@ def _build_em_net_graph(
                             if u >= v or g.has_edge(u, v):
                                 continue
                             if pu.distance_to(pv) <= merge_tol:
-                                _add_edge(u, v, 0.0, 0.0, False)
+                                contact(u, v, pu.distance_to(pv), lyr)
 
     # Connect vias across all active copper layers touched by this net (uses via.pad_mm!)
-    half_via_delay = 0.5 * delay_model.via_delay_ps
+    g.graph["via_ps"] = delay_model.via_delay_ps
     layer_transitions = 0
     for vidx, via in enumerate(net_vias):
         v_node = ("VIA", vidx)
@@ -682,7 +661,7 @@ def _build_em_net_graph(
             for nd, pt in nmap.items():
                 if pt.distance_to(via.pos) <= via_snap_r:
                     touched_layers.add(lyr)
-                    _add_edge(v_node, nd, 0.0, half_via_delay, True)
+                    contact(v_node, nd, pt.distance_to(via.pos), lyr, via=True)
         if len(touched_layers) >= 2:
             layer_transitions += 1
         elif len(via.layers) >= 2 and via.layers[0] != via.layers[1] and not net_segs:
@@ -695,18 +674,19 @@ def _build_em_net_graph(
         if not p_layers:
             p_layers = ("F.Cu",)
         p_node = ("PAD", pad.footprint_ref, pidx)
-        g.add_node(p_node, pad_layers=frozenset(p_layers))
+        package = delay_model.config.flight_time.pads_ps.get(pad.footprint_ref, {})
+        g.add_node(p_node, pad_layers=frozenset(p_layers), package_ps=package.get(pad.number, 0.0))
         snap_r = max(pad.size_mm) * 0.5 + 0.06
         for lyr in p_layers:
             nmap = layer_node_pts.get(lyr)
             if nmap:
                 for nd, pt in nmap.items():
                     if pt.distance_to(pad.pos) <= snap_r:
-                        _add_edge(p_node, nd, 0.0, 0.0, False)
+                        contact(p_node, nd, pt.distance_to(pad.pos), lyr)
             # Bridge pad directly to coincident through-hole vias
             for vidx, via in enumerate(net_vias):
-                if via.pos.distance_to(pad.pos) <= snap_r + via.pad_mm * 0.5:
-                    _add_edge(p_node, ("VIA", vidx), 0.0, 0.0, False)
+                if via.pos.distance_to(pad.pos) <= max(pad.size_mm)*0.5 + via.pad_mm*0.5:
+                    contact(p_node, ("VIA", vidx), via.pos.distance_to(pad.pos), lyr, via=True)
         ref_to_nodes[pad.footprint_ref].append(p_node)
 
     return g, ref_to_nodes, layer_lengths, len(net_vias), layer_transitions
@@ -760,7 +740,7 @@ def _shortest_path_delay_len(
     src_nodes: Sequence[Tuple[Any, ...]],
     dst_nodes: Sequence[Tuple[Any, ...]],
 ) -> Optional[Tuple[float, float, int]]:
-    """Return `(pure_trace_delay_ps, trace_length_mm, path_vias)` for minimum-delay `src -> dst` path.
+    """Return `(flight_time_ps, trace_length_mm, path_vias)` for minimum-delay `src -> dst` path.
 
     Tie-breaks equal-delay paths (common when `via_delay = 0.0`) by shorter trace length
     and fewer via transitions.
@@ -774,11 +754,18 @@ def _shortest_path_delay_len(
             if d not in lengths_by_node:
                 continue
             path = paths_by_node[d]
-            total_delay = float(lengths_by_node[d])
+            # Only source and destination packages are traversed. A tapped
+            # DRAM on the way to a different sink adds no internal delay.
+            total_delay = g.nodes[s].get("package_ps", 0.0) + g.nodes[d].get("package_ps", 0.0)
             total_len = 0.0
             for a, b in zip(path[:-1], path[1:]):
-                total_len += float(g[a][b]["length_mm"])
+                edge = g[a][b]
+                total_len += float(edge["length_mm"])
+                total_delay += float(edge["delay_ps"])
+                if edge.get("is_via"):
+                    total_delay -= 0.5 * g.graph.get("via_ps", 0.0)
             path_vias = _count_path_via_transitions(g, path)
+            total_delay += path_vias * g.graph.get("via_ps", 0.0)
             cand = (total_delay, total_len, path_vias)
             if best is None or (cand[0], cand[1], cand[2]) < (best[0], best[1], best[2]):
                 best = cand
@@ -952,6 +939,31 @@ def _compute_nominal_width_pct(board: BoardModel, config: RouterConfig) -> float
     return 100.0 if open_total <= 0.0 else round(100.0 * open_nom / open_total, 2)
 
 
+def pair_coupling_pct(board, config, dp, *, gap_tolerance_mm=0.050) -> float:
+    """Fraction of exposed positive-rail length at the design gap to the negative rail."""
+    sig_layers = set(config.stackup.signal_layers) or set(_OUTER_LAYERS)
+    n_idx = SpatialIndex()
+    for seg in board.get_segments_by_net(dp.neg_net_id):
+        if seg.layer in sig_layers:
+            n_idx.add_segment(seg)
+    open_len = 0.0
+    coupled_len = 0.0
+    for seg in board.get_segments_by_net(dp.pos_net_id):
+        if seg.layer not in sig_layers or seg.length_mm < 1e-4:
+            continue
+        if board.segment_in_bga_neckdown_collar(seg):
+            continue
+        nom_diff_g = config.diff_gap(seg.layer)
+        open_len += seg.length_mm
+        hits = n_idx.query_nearby(
+            seg.layer, seg.to_copper_polygon(), nom_diff_g + gap_tolerance_mm + 0.10
+        )
+        min_g = min((d for _, d in hits), default=99.0)
+        if abs(min_g - nom_diff_g) <= gap_tolerance_mm:
+            coupled_len += seg.length_mm
+    return 100.0 if open_len <= 0.0 else 100.0 * coupled_len / open_len
+
+
 def _compute_sk9_diff_coupling(
     board: BoardModel,
     config: RouterConfig,
@@ -966,32 +978,12 @@ def _compute_sk9_diff_coupling(
     if not all_pairs:
         return 100.0, 100.0, True
 
-    sig_layers = set(config.stackup.signal_layers) or set(_OUTER_LAYERS)
     coupled_pcts: List[float] = []
     all_via_matched = True
     for dp in all_pairs:
         if via_counts.get(dp.pos_net_id, 0) != via_counts.get(dp.neg_net_id, 0):
             all_via_matched = False
-        n_idx = SpatialIndex()
-        for seg in board.get_segments_by_net(dp.neg_net_id):
-            if seg.layer in sig_layers:
-                n_idx.add_segment(seg)
-        open_len = 0.0
-        coupled_len = 0.0
-        for seg in board.get_segments_by_net(dp.pos_net_id):
-            if seg.layer not in sig_layers or seg.length_mm < 1e-4:
-                continue
-            if board.segment_in_bga_neckdown_collar(seg):
-                continue
-            nom_diff_g = config.diff_gap(seg.layer)
-            open_len += seg.length_mm
-            hits = n_idx.query_nearby(
-                seg.layer, seg.to_copper_polygon(), nom_diff_g + gap_tolerance_mm + 0.10
-            )
-            min_g = min((d for _, d in hits), default=99.0)
-            if abs(min_g - nom_diff_g) <= gap_tolerance_mm:
-                coupled_len += seg.length_mm
-        pct = 100.0 if open_len <= 0.0 else 100.0 * coupled_len / open_len
+        pct = pair_coupling_pct(board, config, dp, gap_tolerance_mm=gap_tolerance_mm)
         coupled_pcts.append(pct)
 
     min_pct = round(min(coupled_pcts), 2)
@@ -1036,6 +1028,11 @@ def _resolve_board_config(board: BoardModel, stackup: str, spec: Optional[BoardS
     topo = spec.topology if spec is not None else "fly_by"
     stk = stackup if (spec is not None and stackup in _VALID_STACKUP_PRESETS) else _resolve_stackup_name(stackup, board)
     ddr_ids = board.ddr_groups.all_ddr_net_ids
+    if board.ddr_groups.explicit_source:
+        cfg = build_preset_config(stk, "50_100", topo)
+        cfg.topology.addr_cmd_ctrl_clock.source_ref = board.ddr_groups.explicit_source
+        cfg.topology.addr_cmd_ctrl_clock.dram_order = list(board.ddr_groups.explicit_drams)
+        return cfg
 
     # Resolve source/controller reference when default "U1" is absent (e.g. U_SRC or SOC_CTRL)
     src_ref = "U1"
@@ -1199,6 +1196,7 @@ def evaluate_routing_quality(
     drc_cache_dir: Optional[Union[str, Path]] = None,
     delay_fn: Optional[Callable[..., float]] = None,
     via_delay_ps: float = 0.0,
+    flight_time: Optional[FlightTime] = None,
     kicad_cli: Optional[Union[str, Path]] = None,
 ) -> RoutingQualityMetrics:
     """Evaluate routing quality, cached KiCad 10 DRC, and uncontrolled-via memory specs.
@@ -1220,6 +1218,9 @@ def evaluate_routing_quality(
         board = read_kicad_pcb(pcb, init_cfg)
 
     cfg = _resolve_board_config(board, eff_stackup, spec)
+    if flight_time is not None:
+        cfg.flight_time = flight_time
+        via_delay_ps = flight_time.via_ps
     eff_stackup = cfg.stackup.preset
     ddr_ids = board.ddr_groups.all_ddr_net_ids
     src_ref = cfg.topology.addr_cmd_ctrl_clock.source_ref

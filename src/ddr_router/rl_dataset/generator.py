@@ -17,6 +17,7 @@ import numpy as np
 
 from ..eval.placement_density import evaluate_placement_density
 from ..io.kicad_reader import _as_float, _as_str, read_kicad_pcb
+from ..io.kicad_stackup import layers_sexp as _build_layers_sexp, stackup_sexp as _build_stackup_sexp
 from ..io.kicad_writer import deterministic_uuid
 from ..io.sexp_codec import (
     SexpList,
@@ -498,158 +499,6 @@ def _build_mini_bga_footprint_sexp(
             )
 
     return fp
-
-
-def _build_layers_sexp(num_copper_layers: int) -> SexpList:
-    """Build KiCad 10 `(layers ...)` declaration for 2L, 4L, 6L, or 8L stackups."""
-    if num_copper_layers == 2:
-        cu_entries: List[SexpList] = [
-            [0, "F.Cu", Symbol("signal")],
-            [31, "B.Cu", Symbol("signal")],
-        ]
-    elif num_copper_layers == 4:
-        cu_entries = [
-            [0, "F.Cu", Symbol("signal")],
-            [1, "In1.Cu", Symbol("power")],
-            [2, "In2.Cu", Symbol("power")],
-            [31, "B.Cu", Symbol("signal")],
-        ]
-    elif num_copper_layers == 6:
-        cu_entries = [
-            [0, "F.Cu", Symbol("signal")],
-            [1, "In1.Cu", Symbol("power")],
-            [2, "In2.Cu", Symbol("signal")],
-            [3, "In3.Cu", Symbol("signal")],
-            [4, "In4.Cu", Symbol("power")],
-            [31, "B.Cu", Symbol("signal")],
-        ]
-    elif num_copper_layers == 8:
-        cu_entries = [
-            [0, "F.Cu", Symbol("signal")],
-            [1, "In1.Cu", Symbol("power")],
-            [2, "In2.Cu", Symbol("signal")],
-            [3, "In3.Cu", Symbol("signal")],
-            [4, "In4.Cu", Symbol("power")],
-            [5, "In5.Cu", Symbol("signal")],
-            [6, "In6.Cu", Symbol("power")],
-            [31, "B.Cu", Symbol("signal")],
-        ]
-    else:
-        raise ValueError(f"Unsupported num_copper_layers={num_copper_layers}")
-
-    user_entries: List[SexpList] = [
-        [36, "B.SilkS", Symbol("user"), "B.Silkscreen"],
-        [37, "F.SilkS", Symbol("user"), "F.Silkscreen"],
-        [38, "B.Mask", Symbol("user")],
-        [39, "F.Mask", Symbol("user")],
-        [40, "Dwgs.User", Symbol("user"), "User.Drawings"],
-        [41, "Cmts.User", Symbol("user"), "User.Comments"],
-        [44, "Edge.Cuts", Symbol("user")],
-        [46, "B.CrtYd", Symbol("user"), "B.Courtyard"],
-        [47, "F.CrtYd", Symbol("user"), "F.Courtyard"],
-        [48, "B.Fab", Symbol("user")],
-        [49, "F.Fab", Symbol("user")],
-    ]
-    return [Symbol("layers"), *cu_entries, *user_entries]
-
-
-def _diel_layer_sexp(idx: int, dtype: str, thickness_mm: float, er: float) -> SexpList:
-    return [
-        Symbol("layer"),
-        f"dielectric {idx}",
-        [Symbol("type"), dtype],
-        [Symbol("thickness"), round(thickness_mm, 4)],
-        [Symbol("material"), "FR4"],
-        [Symbol("epsilon_r"), round(er, 2)],
-        [Symbol("loss_tangent"), 0.02],
-    ]
-
-
-def _cu_layer_sexp(name: str, thickness_mm: float) -> SexpList:
-    return [
-        Symbol("layer"),
-        name,
-        [Symbol("type"), "copper"],
-        [Symbol("thickness"), round(thickness_mm, 4)],
-    ]
-
-
-def _build_stackup_sexp(target_stackup: str) -> SexpList:
-    """Build physical 1.60 mm KiCad 10 `(stackup ...)` block for 2L, 4L, 6L, or 8L presets."""
-    head: List[SexpList] = [
-        [Symbol("layer"), "F.SilkS", [Symbol("type"), "Top Silk Screen"]],
-        [Symbol("layer"), "F.Paste", [Symbol("type"), "Top Solder Paste"]],
-        [Symbol("layer"), "F.Mask", [Symbol("type"), "Top Solder Mask"], [Symbol("thickness"), 0.01]],
-    ]
-    tail: List[SexpList] = [
-        [Symbol("layer"), "B.Mask", [Symbol("type"), "Bottom Solder Mask"], [Symbol("thickness"), 0.01]],
-        [Symbol("layer"), "B.Paste", [Symbol("type"), "Bottom Solder Paste"]],
-        [Symbol("layer"), "B.SilkS", [Symbol("type"), "Bottom Silk Screen"]],
-        [Symbol("copper_finish"), "ENIG"],
-    ]
-
-    if target_stackup == "JLC02161H-2L":
-        body: List[SexpList] = [
-            _cu_layer_sexp("F.Cu", 0.035),
-            _diel_layer_sexp(1, "core", 1.5100, 4.50),
-            _cu_layer_sexp("B.Cu", 0.035),
-        ]
-    elif target_stackup == "JLC04161H-3313":
-        body = [
-            _cu_layer_sexp("F.Cu", 0.035),
-            _diel_layer_sexp(1, "prepreg", 0.0994, 4.05),
-            _cu_layer_sexp("In1.Cu", 0.0152),
-            _diel_layer_sexp(2, "core", 1.2650, 4.60),
-            _cu_layer_sexp("In2.Cu", 0.0152),
-            _diel_layer_sexp(3, "prepreg", 0.0994, 4.05),
-            _cu_layer_sexp("B.Cu", 0.035),
-        ]
-    elif target_stackup == "JLC04161H-7628":
-        body = [
-            _cu_layer_sexp("F.Cu", 0.035),
-            _diel_layer_sexp(1, "prepreg", 0.2104, 4.40),
-            _cu_layer_sexp("In1.Cu", 0.0152),
-            _diel_layer_sexp(2, "core", 1.0650, 4.60),
-            _cu_layer_sexp("In2.Cu", 0.0152),
-            _diel_layer_sexp(3, "prepreg", 0.2104, 4.40),
-            _cu_layer_sexp("B.Cu", 0.035),
-        ]
-    elif target_stackup == "JLC06161H-3313":
-        body = [
-            _cu_layer_sexp("F.Cu", 0.035),
-            _diel_layer_sexp(1, "prepreg", 0.0994, 4.05),
-            _cu_layer_sexp("In1.Cu", 0.0152),
-            _diel_layer_sexp(2, "core", 0.1800, 4.40),
-            _cu_layer_sexp("In2.Cu", 0.0152),
-            _diel_layer_sexp(3, "prepreg", 0.8904, 4.40),
-            _cu_layer_sexp("In3.Cu", 0.0152),
-            _diel_layer_sexp(4, "core", 0.1800, 4.40),
-            _cu_layer_sexp("In4.Cu", 0.0152),
-            _diel_layer_sexp(5, "prepreg", 0.0994, 4.05),
-            _cu_layer_sexp("B.Cu", 0.035),
-        ]
-    elif target_stackup == "JLC08161H-3313":
-        body = [
-            _cu_layer_sexp("F.Cu", 0.035),
-            _diel_layer_sexp(1, "prepreg", 0.0994, 4.05),
-            _cu_layer_sexp("In1.Cu", 0.0152),
-            _diel_layer_sexp(2, "core", 0.1700, 4.40),
-            _cu_layer_sexp("In2.Cu", 0.0152),
-            _diel_layer_sexp(3, "prepreg", 0.3600, 4.40),
-            _cu_layer_sexp("In3.Cu", 0.0152),
-            _diel_layer_sexp(4, "core", 0.1700, 4.40),
-            _cu_layer_sexp("In4.Cu", 0.0152),
-            _diel_layer_sexp(5, "prepreg", 0.2196, 4.40),
-            _cu_layer_sexp("In5.Cu", 0.0152),
-            _diel_layer_sexp(6, "core", 0.2196, 4.40),
-            _cu_layer_sexp("In6.Cu", 0.0152),
-            _diel_layer_sexp(7, "prepreg", 0.0994, 4.05),
-            _cu_layer_sexp("B.Cu", 0.035),
-        ]
-    else:
-        raise ValueError(f"Unsupported target_stackup={target_stackup!r}")
-
-    return [Symbol("stackup"), *head, *body, *tail]
 
 
 @dataclass(frozen=True)
@@ -1469,6 +1318,42 @@ def _compute_bus_inversion_and_span(board: BoardModel) -> Tuple[float, float, fl
     return (inv_ratio, mean_span, round(orient_delta, 2))
 
 
+def surface_access_fraction(board: BoardModel) -> float | None:
+    """Fraction of direct rail centre lines clear of intervening top pads."""
+    import shapely as shp
+    import numpy as np
+
+    groups = board.ddr_groups
+    pairs = [*groups.clock_pairs, *(lane.dqs_pair for lane in groups.byte_lanes.values()
+                                    if lane.dqs_pair is not None)]
+    if not pairs:
+        return None
+    src = resolve_source_ref(board)
+    drams = set(resolve_dram_order(board))
+    paths = []
+    for pair in pairs:
+        for nid in (pair.pos_net_id, pair.neg_net_id):
+            pads = board.get_pads_by_net(nid)
+            start = next((p for p in pads if p.footprint_ref == src), None)
+            if start is not None:
+                paths.extend((start.pos.as_tuple(), p.pos.as_tuple())
+                             for p in pads if p.footprint_ref in drams)
+    if not paths:
+        return None
+    pads = [p for fp in board.footprints.values() for p in fp.pads
+            if "F.Cu" in p.layers or "*.Cu" in p.layers]
+    if not pads:
+        return 0.0
+    # Screen the direct line, ignoring its own endpoint pads. The exact
+    # clearance checker still validates the routed rails.
+    centres = np.array([p.pos.as_tuple() for p in pads])
+    radii = np.array([min(p.size_mm) / 2 + 0.16 for p in pads])
+    lines = np.array(paths)
+    dist = shp.distance(shp.linestrings(lines)[:, None], shp.points(centres))
+    endpoints = np.all(lines[:, :, None, :] == centres, axis=3).any(axis=1)
+    return round(float(((dist >= radii) | endpoints).all(axis=1).mean()), 6)
+
+
 def extract_rl_state_features(
     pcb_or_board: Union[str, Path, BoardModel],
     *,
@@ -1582,6 +1467,7 @@ def extract_rl_state_features(
         min_clearance_mm=min_clr,
         channel_capacity_ratio_kappa=kappa,
         p15_free_3w_tracks=p15_free,
+        surface_access=surface_access_fraction(board),
     )
 
 

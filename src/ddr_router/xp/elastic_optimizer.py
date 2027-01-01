@@ -67,6 +67,7 @@ from .post_optimize import (
     _expand_vias_for_delay_model,
     _in_bga_collar,
     _is_data_net,
+    _is_clock_net,
     _is_diff_net,
     _merge_colinear_segments,
     _net_name,
@@ -755,6 +756,12 @@ def _solve_elastic_round(
     frozen = set(frozen_net_ids or ())
     ddr_net_ids = {s.net_id for s in segs} | {v.net_id for v in vias}
 
+    # Classify each net once. Pairwise constraints revisit the same IDs
+    # millions of times on dense boards.
+    net_ids = {s.net_id for s in segs} | {v.net_id for v in vias}
+    diff_ids = {nid for nid in net_ids if _is_diff_net(board, nid)}
+    clock_ids = {nid for nid in net_ids if _is_clock_net(board, nid)}
+
     # Determine which vias are eligible for open-board elastic micro-sliding
     sig_layers = _board_signal_layers(board)
     pad_pts_by_net: Dict[int, List[Point2D]] = defaultdict(list)
@@ -1012,7 +1019,14 @@ def _solve_elastic_round(
     max_target_c2c = c2c_7w if crosstalk_multitier else c2c_5w
     query_d = 2.0 * step_mm * _SQRT2 + max(1.10, max_target_c2c + 0.25)
     n_active = m + (nv if via_vars else 0)
-    q_i, q_j = tree.query(geos_arr[:n_active], predicate="dwithin", distance=query_d)
+    # The broad-phase tree only needs bounding boxes. Applying the GEOS
+    # distance predicate before filtering by layer dominates dense layouts.
+    from shapely import bounds, box
+
+    boxes = bounds(geos_arr)
+    lx, ly, hx, hy = boxes[:n_active].T
+    windows = box(lx - query_d, ly - query_d, hx + query_d, hy + query_d)
+    q_i, q_j = tree.query(windows)
 
     same_or_via_lyr = (
         ((layers_arr[q_i] == layers_arr[q_j]) & (layers_arr[q_i] < n_cu))
@@ -1024,7 +1038,28 @@ def _solve_elastic_round(
     valid_pair = same_or_via_lyr & (
         ((q_j < n_active) & (q_i < q_j)) | (q_j >= n_active)
     )
+    movable = np.zeros(len(geos_arr), dtype=bool)
+    movable[:m] = [u is not None or v is not None for u, v in ends]
+    if via_vars:
+        movable[m + np.asarray(list(via_vars), dtype=int)] = True
+    valid_pair &= movable[q_i] | movable[q_j]
     q_i, q_j = q_i[valid_pair], q_j[valid_pair]
+
+    if not channel_inflate and len(q_i):
+        # Include the largest copper/hole floor, near-contact spring and
+        # spacing tier. A fixed endpoint contributes no displacement.
+        clearance = max(0.28, xcfg.min_clearance_mm + 0.008,
+                        xcfg.min_via_hole_clearance_mm + 0.053)
+        reach = radii_arr + movable.astype(float) * (step_mm * _SQRT2)
+        max_sep = np.maximum(
+            reach[q_i] + reach[q_j] + clearance,
+            np.where(q_j < m, max(0.42, max_target_c2c) + 2 * step_mm * _SQRT2, 0.42),
+        )
+        keep = np.ones(len(q_i), dtype=bool)
+        for k in (0, 1):
+            keep &= (boxes[q_i, k] - boxes[q_j, k + 2] <= max_sep)
+            keep &= (boxes[q_j, k] - boxes[q_i, k + 2] <= max_sep)
+        q_i, q_j = q_i[keep], q_j[keep]
 
     def _item_proj(k: int, sign: float, ax: float, ay: float, d: float) -> List[Tuple[int, float]]:
         if k < m:
@@ -1040,6 +1075,9 @@ def _solve_elastic_round(
     if len(q_i) > 0:
         joins = shortest_line(geos_arr[q_i], geos_arr[q_j])
         axes = get_coordinates(joins).reshape((-1, 2, 2))
+        delta_xy = axes[:, 1] - axes[:, 0]
+        nearby = np.hypot(delta_xy[:, 0], delta_xy[:, 1]) <= query_d
+        q_i, q_j, axes = q_i[nearby], q_j[nearby], axes[nearby]
         in_collar = np.array([_in_bga_collar(board, s.midpoint) for s in segs], dtype=bool)
 
         for a_raw, b_raw, axis in zip(q_i.tolist(), q_j.tolist(), axes):
@@ -1120,11 +1158,8 @@ def _solve_elastic_round(
                 ub_x, ub_y = unit_dirs[b]
                 par_cos = abs(ua_x * ub_x + ua_y * ub_y)
                 l_ov = min(sizes[a], sizes[b]) * par_cos
-                is_ck = (
-                    _net_name(board, na).removeprefix("DDR_").startswith("CK_")
-                    or _net_name(board, nb).removeprefix("DDR_").startswith("CK_")
-                )
-                is_dqs = _is_diff_net(board, na) or _is_diff_net(board, nb)
+                is_ck = na in clock_ids or nb in clock_ids
+                is_dqs = na in diff_ids or nb in diff_ids
 
                 if esc:
                     if d < 0.30:

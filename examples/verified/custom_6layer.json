@@ -1,0 +1,1100 @@
+{
+  "pcb": "custom_6layer.kicad_pcb",
+  "stackup": "JLC06161H-3313",
+  "topology": "fly_by",
+  "routing_area_mm2": 112.0057,
+  "board_area_mm2": 320.0,
+  "checks": [
+    {
+      "name": "drc_ran",
+      "measured": 1,
+      "minimum": 1,
+      "maximum": null,
+      "passed": true
+    },
+    {
+      "name": "drc_clean",
+      "measured": 1,
+      "minimum": 1,
+      "maximum": null,
+      "passed": true
+    },
+    {
+      "name": "saved_errors",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 0,
+      "passed": true
+    },
+    {
+      "name": "saved_unconnected",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 0,
+      "passed": true
+    },
+    {
+      "name": "refilled_errors",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 0,
+      "passed": true
+    },
+    {
+      "name": "refilled_unconnected",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 0,
+      "passed": true
+    },
+    {
+      "name": "nets",
+      "measured": 23,
+      "minimum": 23,
+      "maximum": 23,
+      "passed": true
+    },
+    {
+      "name": "paths",
+      "measured": 23,
+      "minimum": 23,
+      "maximum": 23,
+      "passed": true
+    },
+    {
+      "name": "pair_paths",
+      "measured": 2,
+      "minimum": 2,
+      "maximum": 2,
+      "passed": true
+    },
+    {
+      "name": "data_paths",
+      "measured": 9,
+      "minimum": 9,
+      "maximum": 9,
+      "passed": true
+    },
+    {
+      "name": "command_paths",
+      "measured": 10,
+      "minimum": 10,
+      "maximum": 10,
+      "passed": true
+    },
+    {
+      "name": "routing_area_mm2",
+      "measured": 112.0057,
+      "minimum": 1e-06,
+      "maximum": null,
+      "passed": true
+    },
+    {
+      "name": "plane_segments",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 0,
+      "passed": true
+    },
+    {
+      "name": "mean_coupled_pct",
+      "measured": 100.0,
+      "minimum": 0,
+      "maximum": 100,
+      "passed": true
+    },
+    {
+      "name": "pair_mm",
+      "measured": 0.0,
+      "minimum": null,
+      "maximum": 0.25,
+      "passed": true
+    },
+    {
+      "name": "pair_via_difference",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 0,
+      "passed": true
+    },
+    {
+      "name": "dq_dqs_mm",
+      "measured": 0.2092,
+      "minimum": null,
+      "maximum": 1.65,
+      "passed": true
+    },
+    {
+      "name": "acc_ck_mm",
+      "measured": 3.7405,
+      "minimum": null,
+      "maximum": 20.0,
+      "passed": true
+    },
+    {
+      "name": "pair_ps",
+      "measured": 0.0,
+      "minimum": null,
+      "maximum": 2.0,
+      "passed": true
+    },
+    {
+      "name": "dq_dqs_ps",
+      "measured": 0.628,
+      "minimum": null,
+      "maximum": 10.0,
+      "passed": true
+    },
+    {
+      "name": "acc_ck_ps",
+      "measured": 19.615,
+      "minimum": null,
+      "maximum": 125.0,
+      "passed": true
+    },
+    {
+      "name": "byte_vias",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 2,
+      "passed": true
+    },
+    {
+      "name": "acc_vias",
+      "measured": 2,
+      "minimum": null,
+      "maximum": 4,
+      "passed": true
+    },
+    {
+      "name": "byte_via_difference",
+      "measured": 0,
+      "minimum": null,
+      "maximum": 0,
+      "passed": true
+    },
+    {
+      "name": "next_pct",
+      "measured": 1.275,
+      "minimum": null,
+      "maximum": 10.0,
+      "passed": true
+    },
+    {
+      "name": "se_pct",
+      "measured": 100.0,
+      "minimum": 90.0,
+      "maximum": null,
+      "passed": true
+    },
+    {
+      "name": "diff_pct",
+      "measured": 100.0,
+      "minimum": 90.0,
+      "maximum": null,
+      "passed": true
+    },
+    {
+      "name": "coupled_pct",
+      "measured": 100.0,
+      "minimum": 80.0,
+      "maximum": null,
+      "passed": true
+    },
+    {
+      "name": "min_ck_minus_dqs_mm",
+      "measured": 3.5314,
+      "minimum": -25.0,
+      "maximum": null,
+      "passed": true
+    },
+    {
+      "name": "max_ck_minus_dqs_mm",
+      "measured": 3.5314,
+      "minimum": null,
+      "maximum": 206.0,
+      "passed": true
+    },
+    {
+      "name": "dq_length_mm",
+      "measured": 7.8092,
+      "minimum": null,
+      "maximum": 140.0,
+      "passed": true
+    },
+    {
+      "name": "acc_length_mm",
+      "measured": 11.3405,
+      "minimum": null,
+      "maximum": 198.0,
+      "passed": true
+    },
+    {
+      "name": "stub_mm",
+      "measured": 0.0,
+      "minimum": null,
+      "maximum": 2.0,
+      "passed": true
+    },
+    {
+      "name": "overshoot_mm",
+      "measured": 0.4,
+      "minimum": null,
+      "maximum": 6.35,
+      "passed": true
+    }
+  ],
+  "runtime_s": 2.240431875005015,
+  "stage_timings_s": {
+    "aligned_channel": 0.04902183399826754
+  },
+  "action": {
+    "pass_name": "area_policy",
+    "via_cost": 420,
+    "spread_cost": 6,
+    "ortho_layer_bias": 0.0,
+    "inner_layer_bonus": 0.0,
+    "open_r2": 6,
+    "exact_data_vias": 2,
+    "use_coupled_diff_backbones": true,
+    "native_max_iters": 150,
+    "native_refine_rounds": 0,
+    "dqs_margin_mm": 0.55,
+    "ck_margin_mm": 0.85,
+    "max_accordion_amplitude_mm": 4.8,
+    "elastic_tauten_rounds": 0,
+    "elastic_xtalk_rounds": 0,
+    "strobe_pattern": [],
+    "native_seed": 1,
+    "surface_data": false,
+    "surface_clock": false,
+    "aligned_channel": true,
+    "strobe_headroom_mm": null,
+    "clock_stem_mm": null,
+    "clock_branch_mm": null,
+    "compact_escapes": false
+  },
+  "pin_swaps": {},
+  "warnings": [],
+  "flight_time": {
+    "via_ps": 0.0,
+    "pads_ps": {}
+  },
+  "routing_guides": {
+    "requested": [],
+    "sketch": [],
+    "channels": [
+      [
+        "b0",
+        "F.Cu",
+        [
+          3.6,
+          13.8
+        ],
+        [
+          3.6,
+          6.2
+        ]
+      ],
+      [
+        "b1",
+        "F.Cu",
+        [
+          4.4,
+          13.8
+        ],
+        [
+          4.4,
+          6.2
+        ]
+      ],
+      [
+        "b2",
+        "F.Cu",
+        [
+          5.2,
+          13.8
+        ],
+        [
+          5.2,
+          6.2
+        ]
+      ],
+      [
+        "b3",
+        "F.Cu",
+        [
+          6.0,
+          13.8
+        ],
+        [
+          6.0,
+          6.2
+        ]
+      ],
+      [
+        "b4",
+        "F.Cu",
+        [
+          8.4,
+          13.8
+        ],
+        [
+          8.4,
+          6.2
+        ]
+      ],
+      [
+        "b5",
+        "F.Cu",
+        [
+          9.2,
+          13.8
+        ],
+        [
+          9.2,
+          6.2
+        ]
+      ],
+      [
+        "b6",
+        "F.Cu",
+        [
+          10.0,
+          13.8
+        ],
+        [
+          10.0,
+          6.2
+        ]
+      ],
+      [
+        "b7",
+        "F.Cu",
+        [
+          10.8,
+          13.8
+        ],
+        [
+          10.8,
+          6.2
+        ]
+      ],
+      [
+        "ca0",
+        "F.Cu",
+        [
+          12.4,
+          13.8
+        ],
+        [
+          12.4,
+          6.2
+        ]
+      ],
+      [
+        "ca1",
+        "F.Cu",
+        [
+          3.6,
+          14.6
+        ],
+        [
+          4.0,
+          15.0
+        ]
+      ],
+      [
+        "ca1",
+        "F.Cu",
+        [
+          3.6,
+          5.4
+        ],
+        [
+          4.0,
+          5.0
+        ]
+      ],
+      [
+        "ca1",
+        "B.Cu",
+        [
+          4.0,
+          15.0
+        ],
+        [
+          4.0,
+          5.0
+        ]
+      ],
+      [
+        "ca2",
+        "F.Cu",
+        [
+          4.4,
+          14.6
+        ],
+        [
+          4.8,
+          15.0
+        ]
+      ],
+      [
+        "ca2",
+        "F.Cu",
+        [
+          4.4,
+          5.4
+        ],
+        [
+          4.8,
+          5.0
+        ]
+      ],
+      [
+        "ca2",
+        "B.Cu",
+        [
+          4.8,
+          15.0
+        ],
+        [
+          4.8,
+          5.0
+        ]
+      ],
+      [
+        "ca3",
+        "F.Cu",
+        [
+          5.2,
+          14.6
+        ],
+        [
+          5.6,
+          15.0
+        ]
+      ],
+      [
+        "ca3",
+        "F.Cu",
+        [
+          5.2,
+          5.4
+        ],
+        [
+          5.6,
+          5.0
+        ]
+      ],
+      [
+        "ca3",
+        "B.Cu",
+        [
+          5.6,
+          15.0
+        ],
+        [
+          5.6,
+          5.0
+        ]
+      ],
+      [
+        "ca4",
+        "F.Cu",
+        [
+          6.0,
+          14.6
+        ],
+        [
+          6.4,
+          15.0
+        ]
+      ],
+      [
+        "ca4",
+        "F.Cu",
+        [
+          6.0,
+          5.4
+        ],
+        [
+          6.4,
+          5.0
+        ]
+      ],
+      [
+        "ca4",
+        "B.Cu",
+        [
+          6.4,
+          15.0
+        ],
+        [
+          6.4,
+          5.0
+        ]
+      ],
+      [
+        "ca5",
+        "F.Cu",
+        [
+          8.4,
+          14.6
+        ],
+        [
+          8.8,
+          15.0
+        ]
+      ],
+      [
+        "ca5",
+        "F.Cu",
+        [
+          8.4,
+          5.4
+        ],
+        [
+          8.8,
+          5.0
+        ]
+      ],
+      [
+        "ca5",
+        "B.Cu",
+        [
+          8.8,
+          15.0
+        ],
+        [
+          8.8,
+          5.0
+        ]
+      ],
+      [
+        "ca6",
+        "F.Cu",
+        [
+          9.2,
+          14.6
+        ],
+        [
+          9.6,
+          15.0
+        ]
+      ],
+      [
+        "ca6",
+        "F.Cu",
+        [
+          9.2,
+          5.4
+        ],
+        [
+          9.6,
+          5.0
+        ]
+      ],
+      [
+        "ca6",
+        "B.Cu",
+        [
+          9.6,
+          15.0
+        ],
+        [
+          9.6,
+          5.0
+        ]
+      ],
+      [
+        "ca7",
+        "F.Cu",
+        [
+          10.0,
+          14.6
+        ],
+        [
+          10.4,
+          15.0
+        ]
+      ],
+      [
+        "ca7",
+        "F.Cu",
+        [
+          10.0,
+          5.4
+        ],
+        [
+          10.4,
+          5.0
+        ]
+      ],
+      [
+        "ca7",
+        "B.Cu",
+        [
+          10.4,
+          15.0
+        ],
+        [
+          10.4,
+          5.0
+        ]
+      ],
+      [
+        "enable",
+        "F.Cu",
+        [
+          10.8,
+          14.6
+        ],
+        [
+          11.2,
+          15.0
+        ]
+      ],
+      [
+        "enable",
+        "F.Cu",
+        [
+          10.8,
+          5.4
+        ],
+        [
+          11.2,
+          5.0
+        ]
+      ],
+      [
+        "enable",
+        "B.Cu",
+        [
+          11.2,
+          15.0
+        ],
+        [
+          11.2,
+          5.0
+        ]
+      ],
+      [
+        "mask",
+        "F.Cu",
+        [
+          11.6,
+          13.8
+        ],
+        [
+          11.6,
+          6.2
+        ]
+      ],
+      [
+        "select",
+        "F.Cu",
+        [
+          11.6,
+          14.6
+        ],
+        [
+          12.0,
+          15.0
+        ]
+      ],
+      [
+        "select",
+        "F.Cu",
+        [
+          11.6,
+          5.4
+        ],
+        [
+          12.0,
+          5.0
+        ]
+      ],
+      [
+        "select",
+        "B.Cu",
+        [
+          12.0,
+          15.0
+        ],
+        [
+          12.0,
+          5.0
+        ]
+      ]
+    ],
+    "backbone": [
+      [
+        "sample+",
+        "F.Cu",
+        [
+          6.8,
+          13.8
+        ],
+        [
+          6.8,
+          13.5
+        ]
+      ],
+      [
+        "sample+",
+        "F.Cu",
+        [
+          6.8,
+          13.5
+        ],
+        [
+          7.0525,
+          13.2475
+        ]
+      ],
+      [
+        "sample+",
+        "F.Cu",
+        [
+          7.0525,
+          13.2475
+        ],
+        [
+          7.0525,
+          6.7525
+        ]
+      ],
+      [
+        "sample+",
+        "F.Cu",
+        [
+          7.0525,
+          6.7525
+        ],
+        [
+          6.8,
+          6.5
+        ]
+      ],
+      [
+        "sample+",
+        "F.Cu",
+        [
+          6.8,
+          6.5
+        ],
+        [
+          6.8,
+          6.2
+        ]
+      ],
+      [
+        "sample-",
+        "F.Cu",
+        [
+          7.6,
+          13.8
+        ],
+        [
+          7.6,
+          13.5
+        ]
+      ],
+      [
+        "sample-",
+        "F.Cu",
+        [
+          7.6,
+          13.5
+        ],
+        [
+          7.3475,
+          13.2475
+        ]
+      ],
+      [
+        "sample-",
+        "F.Cu",
+        [
+          7.3475,
+          13.2475
+        ],
+        [
+          7.3475,
+          6.7525
+        ]
+      ],
+      [
+        "sample-",
+        "F.Cu",
+        [
+          7.3475,
+          6.7525
+        ],
+        [
+          7.6,
+          6.5
+        ]
+      ],
+      [
+        "sample-",
+        "F.Cu",
+        [
+          7.6,
+          6.5
+        ],
+        [
+          7.6,
+          6.2
+        ]
+      ],
+      [
+        "sync+",
+        "F.Cu",
+        [
+          6.8,
+          14.6
+        ],
+        [
+          7.2,
+          15.0
+        ]
+      ],
+      [
+        "sync+",
+        "F.Cu",
+        [
+          6.8,
+          5.4
+        ],
+        [
+          7.2,
+          5.0
+        ]
+      ],
+      [
+        "sync+",
+        "B.Cu",
+        [
+          7.2,
+          15.0
+        ],
+        [
+          7.2,
+          14.7
+        ]
+      ],
+      [
+        "sync+",
+        "B.Cu",
+        [
+          7.2,
+          14.7
+        ],
+        [
+          7.4525,
+          14.4475
+        ]
+      ],
+      [
+        "sync+",
+        "B.Cu",
+        [
+          7.4525,
+          14.4475
+        ],
+        [
+          7.4525,
+          5.5525
+        ]
+      ],
+      [
+        "sync+",
+        "B.Cu",
+        [
+          7.4525,
+          5.5525
+        ],
+        [
+          7.2,
+          5.3
+        ]
+      ],
+      [
+        "sync+",
+        "B.Cu",
+        [
+          7.2,
+          5.3
+        ],
+        [
+          7.2,
+          5.0
+        ]
+      ],
+      [
+        "sync-",
+        "F.Cu",
+        [
+          7.6,
+          14.6
+        ],
+        [
+          8.0,
+          15.0
+        ]
+      ],
+      [
+        "sync-",
+        "F.Cu",
+        [
+          7.6,
+          5.4
+        ],
+        [
+          8.0,
+          5.0
+        ]
+      ],
+      [
+        "sync-",
+        "B.Cu",
+        [
+          8.0,
+          15.0
+        ],
+        [
+          8.0,
+          14.7
+        ]
+      ],
+      [
+        "sync-",
+        "B.Cu",
+        [
+          8.0,
+          14.7
+        ],
+        [
+          7.7475,
+          14.4475
+        ]
+      ],
+      [
+        "sync-",
+        "B.Cu",
+        [
+          7.7475,
+          14.4475
+        ],
+        [
+          7.7475,
+          5.5525
+        ]
+      ],
+      [
+        "sync-",
+        "B.Cu",
+        [
+          7.7475,
+          5.5525
+        ],
+        [
+          8.0,
+          5.3
+        ]
+      ],
+      [
+        "sync-",
+        "B.Cu",
+        [
+          8.0,
+          5.3
+        ],
+        [
+          8.0,
+          5.0
+        ]
+      ]
+    ]
+  },
+  "interface": {
+    "controller": "IC17",
+    "memories": [
+      "MEM4"
+    ],
+    "clock": {
+      "pos": "sync+",
+      "neg": "sync-"
+    },
+    "lanes": [
+      {
+        "memory": "MEM4",
+        "dq": [
+          "b0",
+          "b1",
+          "b2",
+          "b3",
+          "b4",
+          "b5",
+          "b6",
+          "b7"
+        ],
+        "dqs": {
+          "pos": "sample+",
+          "neg": "sample-"
+        },
+        "dm": "mask"
+      }
+    ],
+    "commands": [
+      "ca0",
+      "ca1",
+      "ca2",
+      "ca3",
+      "ca4",
+      "ca5",
+      "ca6",
+      "ca7",
+      "enable",
+      "select"
+    ],
+    "resets": [],
+    "topology": "fly_by",
+    "stackup": "JLC06161H-3313",
+    "limits": {
+      "pair_mm": 0.25,
+      "dq_dqs_mm": 1.65,
+      "acc_ck_mm": 20.0,
+      "pair_ps": 2.0,
+      "dq_dqs_ps": 10.0,
+      "acc_ck_ps": 125.0,
+      "max_byte_vias": 2,
+      "max_acc_vias": 4,
+      "equal_byte_vias": true,
+      "max_next_pct": 10.0,
+      "min_se_in_tolerance_pct": 90.0,
+      "min_diff_in_tolerance_pct": 90.0,
+      "min_coupled_pct": 80.0,
+      "min_ck_minus_dqs_mm": -25.0,
+      "max_ck_minus_dqs_mm": 206.0,
+      "max_dq_mm": 140.0,
+      "max_acc_mm": 198.0,
+      "max_stub_mm": 2.0,
+      "max_overshoot_mm": 6.35
+    },
+    "flight_time": {
+      "via_ps": 0.0,
+      "pads_ps": {}
+    },
+    "guides": [],
+    "allow_dq_swaps": false
+  },
+  "search_runtime_s": null,
+  "search_attempts": null,
+  "passed": true,
+  "failures": [],
+  "under_60_seconds": true
+}

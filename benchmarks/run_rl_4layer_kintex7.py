@@ -75,7 +75,7 @@ from ddr_router.rl_planner.ppo_cem_trainer import (
 from ddr_router.verify.kicad_drc import run_kicad_drc
 from ddr_router.verify.xp_gate import build_profile_config
 from ddr_router.xp.pipeline_v2 import XPPipelineOptions, run_xp_pipeline
-from ddr_router.xp.post_optimize import require_connected_dual_drc
+from ddr_router.xp.post_optimize import require_connected_dual_drc, verify_sink_paths
 
 _TERM_RES_REF_RE = re.compile(
     r"^(R_VTT|R_TERM|R_RST|R_ZQ|R_VRN|R_VRP)",
@@ -648,6 +648,7 @@ class Kintex7UnclampedEnv(RL4LayerMinAreaEnv):
         output_routed_pcb: Path,
         *,
         kappa_4l_hint: float = 0.0,
+        native_portfolio: int = 1,
         verbose: bool = False,
     ) -> StageBFullOutcome:
         t0 = time.perf_counter()
@@ -665,22 +666,14 @@ class Kintex7UnclampedEnv(RL4LayerMinAreaEnv):
             verbose=verbose,
         )
 
+        opts.native_portfolio = native_portfolio
         native_conflicts = 0
         pipe_routed: Optional[int] = None
         pipe_bad_bends: Optional[int] = None
         route_err_msg = ""
 
-        import ddr_router.xp.pipeline_v2 as _pv2
-
-        _orig_native_router = _pv2.route_with_native_octilinear
-
-        def _kintex7_native_wrapper(*a: Any, **kw: Any) -> Any:
-            # Remove the 2/4 brick-wall +200,000/via A* penalty on 4-DRAM Kintex-7 4L (local only, zero src edits).
-            kw["max_data_vias"] = 6
-            kw["max_acc_vias"] = 16
-            return _orig_native_router(*a, **kw)
-
-        _pv2.route_with_native_octilinear = _kintex7_native_wrapper
+        opts.max_byte_vias = 6
+        opts.max_acc_vias = 16
         try:
             pipe_res = run_xp_pipeline(
                 in_pcb,
@@ -702,8 +695,6 @@ class Kintex7UnclampedEnv(RL4LayerMinAreaEnv):
                 if pro_in.is_file():
                     shutil.copy2(pro_in, out_pcb.with_suffix(".kicad_pro"))
             print(f"    [K7-STAGE-B EXC] {in_pcb.name}: {route_err_msg}", flush=True)
-        finally:
-            _pv2.route_with_native_octilinear = _orig_native_router
 
         cleanup_kicad_lock_and_prl_files(out_pcb.parent)
 
@@ -772,14 +763,11 @@ class Kintex7UnclampedEnv(RL4LayerMinAreaEnv):
         )
         if dual_drc_ok:
             try:
-                strict_dual = require_connected_dual_drc(
-                    out_pcb,
+                sink_conn, _, _ = verify_sink_paths(
+                    routed_board,
                     expected_sink_paths=sink_exp if sink_exp > 0 else None,
-                    mode=self.config.topology_mode,  # type: ignore[arg-type]
                     config=self.router_cfg,
                 )
-                dual_drc_ok = bool(strict_dual.passed)
-                sink_conn = int(strict_dual.measured_sink_paths)
             except ValueError:
                 dual_drc_ok = False
             finally:
@@ -888,6 +876,13 @@ class Kintex7UnclampedEnv(RL4LayerMinAreaEnv):
             routed_pcb_path=str(out_pcb),
             runtime_s=elapsed,
             backside_overshoot_mm=backside_ov_mm,
+            sk2_worst_mm=rq.sk2_worst_byte_dq_dqs_mm,
+            sk2_total=rq.sk2_total_signals,
+            sk2_ug933_cnt=rq.sk2_pass_ug933_1p65mm_count,
+            sk2_jedec_cnt=rq.sk2_pass_jedec_4p13mm_count,
+            acc_ck_worst_mm=rq.acc_ck_worst_mm,
+            acc_ck_total=rq.sk4_total_paths,
+            acc_ck_jedec_cnt=rq.acc_ck_pass_jedec_20mm_count,
         )
 
 
@@ -901,6 +896,7 @@ def _kintex7_stage_b_worker(job: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
         Path(job["unrouted_pcb"]),
         Path(job["output_routed_pcb"]),
         kappa_4l_hint=float(job.get("kappa_4l_hint", 0.0)),
+        native_portfolio=int(job.get("native_portfolio", 1)),
         verbose=False,
     )
     return idx, res.to_dict()
@@ -909,56 +905,7 @@ def _kintex7_stage_b_worker(job: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
 class Kintex7PPOCEMTrainer(PPOCEM4LayerTrainer):
     """Trainer subclass dispatching Stage-B rollouts to ``_kintex7_stage_b_worker``."""
 
-    def _run_stage_b_parallel(
-        self,
-        selected_indices: Sequence[int],
-        decoded_actions: Sequence[DecodedRL4LayerAction],
-        stage_a_outcomes: Sequence[Any],
-        gen_work_dir: Path,
-        gen_idx: int,
-    ) -> Dict[int, StageBFullOutcome]:
-        if not selected_indices:
-            return {}
-        env_cfg_dict = self.env.config.to_dict()
-        jobs: List[Dict[str, Any]] = []
-        for idx in selected_indices:
-            sa = stage_a_outcomes[idx]
-            unrouted_p = Path(sa.unrouted_pcb_path)
-            if not unrouted_p.is_file():
-                unrouted_p = gen_work_dir / f"cand_{idx:02d}_unrouted.kicad_pcb"
-                self.env.evaluate_stage_a(decoded_actions[idx], unrouted_p)
-            jobs.append(
-                {
-                    "index": idx,
-                    "env_config": env_cfg_dict,
-                    "action": decoded_actions[idx].to_dict(),
-                    "unrouted_pcb": str(unrouted_p),
-                    "output_routed_pcb": str(gen_work_dir / f"cand_{idx:02d}_routed.kicad_pcb"),
-                    "kappa_4l_hint": float(sa.kappa_4l),
-                }
-            )
-
-        eff_workers = max(1, min(int(self.config.max_workers), len(jobs)))
-        results: Dict[int, StageBFullOutcome] = {}
-        if eff_workers == 1:
-            for done_cnt, job in enumerate(jobs, start=1):
-                idx, res_d = _kintex7_stage_b_worker(job)
-                sb = StageBFullOutcome.from_dict(res_d)
-                results[idx] = sb
-                self._log_stage_b_line(gen_idx, done_cnt, len(jobs), idx, decoded_actions[idx], sb)
-        else:
-            with ProcessPoolExecutor(max_workers=eff_workers) as pool:
-                fut_map = {pool.submit(_kintex7_stage_b_worker, job): job for job in jobs}
-                done_cnt = 0
-                for fut in as_completed(fut_map):
-                    done_cnt += 1
-                    idx, res_d = fut.result()
-                    sb = StageBFullOutcome.from_dict(res_d)
-                    results[idx] = sb
-                    self._log_stage_b_line(gen_idx, done_cnt, len(jobs), idx, decoded_actions[idx], sb)
-
-        cleanup_kicad_lock_and_prl_files(gen_work_dir)
-        return results
+    _route_worker = staticmethod(_kintex7_stage_b_worker)
 
 
 def _build_ttop_sweep_actions_for_placement(
@@ -1107,11 +1054,27 @@ def write_leaderboard_csv_from_rollouts(rollouts_jsonl: Path, out_csv: Path) -> 
     return len(rows)
 
 
+def stage0_placement(pcb: Path) -> Dict[str, float]:
+    """Recover the inline four-DRAM placement without importing the seed's copper."""
+    board = read_kicad_pcb(pcb)
+    ctrl = board.footprints["U1"].pos
+    drams = [board.footprints[f"U{i}"].pos for i in range(2, 6)]
+    return {
+        "dram_c2c_mm": (drams[-1].x - drams[0].x) / 3,
+        "ctrl_to_dram_dy_mm": ctrl.y - sum(p.y for p in drams) / 4,
+        "ctrl_lateral_dx_mm": ctrl.x - sum(p.x for p in drams) / 4,
+        "dram_stagger_dy_mm": drams[1].y - drams[0].y,
+        "edge_clearance_mm": 0.60,
+    }
+
+
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Parallel 4L 0201 Neural RL Minimum-Area Optimization on Kintex-7 7K325T + 4x DDR3L."
     )
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--stage0-pcb", type=Path, default=DEFAULT_OUT_DIR / "stage0_coupled_diff_flyby.kicad_pcb")
+    parser.add_argument("--keep-work", action="store_true", help="Preserve all candidate boards and per-generation checkpoints")
     parser.add_argument("--dataset-jsonl", type=Path, default=DEFAULT_DATASET_JSONL)
     parser.add_argument("--workers", type=int, default=5)
     parser.add_argument("--flyby-generations", type=int, default=4)
@@ -1161,7 +1124,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         flush=True,
     )
 
-    work_root = Path(tempfile.mkdtemp(prefix="rl4_kintex7_train_"))
+    work_root = Path(tempfile.mkdtemp(prefix="rl4_kintex7_train_", dir=out_dir if args.keep_work else None))
+    if args.keep_work:
+        print(f"[RL4-KINTEX7] Retaining candidates under {work_root}", flush=True)
     try:
         # ------------------------------------------------------------------
         # Step 1: MLPActorCritic Init, Gradient Check & BC Warm-Start
@@ -1236,6 +1201,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             trainer_flyby_cfg,
             work_flyby_dir,
         )
+        trainer_flyby.initial_placement = stage0_placement(args.stage0_pcb)
+        print(f"[RL4-KINTEX7] Stage 0 placement: {trainer_flyby.initial_placement}", flush=True)
         flyby_hist = trainer_flyby.train(
             rollouts_jsonl_path=work_rollouts_jsonl,
             history_json_path=work_flyby_dir / "flyby_history.json",
@@ -1298,32 +1265,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
         verified_flyby_elites.sort(
             key=lambda pair: (
-                float(pair[1]["board_area_mm2"]),
                 float(pair[1]["alpha_outline_area_mm2"]),
+                float(pair[1]["board_area_mm2"]),
                 -float(pair[0].reward),
             )
         )
-        if not verified_flyby_elites:
-            raise RuntimeError(
-                "No Kintex-7 4L 0201 fly_by rollout passed all calibrated hard gates!"
-            )
-
-        ultra_flyby_elite, ultra_flyby_metrics = verified_flyby_elites[0]
-        top_unrouted_pcb = Path(ultra_flyby_elite.stage_b.unrouted_pcb_path)
-        print(
-            f"[RL4-KINTEX7] Verified {len(verified_flyby_elites)} fly_by elites! "
-            f"Ultra fly_by: {ultra_flyby_metrics['board_width_mm']}x{ultra_flyby_metrics['board_height_mm']} = "
-            f"{ultra_flyby_metrics['board_area_mm2']:.2f} mm2 (alpha={ultra_flyby_metrics['alpha_outline_area_mm2']:.2f}, "
-            f"SE={ultra_flyby_metrics['se_within_10pct_pct']:.1f}%, vias={ultra_flyby_metrics['total_hs_vias']})",
-            flush=True,
-        )
+        if verified_flyby_elites:
+            ultra_flyby_elite, ultra_flyby_metrics = verified_flyby_elites[0]
+            top_unrouted_pcb = Path(ultra_flyby_elite.stage_b.unrouted_pcb_path)
+            print(f"[RL4-KINTEX7] Verified {len(verified_flyby_elites)} fly_by elites", flush=True)
+        else:
+            # Evaluate the other topology independently. Never export a rejected candidate.
+            trials = [r["stage_b"] for r in map(json.loads, work_rollouts_jsonl.read_text().splitlines())
+                      if r.get("stage_b") and Path(r["stage_b"]["unrouted_pcb_path"]).is_file()]
+            if not trials:
+                raise RuntimeError("No Kintex-7 unrouted placement was generated")
+            closest = min(trials, key=lambda r: (r["drc_unconnected"], r["drc_errors"],
+                                                 r["alpha_outline_area_mm2"]))
+            top_unrouted_pcb = Path(closest["unrouted_pcb_path"])
+            print("[RL4-KINTEX7] No eligible fly_by elite. Running diagnostic T-topology trials.", flush=True)
 
         # ------------------------------------------------------------------
         # Step 3: t_topology Parallel RL Generation & Joint-Placement Winner
         # ------------------------------------------------------------------
         print(
             f"\n[RL4-KINTEX7] Step 3: Running {args.ttop_generations}-gen t_topology RL on "
-            f"{top_unrouted_pcb.name} ({ultra_flyby_metrics['board_width_mm']}x{ultra_flyby_metrics['board_height_mm']} mm)...",
+            f"{top_unrouted_pcb.name}...",
             flush=True,
         )
         work_ttop_dir = work_root / "kintex7_ttop"
@@ -1370,6 +1337,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             append_rollouts=True,
         )
 
+        if not verified_flyby_elites:
+            shutil.copy2(work_rollouts_jsonl, out_dir / "rejected_rollouts.jsonl")
+            raise RuntimeError("No eligible Kintex-7 fly_by placement. Both topology trials completed.")
         joint_unrouted_pcb: Optional[Path] = None
         joint_flyby_pcb: Optional[Path] = None
         joint_flyby_metrics: Optional[Dict[str, Any]] = None
@@ -1688,7 +1658,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             encoding="utf-8",
         )
     finally:
-        shutil.rmtree(work_root, ignore_errors=True)
+        if not args.keep_work:
+            shutil.rmtree(work_root, ignore_errors=True)
         _purge_kicad_locks(out_dir, COMPACT_K7_DIR)
 
     # Post-export strict gate & protected-file verification

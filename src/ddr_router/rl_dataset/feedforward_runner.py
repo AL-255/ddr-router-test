@@ -166,7 +166,17 @@ def build_pipeline_options_for_action(
     bus2l = is_bus2l_testcase(spec)
     # Disable pin-swap on all 16 bus2l_* cases (fairness rule) and on renamed non-DDR_DQ layouts
     allow_pin_swap = (not bus2l) and ("renamed" not in spec.orientation_tag.lower())
-    has_planes = int(spec.num_copper_layers) > 2
+    return options_for_action(action, num_copper_layers=spec.num_copper_layers,
+                              allow_pin_swap=allow_pin_swap, native_timeout_sec=native_timeout_sec,
+                              verbose=verbose)
+
+
+def options_for_action(
+    action: RLActionParams, *, num_copper_layers: int, allow_pin_swap: bool = False,
+    native_timeout_sec: float = 210.0, verbose: bool = False,
+) -> XPPipelineOptions:
+    """Translate a learned action without requiring a benchmark manifest or part profile."""
+    has_planes = num_copper_layers > 2
     eff_timeout = (
         float(native_timeout_sec)
         if abs(float(native_timeout_sec) - 160.0) > 1e-2
@@ -183,7 +193,7 @@ def build_pipeline_options_for_action(
         "run_drc": False,
         "strict_dual_drc": False,
         "auto_calibrate": False,
-        "native_seed": 1,
+        "native_seed": action.native_seed,
         "native_retry_seeds": (),
         "native_via_cost": int(action.via_cost),
         "native_spread": int(action.spread_cost),
@@ -195,7 +205,7 @@ def build_pipeline_options_for_action(
         "exact_data_vias": action.exact_data_vias,
         "enable_coupled_diff_backbones": bool(action.use_coupled_diff_backbones),
         "enable_elastic_opt": True,
-        "avoid_in2_voids": int(spec.num_copper_layers) == 4,
+        "avoid_in2_voids": num_copper_layers == 4,
         "dqs_margin_mm": float(action.dqs_margin_mm),
         "ck_margin_mm": action.ck_margin_mm,
         "max_accordion_amplitude_mm": float(action.max_accordion_amplitude_mm),

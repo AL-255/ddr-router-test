@@ -25,13 +25,14 @@ from __future__ import annotations
 import heapq
 import json
 import math
+import os
 import re
 from pathlib import Path
 from typing import Dict, List, Set, Tuple
 
 import numpy as np
 
-from ddr_router.io.kicad_mod import embed_official_footprint
+from ddr_router.io.kicad_mod import embed_official_footprint, find_kicad_footprint_root, resolve_kicad_mod_path
 from ddr_router.io.kicad_writer import deterministic_uuid
 from ddr_router.model.geometry import Point2D, TraceSegment
 
@@ -53,10 +54,6 @@ DRAM_PLACEMENTS: List[Tuple[str, Tuple[float, float, float], Tuple[int, int]]] =
     ("U4", U4_POS, (4, 5)),
     ("U5", U5_POS, (6, 7)),
 ]
-
-KICAD_FP_ROOT = Path(r"C:\Program Files\KiCad\10.0\share\kicad\footprints")
-KICAD_SYM_KINTEX7 = Path(r"C:\Program Files\KiCad\10.0\share\kicad\symbols\FPGA_Xilinx_Kintex7.kicad_sym")
-FFG900_MOD_PATH = KICAD_FP_ROOT / "Package_BGA.pretty" / "Xilinx_FFG900_FFG901.kicad_mod"
 
 FBGA96_ROWS = [
     "A", "B", "C", "D", "E", "F", "G", "H",
@@ -149,8 +146,9 @@ def kicad_world(cx: float, cy: float, deg: float, lx: float, ly: float) -> Tuple
     return (round(cx + lx * c + ly * s, 4), round(cy - lx * s + ly * c, 4))
 
 
-def parse_ffg900_pad_local_xy(mod_path: Path = FFG900_MOD_PATH) -> Dict[str, Tuple[float, float]]:
+def parse_ffg900_pad_local_xy(mod_path: Path | None = None) -> Dict[str, Tuple[float, float]]:
     """Parse exact local pad coordinates directly from Xilinx_FFG900_FFG901.kicad_mod."""
+    mod_path = mod_path or resolve_kicad_mod_path("Package_BGA", "Xilinx_FFG900_FFG901")
     txt = mod_path.read_text(encoding="utf-8")
     pads = re.findall(
         r'\(pad\s+"([^"]+)"\s+smd\s+circle\s+\(at\s+([-\d.]+)\s+([-\d.]+)\)',
@@ -160,8 +158,12 @@ def parse_ffg900_pad_local_xy(mod_path: Path = FFG900_MOD_PATH) -> Dict[str, Tup
     return {p[0]: (float(p[1]), float(p[2])) for p in pads}
 
 
-def parse_xc7k325t_ffg900_symbol(sym_path: Path = KICAD_SYM_KINTEX7) -> Dict[str, str]:
+def parse_xc7k325t_ffg900_symbol(sym_path: Path | None = None) -> Dict[str, str]:
     """Parse exact ball -> pin_name mapping from KiCad 10 FPGA_Xilinx_Kintex7.kicad_sym."""
+    if sym_path is None:
+        directory = os.getenv("KICAD10_SYMBOL_DIR") or os.getenv("KICAD_SYMBOL_DIR")
+        root = Path(directory) if directory else find_kicad_footprint_root().parent / "symbols"
+        sym_path = root / "FPGA_Xilinx_Kintex7.kicad_sym"
     txt = sym_path.read_text(encoding="utf-8")
     start = txt.find('(symbol "XC7K325T-FFG900"')
     assert start >= 0, f'Symbol "XC7K325T-FFG900" not found in {sym_path}'
@@ -260,6 +262,15 @@ VTT_FCU_NETS: List[str] = [
     "DDR_CS_B", "DDR_CKE", "DDR_ODT",
 ]
 assert len(VTT_BCU_NETS) == 13 and len(VTT_FCU_NETS) == 13
+
+# Backside termination placement for the inline command bus. The pull-down
+# splits the VTT bar into two sections with separate ties to the island.
+ROW_TERM_ORDER = (
+    "DDR_A8", "DDR_A14", "DDR_A6", "DDR_A11", "DDR_A4", "DDR_A1", "DDR_A13",
+    "DDR_DRST_B", "DDR_BA1", "DDR_A9", "DDR_A7", "DDR_A12", "DDR_A5", "DDR_A10",
+    "DDR_A2", "DDR_A0", "DDR_BA2", "DDR_A3", "DDR_CKE", "DDR_CK_N", "DDR_CK_P",
+    "DDR_BA0", "DDR_WE_B", "DDR_CS_B", "DDR_CAS_B", "DDR_ODT", "DDR_RAS_B",
+)
 
 # 12 non-HS power/ref/cal nets -> 12 + 115 = 127 total named nets
 POWER_REF_CAL_NETS: List[str] = [
@@ -388,6 +399,7 @@ def build_kintex7_4x_ddr3_unrouted_board(
     out_pcb: Path,
     *,
     termination_package: str = "0201",
+    row_fanout: bool = False,
 ) -> Dict[str, object]:
     """Emit the real official-footprint 115-HS-net Kintex-7 XC7K325T + 4x DDR3L board."""
     if termination_package not in ("0201", "0402"):
@@ -395,6 +407,8 @@ def build_kintex7_4x_ddr3_unrouted_board(
             f"Unsupported termination_package={termination_package!r}; expected '0201' or '0402'"
         )
     is_0201 = termination_package == "0201"
+    if row_fanout and not is_0201:
+        raise ValueError("The row fanout uses 0201 terminations")
     term_fp_name = "R_0201_0603Metric" if is_0201 else "R_0402_1005Metric"
     term_pad_dx = 0.32 if is_0201 else 0.51
     pad_local_xy = parse_ffg900_pad_local_xy()
@@ -476,6 +490,18 @@ def build_kintex7_4x_ddr3_unrouted_board(
                 else dram_pad_world(pos, b)
             )
             cands: List[Tuple[float, float, float, bool]] = []
+            if row_fanout and not is_u1:
+                # Leave ordered B.Cu lanes for the repeated command bus.
+                # Stagger the outer power fence, then escape the inner pads
+                # into the open interstices between the command vias.
+                offsets = {"L8": (.4, -.4), "K2": (.4, .4),
+                           "J2": (-.4, .4), "H2": (-.4, .4)}
+                if b in offsets:
+                    dx, dy = offsets[b]
+                    cands.append((-200.0, round(px + dx, 4), round(py + dy, 4), False))
+                if abs(px-cx) > 2.6 and py < cy-2:
+                    half = 4.4 if n == "GND" else 5.0
+                    cands.append((-200.0, round(cx + math.copysign(half, px-cx), 4), py, False))
             if not is_u1 and abs(px - cx) > 2.6:
                 # Micron TN-41-01 outer-column straight-out power fanout (leaves row channels clear)
                 sx = 1.0 if px > cx else -1.0
@@ -537,67 +563,74 @@ def build_kintex7_4x_ddr3_unrouted_board(
     vtt_rx = 94.62 if is_0201 else 95.2
     vtt_y0 = 14.50 if is_0201 else 14.8
     vtt_step = 0.90 if is_0201 else 1.05
+    if row_fanout:
+        vtt_rx, vtt_y0, vtt_step = 100.32, 9.05, .75
     vtt_bar_x = round(vtt_rx + term_pad_dx, 4)
     vtt_via_dx = 0.76 if is_0201 else 0.90
     r_idx = 1
-    for i, tnet in enumerate(VTT_BCU_NETS):
-        ry = round(vtt_y0 + i * vtt_step, 4)
+    for i, tnet in enumerate(VTT_BCU_NETS + VTT_FCU_NETS):
+        rear = row_fanout or i < len(VTT_BCU_NETS)
+        slot = ROW_TERM_ORDER.index(tnet) if row_fanout else i % len(VTT_BCU_NETS)
+        ry = round(vtt_y0 + slot * vtt_step, 4)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
                 term_fp_name,
                 reference=f"R_VTT{r_idx}",
                 value="39.2",
-                at_xy_rot=(vtt_rx, ry, 180.0),  # B.Cu flipped: pad 1 west, pad 2 east
+                at_xy_rot=(vtt_rx, ry, 180.0 if rear else 0.0),
                 pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
-                layer="B.Cu",
-                hide_ref=True,
-                hide_val=True,
-            )
-        )
-        r_idx += 1
-    for i, tnet in enumerate(VTT_FCU_NETS):
-        ry = round(vtt_y0 + i * vtt_step, 4)
-        footprints.append(
-            embed_official_footprint(
-                "Resistor_SMD",
-                term_fp_name,
-                reference=f"R_VTT{r_idx}",
-                value="39.2",
-                at_xy_rot=(vtt_rx, ry, 0.0),
-                pad_nets={"1": (nid[tnet], tnet), "2": (nid["VTT"], "VTT")},
+                layer="B.Cu" if rear else "F.Cu",
                 hide_ref=True,
                 hide_val=True,
             )
         )
         r_idx += 1
     assert r_idx == 27
-    vtt_y_end = round(vtt_y0 + 12 * vtt_step, 4)
-    segs.append(_seg(nid["VTT"], "F.Cu", vtt_bar_x, vtt_y0, vtt_bar_x, vtt_y_end, 0.25 if is_0201 else 0.30, "vtt_bar_f"))
-    segs.append(_seg(nid["VTT"], "B.Cu", vtt_bar_x, vtt_y0, vtt_bar_x, vtt_y_end, 0.25 if is_0201 else 0.30, "vtt_bar_b"))
-    for k, vy in enumerate((vtt_y0, round(vtt_y0 + 4 * vtt_step, 4), round(vtt_y0 + 8 * vtt_step, 4), vtt_y_end)):
-        _add_via(nid["VTT"], round(vtt_bar_x + vtt_via_dx, 4), vy, f"vtt_island_via_{k}")
-        segs.append(_seg(nid["VTT"], "F.Cu", vtt_bar_x, vy, round(vtt_bar_x + vtt_via_dx, 4), vy, 0.22 if is_0201 else 0.25, f"vtt_tie_f_{k}"))
-        segs.append(_seg(nid["VTT"], "B.Cu", vtt_bar_x, vy, round(vtt_bar_x + vtt_via_dx, 4), vy, 0.22 if is_0201 else 0.25, f"vtt_tie_b_{k}"))
+    if row_fanout:
+        bars = [("B.Cu", 0, 6, "b1"), ("B.Cu", 8, 26, "b2")]
+        ties = (0, 5, 9, 14, 19, 24, 26)
+    else:
+        bars = [("F.Cu", 0, 12, "f"), ("B.Cu", 0, 12, "b")]
+        ties = (0, 4, 8, 12)
+    for layer, first, last, tag in bars:
+        segs.append(_seg(nid["VTT"], layer, vtt_bar_x, vtt_y0+first*vtt_step,
+                         vtt_bar_x, vtt_y0+last*vtt_step, .25 if is_0201 else .30, "vtt_bar_"+tag))
+    for k, slot in enumerate(ties):
+        vy = round(vtt_y0 + slot*vtt_step, 4)
+        vx = round(vtt_bar_x + vtt_via_dx, 4)
+        _add_via(nid["VTT"], vx, vy, f"vtt_island_via_{k}")
+        for layer, tag in (("F.Cu", "f"), ("B.Cu", "b")):
+            if layer == "F.Cu" and row_fanout:
+                continue
+            segs.append(_seg(nid["VTT"], layer, vtt_bar_x, vy, vx, vy, .22 if is_0201 else .25,
+                             f"vtt_tie_{tag}_{k}"))
 
     # 4. R_RST (4.7k pull-down on DDR_DRST_B to GND) tucked east of U5
     rst_rx = 94.62 if is_0201 else 98.8
     rst_ry = 26.40 if is_0201 else 15.0
     rst_gnd_vx = 95.70 if is_0201 else 100.2
+    rst_layer = "B.Cu" if row_fanout else "F.Cu"
+    if row_fanout:
+        rst_rx = vtt_rx
+        rst_ry = vtt_y0 + ROW_TERM_ORDER.index("DDR_DRST_B") * vtt_step
+        rst_gnd_vx = round(vtt_bar_x + vtt_via_dx, 4)
     footprints.append(
         embed_official_footprint(
             "Resistor_SMD",
             term_fp_name,
             reference="R_RST",
             value="4.7k",
-            at_xy_rot=(rst_rx, rst_ry, 0.0),
+            at_xy_rot=(rst_rx, rst_ry, 180.0 if row_fanout else 0.0),
+            layer=rst_layer,
             pad_nets={"1": (nid["DDR_DRST_B"], "DDR_DRST_B"), "2": (nid["GND"], "GND")},
             hide_ref=False,
             hide_val=True,
         )
     )
     _add_via(nid["GND"], rst_gnd_vx, rst_ry, "rst_gnd_via")
-    segs.append(_seg(nid["GND"], "F.Cu", round(rst_rx + term_pad_dx, 4), rst_ry, rst_gnd_vx, rst_ry, 0.20, "rst_gnd_seg"))
+    segs.append(_seg(nid["GND"], rst_layer, round(rst_rx + term_pad_dx, 4), rst_ry,
+                     rst_gnd_vx, rst_ry, 0.20, "rst_gnd_seg"))
 
     # 5. 4x R_ZQ (240 ohm to GND) tucked cleanly west of U2..U5
     aux_in2_links: List[Tuple[str, Tuple[float, float], Tuple[float, float]]] = []
@@ -605,7 +638,7 @@ def build_kintex7_4x_ddr3_unrouted_board(
     for zidx, (ref, pos, _bytes) in enumerate(DRAM_PLACEMENTS, start=1):
         zqnet = f"{ref}_ZQ"
         rx = round(pos[0] - (5.48 if is_0201 else 6.2), 4)
-        ry = 19.6 if ref == "U2" else 21.6
+        ry = (26.5 if ref == 'U2' else 25.5) if row_fanout else (19.6 if ref == "U2" else 21.6)
         footprints.append(
             embed_official_footprint(
                 "Resistor_SMD",
@@ -782,10 +815,10 @@ def build_kintex7_4x_ddr3_unrouted_board(
         ("C27", "100nF", 87.6, 1.9, "VDD_DDR"),
         ("C28", "4.7uF", 90.4, 1.9, "VDD_DDR"),
         # U5 east VTT island decaps (drop directly into In2.Cu VTT island!)
-        ("C_VTT1", "100nF", 97.3 if is_0201 else 98.8, 15.6 if is_0201 else 17.8, "VTT"),
-        ("C_VTT2", "100nF", 97.3 if is_0201 else 98.8, 18.2 if is_0201 else 20.8, "VTT"),
-        ("C_VTT3", "100nF", 97.3 if is_0201 else 98.8, 20.8 if is_0201 else 23.8, "VTT"),
-        ("C_VTT4", "4.7uF", 97.3 if is_0201 else 98.8, 23.4 if is_0201 else 26.8, "VTT"),
+        ("C_VTT1", "100nF", 102.8 if row_fanout else 97.3 if is_0201 else 98.8, 15.6 if is_0201 else 17.8, "VTT"),
+        ("C_VTT2", "100nF", 102.8 if row_fanout else 97.3 if is_0201 else 98.8, 18.2 if is_0201 else 20.8, "VTT"),
+        ("C_VTT3", "100nF", 102.8 if row_fanout else 97.3 if is_0201 else 98.8, 20.8 if is_0201 else 23.8, "VTT"),
+        ("C_VTT4", "4.7uF", 102.8 if row_fanout else 97.3 if is_0201 else 98.8, 23.4 if is_0201 else 26.8, "VTT"),
     ]
     for cref, cval, cx, cy, pnet in decap_specs:
         footprints.append(
@@ -876,7 +909,7 @@ def build_kintex7_4x_ddr3_unrouted_board(
         '\t\t(connect_pads (clearance 0.15))\n'
         '\t\t(min_thickness 0.10)\n'
         '\t\t(fill yes (thermal_gap 0.25) (thermal_bridge_width 0.25))\n'
-        f'\t\t(polygon (pts (xy {94.9 if is_0201 else 94.0} 14.0) (xy {98.9 if is_0201 else 105.0} 14.0) (xy {98.9 if is_0201 else 105.0} {25.4 if is_0201 else 29.0}) (xy {94.9 if is_0201 else 94.0} {25.4 if is_0201 else 29.0})))\n'
+        f'\t\t(polygon (pts (xy {100.4 if row_fanout else 94.9 if is_0201 else 94.0} {8.6 if row_fanout else 14.0}) (xy {104.5 if row_fanout else 98.9 if is_0201 else 105.0} {8.6 if row_fanout else 14.0}) (xy {104.5 if row_fanout else 98.9 if is_0201 else 105.0} {29.0 if row_fanout else 25.4 if is_0201 else 29.0}) (xy {100.4 if row_fanout else 94.9 if is_0201 else 94.0} {29.0 if row_fanout else 25.4 if is_0201 else 29.0})))\n'
         '\t)\n'
         ')\n'
     )
@@ -892,9 +925,15 @@ def build_kintex7_4x_ddr3_unrouted_board(
     cfg = RouterConfig()
     b_pre = read_kicad_pcb(out_pcb, cfg)
 
-    gs_in2 = 0.20
-    nx_i = int(round(BOARD_W / gs_in2)) + 1
-    ny_i = int(round(BOARD_H / gs_in2)) + 1
+    dc_obstacles = list(b_pre.vias)
+    if row_fanout:
+        from ddr_router.xp.row_bus import plan_memory_row
+
+        row = plan_memory_row(b_pre, [ref for ref, _, _ in DRAM_PLACEMENTS])
+        if row is None:
+            raise ValueError("Cannot reserve the repeated command-bus vias")
+        dc_obstacles.extend(row.copper().vias)
+
     in2_segs_routed: List[TraceSegment] = []
 
     def _route_dc_layer(
@@ -905,6 +944,10 @@ def build_kintex7_4x_ddr3_unrouted_board(
         p1: Tuple[float, float],
         w_mm: float,
     ) -> List[TraceSegment]:
+        fine = row_fanout and max(p0[1], p1[1]) < 35.0
+        gs_in2 = 0.10 if fine else 0.20
+        nx_i = int(round(BOARD_W / gs_in2)) + 1
+        ny_i = int(round(BOARD_H / gs_in2)) + 1
         occ = np.zeros((ny_i, nx_i), dtype=bool)
         occ[:4, :] = occ[-4:, :] = occ[:, :4] = occ[:, -4:] = True
         # Keep In2.Cu VREF_DDR DRAM feeder strictly outside U1 active Bank 32/33/34 north rows
@@ -926,10 +969,10 @@ def build_kintex7_4x_ddr3_unrouted_board(
             bx0, bx1 = int(math.floor(44.5 / gs_in2)), int(math.ceil(65.0 / gs_in2))
             by0, by1 = int(math.floor(42.5 / gs_in2)), int(math.ceil(55.0 / gs_in2))
             occ[by0 : by1 + 1, bx0 : bx1 + 1] = True
-        for v in b_pre.vias:
+        for v in dc_obstacles:
             if v.net_id == net_id:
                 continue
-            r_blk = 0.5 * v.pad_mm + 0.5 * w_mm + 0.15
+            r_blk = 0.5 * v.pad_mm + 0.5 * w_mm + (0.10 if fine else 0.15)
             ix0 = max(0, int(math.floor((v.pos.x - r_blk) / gs_in2)))
             ix1 = min(nx_i - 1, int(math.ceil((v.pos.x + r_blk) / gs_in2)))
             iy0 = max(0, int(math.floor((v.pos.y - r_blk) / gs_in2)))
@@ -1085,8 +1128,11 @@ if __name__ == "__main__":
         default=None,
         help="Output .kicad_pcb path (defaults to kintex7_7k325t_4x_ddr3_0201_unrouted.kicad_pcb for 0201).",
     )
+    parser.add_argument("--row-fanout", action="store_true",
+                        help="Stagger power vias to allow repeated memory tracks.")
     args = parser.parse_args()
     default_out = (
+        Path(__file__).resolve().parent / "kintex7_row_0201.kicad_pcb" if args.row_fanout else
         Path(__file__).resolve().parent / "kintex7_7k325t_4x_ddr3_0201_unrouted.kicad_pcb"
         if args.termination_package == "0201"
         else Path(__file__).resolve().parent / "kintex7_7k325t_4x_ddr3_unrouted.kicad_pcb"
@@ -1095,6 +1141,7 @@ if __name__ == "__main__":
     info = build_kintex7_4x_ddr3_unrouted_board(
         target,
         termination_package=args.termination_package,
+        row_fanout=args.row_fanout,
     )
     print(
         f"Generated {target} ({target.stat().st_size} bytes, termination_package={args.termination_package})"

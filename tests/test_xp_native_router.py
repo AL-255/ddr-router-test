@@ -27,6 +27,34 @@ def test_compile_native_octilinear_arm64() -> None:
     assert exe.stat().st_size > 10_000
 
 
+def test_large_outline_uses_the_same_physical_grid(tmp_path):
+    from shapely.geometry import box
+    from ddr_router.xp.window import clip_line, routing_window
+
+    board = read_kicad_pcb(ZYNQ_PCB, RouterConfig())
+    n = board.net_name_to_id["DDR_DQ0"]
+    excluded = set(board.ddr_groups.all_ddr_net_ids) - {n}
+    baseline = None
+    for size in (200., 10000., 1e10):
+        original = board.outline = box(-size, -size, size, size)
+        result = route_with_native_octilinear(
+            board, exclude_net_ids=excluded, max_iters=8, exact_data_vias=2,
+            refine_rounds=0, work_dir=tmp_path,
+        )
+        assert result.success and len(result.vias) == 2
+        assert board.outline is original
+        assert max(result.diagnostics["grid_shape"]) < 900
+        data = ((tmp_path / "board.txt").read_bytes(), result.segments, result.vias)
+        if baseline is None:
+            baseline = data
+        assert data == baseline
+    guides = {n: [(-40, -50, -35, -47, 1, 12)]}
+    window = routing_window(board, [n], None, guides)
+    assert window.outline.covers(box(-40, -50, -35, -47))
+    assert clip_line(-100, 12, 100, 12, 50, 50, 1) == (-1, 12, 51, 12)
+    assert clip_line(-100, 4, -1.1, 6, 50, 50, 1) is None
+
+
 def test_export_board_spec_zynq_and_kintex7(tmp_path: Path) -> None:
     b_z = read_kicad_pcb(ZYNQ_PCB, RouterConfig())
     z_ids, z_necks = export_board_spec(b_z, tmp_path / "z_board.txt", topology_mode="fly_by")

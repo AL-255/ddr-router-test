@@ -1,0 +1,236 @@
+{
+  "JLC04161H-3313_x4_4027": {
+    "policy": {
+      "runtime_s": 5.7152222500008065,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 174.8843,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC06161H-3313_x4_4027": {
+    "policy": {
+      "runtime_s": 4.373220792011125,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 168.1162,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC08161H-3313_x4_4027": {
+    "policy": {
+      "runtime_s": 3.6877805000112858,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 168.54,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC04161H-3313_x8_4027": {
+    "policy": {
+      "runtime_s": 3.8950454579899088,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 175.1343,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC06161H-3313_x8_4027": {
+    "policy": {
+      "runtime_s": 3.9687413749925327,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 166.0462,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC08161H-3313_x8_4027": {
+    "policy": {
+      "runtime_s": 4.348497707993374,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 179.5413,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC04161H-3313_x16_4027": {
+    "policy": {
+      "runtime_s": 20.03118787499261,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 313.318,
+      "board_area_mm2": 499.8,
+      "attempts": 2,
+      "first_pass": false,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC06161H-3313_x16_4027": {
+    "policy": {
+      "runtime_s": 8.098843250001664,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 278.0869,
+      "board_area_mm2": 499.8,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC08161H-3313_x16_4027": {
+    "policy": {
+      "runtime_s": 7.402139749989146,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 264.7059,
+      "board_area_mm2": 499.8,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC04161H-3313_x4_6271": {
+    "policy": {
+      "runtime_s": 3.716645749998861,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 178.0561,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC06161H-3313_x4_6271": {
+    "policy": {
+      "runtime_s": 3.2690217920026043,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 168.6961,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC08161H-3313_x4_6271": {
+    "policy": {
+      "runtime_s": 4.467696040999726,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 177.3553,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC04161H-3313_x8_6271": {
+    "policy": {
+      "runtime_s": 9.57927295799891,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 180.1014,
+      "board_area_mm2": 357.0,
+      "attempts": 2,
+      "first_pass": false,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC06161H-3313_x8_6271": {
+    "policy": {
+      "runtime_s": 3.873832042008871,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 174.5773,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC08161H-3313_x8_6271": {
+    "policy": {
+      "runtime_s": 3.777922708002734,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 147.0627,
+      "board_area_mm2": 357.0,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC04161H-3313_x16_6271": {
+    "policy": {
+      "runtime_s": 29.453605249989778,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 331.775,
+      "board_area_mm2": 499.8,
+      "attempts": 3,
+      "first_pass": false,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC06161H-3313_x16_6271": {
+    "policy": {
+      "runtime_s": 8.04995866700483,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 268.3323,
+      "board_area_mm2": 499.8,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  },
+  "JLC08161H-3313_x16_6271": {
+    "policy": {
+      "runtime_s": 7.581998791996739,
+      "failures": [],
+      "passed": true,
+      "routing_area_mm2": 279.8062,
+      "board_area_mm2": 499.8,
+      "attempts": 1,
+      "first_pass": true,
+      "budget_s": 59.0,
+      "attempt_limit": 16
+    }
+  }
+}

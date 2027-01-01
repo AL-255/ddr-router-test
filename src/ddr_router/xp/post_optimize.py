@@ -16,10 +16,10 @@ Upgrades for uncontrolled-via (``0.0 mm / 0.0 ps`` per via) 2D-EM calibration & 
 
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from math import hypot
@@ -48,7 +48,7 @@ from ..model.geometry import Point2D, TraceSegment, Via
 from ..model.netlist import SignalClass
 from ..topology.base import resolve_dram_order, resolve_source_ref
 from ..verify.hs_auditor import audit_board
-from ..verify.kicad_drc import find_kicad_cli
+from ..verify.kicad_drc import DRCReport, copy_drc_bundle, find_kicad_cli, run_kicad_drc
 from .types import TopologyMode, XPConfig
 
 _LAYERS: Tuple[str, ...] = (
@@ -230,8 +230,8 @@ def _net_name(board: BoardModel, net_id: int) -> str:
 
 def _is_diff_net(board: BoardModel, net_id: int) -> bool:
     spec = board.ddr_groups.get(net_id)
-    if spec.signal_class.is_differential:
-        return True
+    if spec.signal_class != SignalClass.OTHER:
+        return spec.signal_class.is_differential
     leaf, stem = _strip_net_hierarchy_and_prefix(spec.name)
     jedec = _classify_jedec_stem(leaf, stem)
     if jedec is not None:
@@ -254,8 +254,8 @@ def _is_data_net(board: BoardModel, net_id: int) -> bool:
 
 def _is_clock_net(board: BoardModel, net_id: int) -> bool:
     spec = board.ddr_groups.get(net_id)
-    if spec.signal_class == SignalClass.DDR_CK:
-        return True
+    if spec.signal_class != SignalClass.OTHER:
+        return spec.signal_class == SignalClass.DDR_CK
     leaf, stem = _strip_net_hierarchy_and_prefix(spec.name)
     jedec = _classify_jedec_stem(leaf, stem)
     if jedec is not None:
@@ -1636,25 +1636,24 @@ class DualDrcReport:
     diagnostics: Dict[str, Any] = field(default_factory=dict)
 
 
-def _run_kicad_drc_once(
-    pcb_path: Path,
+def _run_isolated_drc(
+    path: Path,
     *,
     refill: bool,
-    exe: str,
-    out_dir: Path,
-) -> Dict[str, Any]:
-    out_json = out_dir / (pcb_path.stem + (".drc.json" if refill else ".saved.drc.json"))
-    args = [exe, "pcb", "drc", "--format", "json"]
-    if refill:
-        args.append("--refill-zones")
-    args.extend(["--severity-all", "--output", str(out_json), str(pcb_path)])
-    subprocess.run(args, check=True, capture_output=True, text=True)
-    data = json.loads(out_json.read_text(encoding="utf-8"))
-    return {
-        "errors": sum(1 for x in data.get("violations", []) if x.get("severity") == "error"),
-        "opens": len(data.get("unconnected_items", [])),
-        "warnings": dict(Counter(x.get("type", "unknown") for x in data.get("violations", []) if x.get("severity") == "warning")),
-        "json_path": str(out_json),
+    cli: Path,
+    out_dir: Optional[Path],
+) -> Tuple[DRCReport, Dict[str, Any]]:
+    name = path.stem + (".drc.json" if refill else ".saved.drc.json")
+    out_json = out_dir / name if out_dir is not None else None
+    with tempfile.TemporaryDirectory(prefix="ddr_drc_") as work:
+        pcb = copy_drc_bundle(path, Path(work))
+        report = run_kicad_drc(pcb, output_json_path=out_json, refill_zones=refill, kicad_cli=cli)
+    report.source = str(path)
+    return report, {
+        "errors": report.error_count,
+        "opens": report.unconnected_count,
+        "warnings": dict(Counter(v.violation_type for v in report.violations if v.severity == "warning")),
+        "json_path": str(out_json) if out_json is not None else None,
     }
 
 
@@ -1796,6 +1795,78 @@ def _check_all_sink_paths(
     return reached, missing, audit_ok
 
 
+def verify_sink_paths(
+    board: BoardModel,
+    *,
+    config: Optional[RouterConfig] = None,
+    expected_sink_paths: Optional[int] = None,
+) -> Tuple[int, int, bool]:
+    """Check the copper graph independently of an already completed dual DRC."""
+    expected, _ = _expected_sink_count(board)
+    target = expected if expected_sink_paths is None else expected_sink_paths
+    reached, missing, audit_ok = _check_all_sink_paths(board, config=config)
+    if missing or reached < target:
+        raise ValueError(f"Incomplete sink-path reconstruction ({reached}/{target}), missing={missing[:10]}")
+    return reached, target, audit_ok
+
+
+def check_connected_dual_drc(
+    pcb_path: Union[str, Path],
+    *,
+    expected_sink_paths: Optional[int] = None,
+    kicad_cli: Optional[Union[str, Path]] = None,
+    mode: Optional[TopologyMode] = None,
+    config: Optional[RouterConfig] = None,
+    output_dir: Optional[Union[str, Path]] = None,
+    strict: bool = True,
+) -> Tuple[DRCReport, DualDrcReport]:
+    """Run both checks once and keep the full refilled report for the pipeline."""
+    path = Path(pcb_path)
+    cli = find_kicad_cli(kicad_cli)
+    if config is None and mode is not None:
+        config = RouterConfig()
+        config.topology.addr_cmd_ctrl_clock.mode = mode
+    board = read_kicad_pcb(path, config)
+    out_dir = Path(output_dir) if output_dir is not None else None
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        saved = pool.submit(_run_isolated_drc, path, refill=False, cli=cli, out_dir=out_dir)
+        if board.zones:
+            report, refilled = _run_isolated_drc(path, refill=True, cli=cli, out_dir=out_dir)
+            _, as_saved = saved.result()
+        else:
+            report, as_saved = saved.result()
+            refilled = dict(as_saved)
+
+    failures = [
+        f"{label}: {res['errors']} errors, {res['opens']} opens"
+        for label, res in (("refilled", refilled), ("as saved", as_saved))
+        if res["errors"] or res["opens"]
+    ]
+    if strict and failures:
+        raise ValueError(f"{path.name} ({', '.join(failures)})")
+
+    expected, _ = _expected_sink_count(board)
+    target = expected if expected_sink_paths is None else expected_sink_paths
+    reached, missing, audit_ok = _check_all_sink_paths(board, config=config)
+    if missing or reached < target:
+        failures.append(f"incomplete sink-path reconstruction ({reached}/{target}), missing={missing[:10]}")
+        if strict:
+            raise ValueError(f"{path.name}: {failures[-1]}")
+    return report, DualDrcReport(
+        pcb_path=str(path),
+        passed=not failures,
+        as_saved=as_saved,
+        refilled=refilled,
+        ddr_net_count=len(board.ddr_groups.all_ddr_net_ids),
+        measured_sink_paths=reached,
+        expected_sink_paths=target,
+        missing_paths=missing,
+        audit_passed=audit_ok,
+    )
+
+
 def require_connected_dual_drc(
     pcb_path: Union[str, Path],
     *,
@@ -1805,65 +1876,11 @@ def require_connected_dual_drc(
     config: Optional[RouterConfig] = None,
     output_dir: Optional[Union[str, Path]] = None,
 ) -> DualDrcReport:
-    """Enforce ``0`` DRC errors & ``0`` opens BOTH ``as-saved`` AND ``--refill-zones``."""
-    path = Path(pcb_path)
-    exe = str(kicad_cli) if kicad_cli is not None else find_kicad_cli()
-    if not exe:
-        raise RuntimeError("kicad-cli not found; cannot run dual-DRC verification")
-
-    if config is None and mode is not None:
-        config = RouterConfig()
-        config.topology.addr_cmd_ctrl_clock.mode = mode
-    board = read_kicad_pcb(path, config)
-    has_zones = bool(board.zones)
-
-    if output_dir is not None:
-        out_dir = Path(output_dir)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        as_saved = _run_kicad_drc_once(path, refill=False, exe=exe, out_dir=out_dir)
-        refilled = (
-            _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=out_dir)
-            if has_zones
-            else dict(as_saved)
-        )
-    else:
-        with tempfile.TemporaryDirectory() as ws:
-            ws_dir = Path(ws)
-            as_saved = _run_kicad_drc_once(path, refill=False, exe=exe, out_dir=ws_dir)
-            refilled = (
-                _run_kicad_drc_once(path, refill=True, exe=exe, out_dir=ws_dir)
-                if has_zones
-                else dict(as_saved)
-            )
-
-    for label, res in (("refilled", refilled), ("as saved", as_saved)):
-        if res["errors"] or res["opens"]:
-            raise ValueError(
-                f"{path.name} ({label}): {res['errors']} errors, {res['opens']} opens. "
-                "Stopping before any further tuning."
-            )
-
-    auto_expected, _ = _expected_sink_count(board)
-    target_paths = auto_expected if expected_sink_paths is None else expected_sink_paths
-    reached, missing, audit_ok = _check_all_sink_paths(board, config=config)
-
-    if missing or reached < target_paths:
-        raise ValueError(
-            f"{path.name}: incomplete sink-path reconstruction ({reached}/{target_paths}); "
-            f"missing={missing[:10]}"
-        )
-
-    return DualDrcReport(
-        pcb_path=str(path),
-        passed=True,
-        as_saved=as_saved,
-        refilled=refilled,
-        ddr_net_count=len(board.ddr_groups.all_ddr_net_ids),
-        measured_sink_paths=reached,
-        expected_sink_paths=target_paths,
-        missing_paths=missing,
-        audit_passed=audit_ok,
-    )
+    """Enforce zero errors and opens as saved and refilled, plus full path coverage."""
+    return check_connected_dual_drc(
+        pcb_path, expected_sink_paths=expected_sink_paths, kicad_cli=kicad_cli,
+        mode=mode, config=config, output_dir=output_dir,
+    )[1]
 
 
 __all__ = [
@@ -1875,6 +1892,8 @@ __all__ = [
     "maximize_safe_trace_widths",
     "prune_and_merge_barrels",
     "prune_and_merge_barrels_raw",
+    "check_connected_dual_drc",
+    "verify_sink_paths",
     "require_connected_dual_drc",
     "save_filled_planes",
 ]

@@ -33,6 +33,10 @@ ddr-router = "ddr_router.cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+"ddr_router.xp" = ["*.cpp", "*.hpp"]
+"ddr_router.rl_planner" = ["area_policy.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

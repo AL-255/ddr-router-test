@@ -6,10 +6,11 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, get_args
 
 from .config.presets import build_preset_config
 from .config.schema import RouterConfig, load_config
+from .interface import Stackup
 from .pipeline import PipelineOptions, run_ddr_routing_pipeline
 from .verify.benchmark import TopologyName, run_benchmark_suite
 from .verify.hs_auditor import audit_kicad_pcb
@@ -17,7 +18,7 @@ from .verify.kicad_drc import run_kicad_drc
 from .verify.renderer import render_board_views
 
 _TOPOLOGIES = ("fly_by", "t_topology", "daisy_chain", "star", "multidrop")
-_STACKUPS = ("JLC04161H-3313", "JLC04161H-7628")
+_STACKUPS = get_args(Stackup)
 
 
 def _resolve_config(
@@ -283,6 +284,71 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_ddr(args: argparse.Namespace) -> int:
+    from .api import _distinct_paths, _plot_path, evaluate_ddr, plot_ddr, route_ddr
+    from .design import MemoryDesign, route_design
+    from .search import SearchReport, optimize_ddr
+
+    plot = _plot_path(args.plot) if getattr(args, "plot", None) else None
+    interface = getattr(args, "interface", None)
+    output = getattr(args, "output", None)
+    _distinct_paths(args.input, interface, args.report, plot, output, getattr(args, "learn", None),
+                    output.with_suffix(".kicad_pro") if output else None,
+                    output.with_suffix(".kicad_dru") if output else None)
+    source = MemoryDesign.load(args.input) if args.command == "route-design" else args.input
+    policy = None
+    if args.command != "check-ddr" and (args.policy or args.learn):
+        from .rl_planner.area_policy import AreaPolicy
+        policy = AreaPolicy.load(args.policy)
+    if args.command != "check-ddr" and (args.attempts != 1 or args.search_budget is not None
+                                       or args.first_pass or getattr(args, "channels", None)):
+        report = optimize_ddr(
+            source, args.output, interface=interface, policy=policy,
+            attempts=args.attempts, channels_mm=tuple(getattr(args, "channels", None) or ()),
+            search_budget_s=args.search_budget, first_pass=args.first_pass, portfolio=args.portfolio,
+            native_timeout_s=args.native_timeout, kicad_cli=args.kicad_cli,
+        )
+    elif args.command == "route-design":
+        report = route_design(source, args.output, portfolio=args.portfolio, policy=policy,
+                              native_timeout_s=args.native_timeout, kicad_cli=args.kicad_cli)
+    elif args.command == "route-ddr":
+        report = route_ddr(
+            args.input, args.output, interface=args.interface, portfolio=args.portfolio, policy=policy,
+            native_timeout_s=args.native_timeout, kicad_cli=args.kicad_cli,
+        )
+    else:
+        report = evaluate_ddr(args.input, interface=args.interface, kicad_cli=args.kicad_cli)
+    if policy is not None and args.learn:
+        args.learn.parent.mkdir(parents=True, exist_ok=True)
+        policy.save(args.learn)
+    payload = json.dumps(report.to_dict(), indent=2, allow_nan=False)
+    if args.report:
+        args.report.parent.mkdir(parents=True, exist_ok=True)
+        args.report.write_text(payload + "\n", encoding="utf-8")
+    if plot:
+        selected = report.best if isinstance(report, SearchReport) else report
+        plot_ddr(selected, plot)
+    print(payload)
+    return 0 if report.passed else 1
+
+
+def _cmd_plot_ddr(args: argparse.Namespace) -> int:
+    from .api import RouteReport, _distinct_paths, plot_ddr
+
+    _distinct_paths(args.report, args.pcb, args.interface, args.output)
+    report = RouteReport.load(args.report, pcb=args.pcb)
+    print(plot_ddr(report, args.output, interface=args.interface))
+    return 0
+
+
+def _cmd_install_plugin(args: argparse.Namespace) -> int:
+    from .kicad_action import install
+
+    path = install(args.directory, update=args.update)
+    print(f"Installed DDR Router in {path}. Refresh action plugins in PCB Editor.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the ``ddr-router`` top-level CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -290,6 +356,43 @@ def build_parser() -> argparse.ArgumentParser:
         description="Automated DDR3/DDR3L PCB router, auditor, and benchmark harness for KiCad.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
+
+    for name, help_text in (("route-design", "Place and route from a YAML or JSON package map"),
+                            ("route-ddr", "Route a memory interface and check the saved PCB"),
+                            ("check-ddr", "Evaluate an existing routed memory interface")):
+        cmd = sub.add_parser(name, help=help_text)
+        cmd.add_argument("--input", type=Path, required=True)
+        if name != "route-design":
+            cmd.add_argument("--interface", type=Path, help="Interface or package map in YAML or JSON")
+        cmd.add_argument("--report", type=Path, help="Write machine-readable results to this JSON path")
+        cmd.add_argument("--kicad-cli", type=Path)
+        if name in {"route-ddr", "route-design"}:
+            cmd.add_argument("--output", type=Path, required=True)
+            cmd.add_argument("--plot", type=Path, help="Save the routing guide and copper as PNG, PDF or SVG")
+            cmd.add_argument("--portfolio", type=int, default=1, help="Number of concurrent native searches")
+            cmd.add_argument("--native-timeout", type=float, default=120.0)
+            cmd.add_argument("--attempts", type=int, default=1, help="Maximum full routing trials")
+            cmd.add_argument("--policy", type=Path, help="Load a custom area policy checkpoint")
+            cmd.add_argument("--learn", type=Path, help="Write a policy checkpoint with these outcomes")
+            cmd.add_argument("--first-pass", action="store_true",
+                             help="Stop the search after the first fully verified route")
+            cmd.add_argument("--search-budget", type=float, help="Soft launch budget in seconds")
+            if name == "route-design":
+                cmd.add_argument("--channels", type=float, nargs="+",
+                                 help="Additional allowed channel widths (mm) for automatic placement")
+        cmd.set_defaults(func=_cmd_ddr)
+
+    plot = sub.add_parser("plot-ddr", help="Render a saved routing guide and copper without rerouting")
+    plot.add_argument("--report", type=Path, required=True, help="Route or search report in JSON")
+    plot.add_argument("--output", type=Path, required=True, help="PNG, PDF or SVG path")
+    plot.add_argument("--pcb", type=Path, help="Override the PCB path in the report")
+    plot.add_argument("--interface", type=Path, help="Supply an interface for an older report")
+    plot.set_defaults(func=_cmd_plot_ddr)
+
+    plugin = sub.add_parser("install-kicad-plugin", help="Install the KiCad 10 pcbnew action")
+    plugin.add_argument("--directory", type=Path, required=True, help="KiCad scripting/plugins folder")
+    plugin.add_argument("--update", action="store_true", help="Refresh a previous installation")
+    plugin.set_defaults(func=_cmd_install_plugin)
 
     # route
     p_route = sub.add_parser("route", help="Run the full 7-stage automated DDR router")
