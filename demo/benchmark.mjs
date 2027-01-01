@@ -31,6 +31,12 @@ for (const example of examples) {
   assert.equal(report.pairs,report.pairCount,example.id+' pair skew');
   assert.equal(report.viaIssues,0,example.id+' via count');
   assert.equal(report.overLength,example.id==='tall' ? 4 : 0,example.id+' path limits');
+  assert.equal(report.commandMissing,0,example.id+' missing clock');
+  if (example.id==='matched') {
+    assert.equal(report.commands,48);
+    assert.equal(report.commandMatched,report.commands);
+  }
+  if (example.id==='matched' || example.id==='bank') assert.equal(report.hits,report.checkpoints);
   console.log(example.id,report.nets+' nets',report.sinks+' receivers',report.seconds+' s');
   if (!record) assert.ok(reproduces(reference[example.id],report),JSON.stringify(report));
   results[example.id]=report;

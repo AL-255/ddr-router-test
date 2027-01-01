@@ -4,10 +4,10 @@ import { planRibbon } from './ribbon.mjs';
 import { localBoard } from './compact.mjs';
 import { terminalRegion, terminalSpec } from './terminals.mjs';
 import { conflict } from './clearance.mjs';
-import { checkLengths, stats } from './lengths.mjs';
+import { busPaths, checkLengths, stats } from './lengths.mjs';
 import { tuneBank, tuneSpan } from './bank.mjs';
 import { differentialPair } from './differential.mjs';
-import { tuneBytes } from './tune.mjs';
+import { tuneBytes, tuneCommands } from './tune.mjs';
 
 const grid = x => Math.round(x*10);
 const pair = name => /_([PN])$/.test(name);
@@ -143,7 +143,8 @@ export function measure(model, group, paths) {
     lengths[net] = Math.round(lengths[net]*10000)/10000;
   }
   return {nets:connected, sinks:hits, length:snap(length), vias, layerLength:layerLength.map(snap),
-          lengths,timing:connected===group.nets.length ? checkLengths(model,group,paths) : []};
+          lengths,bus:connected===group.nets.length ? busPaths(model,group,paths,pins) : null,
+          timing:connected===group.nets.length ? checkLengths(model,group,paths) : []};
 }
 
 // Measure the closest approach to each drawn checkpoint on each net.
@@ -297,6 +298,7 @@ export async function solve(source,key,factory,progress=()=>{}) {
       if (pair) notes.push(g.name+' pair bypassed guide');
     }
     if (!pair) return {ok:false,paths:[],message:'No clear differential pair · '+g.name};
+    if (g.split && !pair.split) notes.push('Clock routed as a chain');
     paired.push(...pair.paths);
   }
   const reserved=new Set(paired.map(p=>p.net));
@@ -307,7 +309,7 @@ export async function solve(source,key,factory,progress=()=>{}) {
   if (!other.ok) return other;
   const paths=[...other.paths,...paired];
   if (conflict(source,group,paths)) return {ok:false,paths:[],message:'Pair clearance conflict'};
-  const tuned=tuneBytes(source,group,paths);
+  const tuned=tuneCommands(source,group,tuneBytes(source,group,paths));
   const metrics=measure(source,group,tuned);
   const ok=metrics.nets===group.nets.length && metrics.timing.every(t=>!t.enforced ||
     (t.pairOK && t.coupledPct>=source.limits.min_coupled_pct));
@@ -350,6 +352,7 @@ async function solveCore(source,key,factory,progress=()=>{}) {
           (!guide || guideStats(source,original,candidate).hits>=guide.hits));
       }
     }
+    paths=tuneCommands(source,original,paths);
     const metrics=measure(source,original,paths);
     if (metrics.nets!==original.nets.length) continue;
     const guide=guideStats(source,original,paths);
@@ -380,10 +383,12 @@ async function solveJoint(source,bundles,factory,progress) {
   const group=bundleGroup(groups);
   const work=structuredClone(source);
   const fixed=[];
+  const notes=new Map();
   for (const key of keys) delete work.routes[key];
   for (const g of groups.filter(g=>g.differential)) {
     const pair=differentialPair(work,g,fixed);
     if (!pair) return null;
+    if (g.split && !pair.split) notes.set(g.key,'Clock routed as a chain');
     fixed.push(...pair.paths);
   }
   const used=new Set(fixed.map(p=>p.net));
@@ -409,7 +414,7 @@ async function solveJoint(source,bundles,factory,progress) {
     const issue=conflict(source,group,paths);
     if (issue) continue;
     progress('Checking all signal groups');
-    paths=tuneBytes(source,group,paths);
+    paths=tuneCommands(source,group,tuneBytes(source,group,paths));
     const results={};
     for (const g of groups) {
       const part=paths.filter(p=>g.nets.includes(p.net));
@@ -417,8 +422,8 @@ async function solveJoint(source,bundles,factory,progress) {
       if (metrics.nets!==g.nets.length || metrics.timing.some(t=>t.enforced &&
         (!t.pairOK || t.coupledPct<source.limits.min_coupled_pct))) break;
       const guide=guideStats(source,g,part);
-      const adjustment=guide && guide.hits<guide.total ?
-        (100*guide.hits/guide.total).toFixed(1)+'% of checkpoints in guide' : '';
+      const adjustment=[notes.get(g.key),guide && guide.hits<guide.total ?
+        (100*guide.hits/guide.total).toFixed(1)+'% of checkpoints in guide' : ''].filter(Boolean).join(' · ');
       results[g.key]={...metrics,ok:true,paths:part,guide,adjustment,
         members:keys,algorithm:'joint',tries:i+1,seconds:(performance.now()-started)/1000};
     }

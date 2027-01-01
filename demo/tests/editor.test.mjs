@@ -6,7 +6,8 @@ import { bundleGroup, clipLine, initialBoard, layoutJSON, minimumWidth, place, r
 import { boardSpec, localBoard, measure, solve, solveAll } from '../routing.mjs';
 import { frame, viewport } from '../render.mjs';
 import { conflict } from '../clearance.mjs';
-import { stats } from '../lengths.mjs';
+import { busPaths, commandStats, receiverPaths, stats } from '../lengths.mjs';
+import { clockTree } from '../differential.mjs';
 import factory from '../dist/router.mjs';
 import { layouts } from '../layouts.mjs';
 import { examples, inputs, loadExample, reproduces, totals } from '../scenarios.mjs';
@@ -14,6 +15,68 @@ import { reference } from '../reference.mjs';
 
 const data=JSON.parse(readFileSync(new URL('../zynq.json',import.meta.url)));
 const initial=()=>initialBoard(data);
+
+test('opening a wide guide preserves the stock outline and records clock edits',()=>{
+  const model=loadExample(data,examples.find(e=>e.id==='matched'));
+  assert.deepEqual([model.width,model.height],[data.width,data.height]);
+  assert.deepEqual(model.chips,data.chips);
+  const original=inputs(model);
+  assert.ok(layoutJSON(model).groups.find(g=>g.key==='clock').split);
+  model.groups.find(g=>g.kind==='clock').split=false;
+  assert.notEqual(inputs(model),original);
+});
+
+test('command timing uses the clock at the same receiver and counts only traversed vias',()=>{
+  const model=initial();
+  const pins={};
+  const net='address',reset='reset';
+  const group={key:'bus',kind:'bus',nets:[net,reset]};
+  model.groups=[group];
+  model.resets=[reset];
+  const receivers=[10,20,30,40];
+  const paths=[];
+  for (const name of group.nets) {
+    pins[name]=[0,...receivers].map((x,i)=>({x,y:i?5:0,ref:'U'+(i+1)}));
+    paths.push({net:name,points:[[0,0,0],[0,0,1],...receivers.map(x=>[x,0,1])]});
+    for (const x of receivers) paths.push({net:name,points:[[x,0,1],[x,5,1],[x,5,0]]});
+  }
+  assert.equal(stats(paths).viaCounts[net],5);
+  assert.deepEqual(receiverPaths(paths,net,pins).map(p=>[p.mm,p.vias]),[[15,2],[25,2],[35,2],[45,2]]);
+  const bus=busPaths(model,group,paths,pins);
+  assert.ok(bus.viaOK);
+  const routes={bus:{bus}};
+  assert.equal(commandStats(routes).unmeasured,4);
+  const reference=receivers.map((x,i)=>({ref:'U'+(i+2),mm:x+5})).reverse();
+  routes.clock={timing:[{key:'clock',reference}]};
+  assert.equal(commandStats(routes).matched,4);
+  reference[0].mm+=22;
+  const check=commandStats(routes);
+  assert.equal(check.total,4);
+  assert.equal(check.matched,3);
+  assert.equal(check.worst.ref,'U5');
+  assert.equal(check.worst.skew,22);
+  delete routes.clock;
+  assert.equal(commandStats(routes).total,0);
+});
+
+test('a split clock has two coupled and matched receiver paths on a rotated layout',()=>{
+  const model=loadExample(data,examples.find(e=>e.id==='seven'));
+  const g=model.groups.find(g=>g.kind==='clock');
+  const turn=p=>({x:Math.round((model.height-p.y)*10)/10,y:p.x});
+  for (let i=0;i<4;i++) {
+    const result=clockTree(model,g);
+    assert.ok(result);
+    assert.equal(conflict(model,g,result.paths),null);
+    const check=measure(model,g,result.paths);
+    assert.equal(check.sinks,4);
+    assert.equal(check.timing[0].reference.length,2);
+    assert.ok(check.timing[0].pairOK && check.timing[0].viaOK);
+    assert.ok(check.timing[0].coupledPct>=model.limits.min_coupled_pct);
+    for (const c of model.chips) Object.assign(c,turn(c),{q:(c.q+1)%4});
+    g.path=g.path.map(turn);
+    [model.width,model.height]=[model.height,model.width];
+  }
+});
 
 test('Kintex exports an independent four-memory scenario with editable guides',async()=>{
   const source=JSON.parse(readFileSync(new URL('../kintex.json',import.meta.url)));

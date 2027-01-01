@@ -1,4 +1,4 @@
-import { guidePoints, pinMap } from './board.mjs';
+import { pads, guidePoints, pinMap } from './board.mjs';
 import { conflict, gap, segment } from './clearance.mjs';
 import { wireLength, coupling } from './lengths.mjs';
 import { lengthen } from './tune.mjs';
@@ -85,14 +85,14 @@ function corners(a,b,stops,allowReturn=false) {
 
 function offsetRail(path,a,b,index,sign) {
   const offset=(index ? -1 : 1)*sign*.15;
-  const points=[a.vias[index],shift(a.vias[index],a.d,.35),shift(shift(a.c,a.d,a.flare),norm(a.d),offset)];
+  const points=[a.vias[index],shift(a.vias[index],a.d,a.run?.[index]??.35),shift(shift(a.c,a.d,a.flare),norm(a.d),offset)];
   for (let i=1;i<path.length-1;i++) {
     const u=unit(delta(path[i],path[i-1])),v=unit(delta(path[i+1],path[i]));
     const p=shift(shift(path[i],norm(u),offset),norm(v),offset);
     const bevel=.45-(2-Math.SQRT2)*offset*dot(norm(u),v);
     points.push(shift(p,u,-bevel),shift(p,v,bevel));
   }
-  points.push(shift(shift(b.c,b.d,-b.flare),norm(b.d),offset),shift(b.vias[index],b.d,-.35),b.vias[index]);
+  points.push(shift(shift(b.c,b.d,-b.flare),norm(b.d),offset),shift(b.vias[index],b.d,-(b.run?.[index]??.35)),b.vias[index]);
   return points.map(p=>at(p));
 }
 
@@ -109,6 +109,103 @@ function selfCross(paths) {
     }
   }
   return false;
+}
+
+// At a T junction each via is offset along both axes. This gives the
+// incoming pair and the two outgoing pairs room to fan out independently.
+function teePort(c,vias,d,entering) {
+  const run=vias.map(p=>.49+(entering ? 1 : -1)*dot(delta(p,c),d));
+  return {c,vias,d,run,flare:.64};
+}
+
+function frontEscapes(board,group,names,p,n,dir) {
+  const edge=Math.max(...pads(board.chips[0]).map(q=>dot(dir,[q.x,q.y])))+.05;
+  const sign=Math.sign(dot(norm(dir),[p.x-n.x,p.y-n.y]));
+  if (!sign) return [];
+  const out=[];
+  for (const port of portals(p,n,sign)) {
+    const extra=Math.max(0,edge-dot(port.c,dir));
+    const lead=port.vias.map(a=>shift(a,dir,extra));
+    const tails=names.map((net,i)=>({
+      net,points:[port.pads[i],port.vias[i],...(extra?[lead[i]]:[])].map(a=>at(a,0)),
+    }));
+    if (conflict(board,group,tails)) continue;
+    out.push({sign,tails,port:{...port,vias:lead,c:center(...lead)}});
+  }
+  return out;
+}
+
+function matchHop(board,group,names,existing,rails,initial) {
+  const paths=existing.concat(rails);
+  let skew=initial+wireLength(rails[0].points)-wireLength(rails[1].points);
+  if (Math.abs(skew)>.08) {
+    const i=skew<0?0:1;
+    const gain=lengthen(board,group,paths,names[i],Math.abs(skew),.035,rails[i]);
+    skew+=i ? -gain : gain;
+  }
+  if (Math.abs(skew)>board.limits.pair_mm || selfCross(paths) || conflict(board,group,paths)) return null;
+  return {paths,skew};
+}
+
+// Use a front-layer stem and two independently matched back-layer arms.
+// Align the split to the memory row, including after a quarter turn.
+export function clockTree(board,group,extra=[]) {
+  const names=['_P','_N'].map(s=>group.nets.find(n=>n.endsWith(s)));
+  const pins=pinMap(board);
+  const [p,n]=names.map(k=>pins[k]);
+  if (!p || !n || p.length!==3 || n.length!==3 || group.layer===1) return null;
+  const c=p.map((a,i)=>center([a.x,a.y],[n[i].x,n[i].y]));
+  const v=delta(c[2],c[1]);
+  if (mag(v)<10 || Math.abs(v[0]*v[1])>.001) return null;
+  const axis=unit(v),mid=center(c[1],c[2]);
+  const dir=norm(axis).map(x=>x*Math.sign(dot(norm(axis),delta(mid,c[0]))));
+  if (!mag(dir)) return null;
+  if (extra.length) board={...board,routes:{...board.routes,paired:{paths:extra}}};
+  const entries=frontEscapes(board,group,names,p[0],n[0],dir);
+  if (!entries.length) return null;
+  const {path}=guidePoints(group,pins);
+  const stops=path.length<2 ? path.map(q=>[q.x,q.y]) : spine(path,.6).map(q=>[q.x/10,q.y/10]);
+  for (const advance of [8.7,8,7,5,0,-4.4]) {
+    const offset=stops.length ? dot(axis,delta(stops.at(-1),mid)) : 0;
+    const hub=shift(shift(mid,dir,advance),axis,offset);
+    for (const {port,tails,sign} of entries) {
+      const side=Math.sign(dot(dir,[p[1].x-n[1].x,p[1].y-n[1].y]));
+      if (!side) continue;
+      const vias=[1,-1].map(s=>shift(shift(hub,dir,s*side*.3),norm(dir),s*sign*.3));
+      const end=teePort(hub,vias,dir,true);
+      const cross=names.map((net,i)=>({net,points:[at(vias[i],0),at(vias[i])]}));
+      const lines=corners(port,end,stops);
+      for (const line of lines) {
+        const stem=names.map((net,i)=>({net,points:offsetRail(line,port,end,i,sign).map(q=>at(q,0))}));
+        const base=matchHop(board,group,names,tails.concat(cross),stem,0);
+        if (!base) continue;
+        let paths=base.paths;
+        for (const j of [1,2]) {
+          const d=axis.map(x=>x*(j===1?-1:1));
+          const begin=teePort(hub,vias,d,false);
+          const pol=Math.sign(dot(norm(d),delta(vias[0],vias[1])));
+          let best=null;
+          for (const dest of portals(p[j],n[j],pol)) {
+            if (dot(d,dest.d)<.99) continue;
+            const escape=names.map((net,i)=>({net,points:[at(dest.pads[i],0),at(dest.vias[i],0),at(dest.vias[i])]}));
+            for (const route of corners(begin,dest,[])) {
+              const rails=names.map((net,i)=>({net,points:offsetRail(route,begin,dest,i,pol)}));
+              const arm=matchHop(board,group,names,paths.concat(escape),rails,base.skew);
+              if (!arm) continue;
+              const length=rails.reduce((s,r)=>s+wireLength(r.points),0);
+              if (!best || length<best.length) best={paths:arm.paths,length};
+            }
+          }
+          if (!best) {paths=null;break;}
+          paths=best.paths;
+        }
+        if (!paths) continue;
+        const percent=coupling(paths,...names);
+        if (percent>=board.limits.min_coupled_pct) return {paths,percent};
+      }
+    }
+  }
+  return null;
 }
 
 // Bound the number of candidate chains per receiver. Each state retains
@@ -159,6 +256,10 @@ function chainPair(board,group,names,positive,negative,stops) {
 }
 
 export function differentialPair(model,group,extra=[]) {
+  if (group.split && group.kind==='clock') {
+    const tree=clockTree(model,group,extra);
+    if (tree) return {...tree,split:true};
+  }
   const names=['_P','_N'].map(s=>group.nets.find(n=>n.endsWith(s)));
   if (!names.every(Boolean)) return null;
   const pins=pinMap(model);

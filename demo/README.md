@@ -8,10 +8,12 @@ Open **Examples**, select a layout and click **Route All**. The WebAssembly rout
 
 | Scenario | Example | Guided nets | IC paths | Reference checks |
 |---|---|---:|---:|---|
+| Zynq | [Split clock, all groups](https://al-255.github.io/ddr-router-test/?example=matched) | 71 | 98 | 36 data, 48 command and 5 pair checks pass. All 91 checkpoints reached |
 | Zynq | [Winding guide](https://al-255.github.io/ddr-router-test/?example=winding) | 44 | 44 | All byte lengths matched |
 | Zynq | [Tall loop](https://al-255.github.io/ddr-router-test/?example=tall) | 44 | 44 | Matched, exceeds 140 mm |
-| Zynq | [Seven independent guides](https://al-255.github.io/ddr-router-test/?example=seven) | 71 | 98 | 36 data and 5 pair skew checks pass |
-| Kintex | [Eight byte lanes](https://al-255.github.io/ddr-router-test/?example=eight) | 88 | 88 | 72 data and 8 pair skew checks pass |
+| Zynq | [Narrow guides, all groups](https://al-255.github.io/ddr-router-test/?example=seven) | 71 | 98 | 36 data and 5 pairs pass, 42 of 48 commands pass |
+| Kintex | [Eight bytes, wide guides](https://al-255.github.io/ddr-router-test/?example=bank) | 88 | 88 | 72 data and 8 pairs pass. All 88 checkpoints reached |
+| Kintex | [Eight bytes, narrow guides](https://al-255.github.io/ddr-router-test/?example=eight) | 88 | 88 | 72 data and 8 pairs pass. Partial guide coverage |
 | Kintex | [Four-receiver clock](https://al-255.github.io/ddr-router-test/?example=clock) | 2 | 8 | Coupled and matched at four receivers |
 
 **Reproduced** means the run matches the saved browser measurements, including any warnings. Runtime varies by device. The full-board Python benchmarks include termination and verification stages outside the browser preview.
@@ -23,6 +25,7 @@ Open **Examples**, select a layout and click **Route All**. The WebAssembly rout
 - Use Select or a modifier click to select multiple groups. Share guide links their path, width and layer preferences. Unlink keeps the individual guide copies. A linked bundle negotiates its wires together.
 - Guide width ranges from one 3W pitch per signal to 50 mm. The Zynq trace width is 0.14 mm. Width is the preferred corridor size, not an electrical spacing guarantee.
 - Route All includes every group with a drawn guide. Other routed copper stays in place. The action can be cancelled or undone as a batch.
+- Select the Zynq clock and enable **Prefer split clock** for a front-layer stem with two matched back-layer branches. If the split has no room, the editor can use a chain and reports that change. The matched example uses a short jog in the editable clock guide to add delay to both branches.
 - Click the dimensions to resize or fit the board. Dragging outside the outline also expands it. A large resize keeps the layout in view. Use Fit layout (`F`) to frame the components, guides and copper, or the zoom readout (`Shift+F`) to see the entire outline. Neither changes the board size.
 - Use the layer control in the status bar to color routed copper by layer. Straight hints have no assigned layer.
 - Export produces a JSON layout or a PNG of the current view. Coordinates are in millimetres relative to the upper-left corner. Front and back use indices 0 and 1.
@@ -33,7 +36,7 @@ Routing uses the active packages and guides to choose search windows. Long bundl
 
 The editor keeps its canvas the size of the viewport, clips long strokes and draws relative to the visible area. Empty space outside the search windows does not increase grid size. Moving chips, adding turns, or placing obstacles inside those windows can change routing time. Coordinates use JavaScript numbers with a 0.1 mm placement grid. Very large coordinates eventually lose precision.
 
-The preview checks connectivity, compares the lengths of DQ and DM to their own mean DQS length, checks pair skew at each receiver, and reports via-count and maximum-length issues. Enforce differential builds coupled rails for the clock by default and is optional for DQS. Parallel coverage is measured by projected same-layer overlap between rails separated by 0.235 to 0.365 mm.
+The preview checks connectivity, compares DQ and DM lengths to their local mean DQS length, checks pair skew at each receiver, and reports via-count and maximum-length issues. Commands are compared to the mean CK length at the same receiver. Reset uses a separate timing domain and is excluded from the command count. The clock and command via limits apply to each source-to-receiver path. Enforce differential builds coupled rails for the clock by default and is optional for DQS. Parallel coverage is measured by projected same-layer overlap between rails separated by 0.235 to 0.365 mm.
 
 The preview omits terminations, power distribution, package delays, fabrication checks, KiCad DRC and simulation of crosstalk and impedance. A routed group can still violate an electrical limit. In particular, a very long guide can exceed the 140 mm DQ limit even with matched trace lengths.
 

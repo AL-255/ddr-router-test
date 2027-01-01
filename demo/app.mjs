@@ -4,6 +4,7 @@ import { frame as boardFrame, paint, hitWire } from './render.mjs';
 
 import { scenarios, examples, loadExample, inputs } from './scenarios.mjs';
 import { setupCatalog, updateExample } from './catalog.mjs';
+import { commandStats } from './lengths.mjs';
 
 const $ = id => document.getElementById(id);
 const canvas = $('board');
@@ -97,6 +98,9 @@ function update() {
   $('pairName').textContent=pairs.length===1 ? (pairs[0].kind==='clock'?'CK':'DQS') : pairs.length+' pairs';
   $('differential').checked=pairs.every(group=>group.differential);
   $('differential').indeterminate=pairs.some(group=>group.differential) && !$('differential').checked;
+  const clock=pairs.find(g=>g.kind==='clock');
+  $('splitRow').hidden=!clock?.differential || clock.refs.length!==2;
+  $('splitClock').checked=!!clock?.split;
   for (const b of $('groups').children) {
     const key=b.dataset.key, done=!!model.routes[key];
     b.setAttribute('aria-pressed',ui.keys.includes(key) && !c);
@@ -136,20 +140,25 @@ function update() {
   $('ripup').hidden=!result || !!worker || !!c;
   $('details').hidden=!result || !!c || !!worker;
   const timing=selected.flatMap(r=>r.timing ?? []);
-  $('timing').hidden=!result || !timing.length || !!c || !!worker;
-  if (timing.length) {
+  const acc=commandStats(model.routes,selected);
+  const signals=timing.concat(acc.buses);
+  $('timing').hidden=!result || !signals.length || !!c || !!worker;
+  if (signals.length) {
     const {limits}=model;
     const coupled=timing.filter(t=>t.enforced).map(t=>t.coupledPct);
     const paired=timing.filter(t=>t.pairOK).length;
     const total=timing.reduce((sum,t)=>sum+t.total,0);
     const matched=timing.reduce((sum,t)=>sum+t.matched,0);
     const row=(label,value,ok)=>'<div class="'+(ok?'pass':'warn')+'"><span>'+label+'</span><b>'+value+'</b></div>';
-    const worst=key=>Math.max(...timing.map(t=>t[key])).toFixed(2);
+    const worst=key=>Math.max(...signals.map(t=>t[key]??0)).toFixed(2);
     $('timing').innerHTML=(total ? row('DQ / DQS · '+matched+'/'+total,worst('maxSkew')+' / '+limits.dq_dqs_mm+' mm',matched===total):'')
-      +row('P / N · '+paired+'/'+timing.length,worst('pairSkew')+' / '+limits.pair_mm+' mm',paired===timing.length)
+      +(acc.total ? row('Command / CK · '+acc.matched+'/'+acc.total,
+        acc.worst.skew.toFixed(2)+' / '+limits.acc_ck_mm+' mm',acc.matched===acc.total):'')
+      +(acc.unmeasured ? row('Command / CK','Clock unrouted',false):'')
+      +(timing.length ? row('P / N · '+paired+'/'+timing.length,worst('pairSkew')+' / '+limits.pair_mm+' mm',paired===timing.length):'')
       +(coupled.length?row('Parallel coverage',Math.min(...coupled).toFixed(1)+'%',Math.min(...coupled)>=limits.min_coupled_pct):'')
-      +(timing.every(t=>t.viaOK)?'':row('Via count','Check required',false))
-      +(timing.every(t=>t.lengthOK)?'':row('Longest path',worst('longest')+' mm',false));
+      +(signals.every(t=>t.viaOK)?'':row('Via count','Check required',false))
+      +(signals.every(t=>t.lengthOK)?'':row('Longest path',worst('longest')+' mm',false));
   }
   if (result) {
     $('details').innerHTML='<strong>'+result.nets+' nets</strong><span>'+result.length.toFixed(1)
@@ -174,12 +183,14 @@ function remember(before) {
   future.length=0;
 }
 
-function change(fn,keepResult=false) {
+function change(fn,routing=false) {
   stop();
   const before=record();
   fn();
-  if (!keepResult) delete model.benchmark;
-  expand();
+  if (!routing) {
+    delete model.benchmark;
+    expand();
+  }
   if (JSON.stringify(model)!==JSON.stringify(before.model)) remember(before);
   update();
 }
@@ -232,6 +243,11 @@ $('differential').onchange=e=>change(()=>{
     group.differential=e.target.checked;
     delete model.routes[group.key];
   }
+});
+$('splitClock').onchange=e=>change(()=>{
+  const clock=model.groups.find(g=>g.kind==='clock');
+  clock.split=e.target.checked;
+  delete model.routes[clock.key];
 });
 
 function updateScenario() {
@@ -314,7 +330,10 @@ function run(all=false) {
       return;
     }
     if (!data.result.ok) {fail(g.name+' · '+data.result.message);return;}
-    change(()=>model.routes[g.key]=data.result);
+    change(()=>{
+      model.routes[g.key]=data.result;
+      delete model.benchmark;
+    },true);
     toast(g.name+' · '+data.result.sinks+' paths · '+data.result.vias+' vias');
   };
   workerTimeout=setTimeout(()=>fail('Routing time limit reached'),all ? 180000 : 60000);

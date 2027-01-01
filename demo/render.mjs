@@ -252,6 +252,7 @@ export function paint(canvas,model,view,ui) {
   const active=model.groups.find(g=>g.key===ui.selected);
   const groups=model.groups.filter(g=>g!==active && (ui.showAll || ui.keys.includes(g.key))).concat(active);
   const drawnGuides=new Set();
+  const hasCopper=Object.keys(model.routes).length>0;
   for (const g of groups) {
     const selected=ui.keys.includes(g.key) && !ui.component;
     const focus=ui.hover===g.key;
@@ -260,11 +261,18 @@ export function paint(canvas,model,view,ui) {
       const routes=[[first,path[0]], ...receivers.map(end=>[path.at(-1),end])];
       if (!g.shared || !drawnGuides.has(g.shared)) routes.push(path);
       drawnGuides.add(g.shared);
+      ctx.save();
+      const left=Math.max(-ox,box[0]),top=Math.max(-oy,box[1]);
+      const right=Math.min(model.width-ox,box[2]),bottom=Math.min(model.height-oy,box[3]);
+      ctx.beginPath();
+      ctx.rect(left,top,Math.max(0,right-left),Math.max(0,bottom-top));
+      ctx.clip();
       for (const route of routes) {
         const spine=visible.path(route,g.width/2);
-        stroke(ctx,spine,g.color,g.width,selected?.13:.06);
+        stroke(ctx,spine,g.color,g.width,selected ? .11 : .03);
         stroke(ctx,spine,g.color,1.8/s,selected?.95:.55,[6/s,5/s]);
       }
+      ctx.restore();
     }
     const r=model.routes[g.key];
     if (r) {
@@ -272,7 +280,7 @@ export function paint(canvas,model,view,ui) {
     } else {
       for (const path of bundle(g,pins,visible)) {
         stroke(ctx,path,g.color,Math.max((selected||focus) ? 1.22/s:.87/s,.052),
-          selected||focus ? .94 : .62);
+          selected||focus ? .94 : hasCopper ? .17 : .62);
         hit.push({path,key:g.key});
       }
     }

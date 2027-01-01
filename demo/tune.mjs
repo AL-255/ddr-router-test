@@ -1,5 +1,6 @@
 import { segment, gap, required, obstacles, conflict } from './clearance.mjs';
-import { stats, wireLength, checkLengths } from './lengths.mjs';
+import { stats, wireLength, checkLengths, receiverPaths } from './lengths.mjs';
+import { pinMap } from './board.mjs';
 
 const round=x=>Math.round(x*1000)/1000;
 const nearby=(a,b,r)=>a.x1+r>=b.x0 && a.x0-r<=b.x1 && a.y1+r>=b.y0 && a.y0-r<=b.y1;
@@ -33,9 +34,10 @@ function detour(a,b,start,end,height,bevel,side) {
 export function lengthen(model,group,paths,net,needed,tol,only=null,small=false) {
   let added=0;
   const choices=[];
-  for (const path of paths) if (path.net===net && (!only || path===only)) {
+  for (const path of paths) if (path.net===net && (!only || only instanceof Set || path===only)) {
     for (let i=1;i<path.points.length;i++) {
       const a=path.points[i-1],b=path.points[i];
+      if (only instanceof Set && !only.has(a)) continue;
       if (a[2]!==b[2]) continue;
       const len=Math.max(Math.abs(b[0]-a[0]),Math.abs(b[1]-a[1]));
       if (len>=(small ? .65 : .9)) choices.push({path,a,b,len});
@@ -109,29 +111,89 @@ function tunePass(model,group,input,small) {
         lengths[n]+=lengthen(model,group,paths,n,mean-lengths[n]-.7,.25,null,small);
     }
   }
-  const before=checkLengths(model,group,input);
-  const after=checkLengths(model,group,paths);
-  if (after.some((t,i)=>!t.pairOK && before[i].pairOK)) return input;
-  return quality(after)>quality(before) && !conflict(model,group,paths) ? paths : input;
+  return paths;
 }
 
-const quality=timing=>timing.reduce((n,t)=>
-  n+t.matched+3*Number(t.pairOK)-.02*t.maxSkew-.04*t.pairSkew,0);
+function better(a,b) {
+  if (a.pairOK!==b.pairOK) return a.pairOK;
+  if (a.matched!==b.matched) return a.matched>b.matched;
+  return a.maxSkew+2*a.pairSkew<b.maxSkew+2*b.pairSkew-1e-6;
+}
 
 export function tuneBytes(model,group,input) {
-  const coarse=tunePass(model,group,input,false);
-  const baseline=checkLengths(model,group,coarse);
-  if (baseline.every(t=>t.matchedLengths)) return coarse;
-  // Restart from the untuned geometry. A wide tooth can block the only
-  // available tuning pocket on the adjacent DQ in a dense escape.
+  let best=input;
+  let timing=checkLengths(model,group,input);
+  const complete=()=>timing.every(t=>t.matchedLengths);
+  if (complete()) return input;
+  function keep(candidate) {
+    const next=checkLengths(model,group,candidate);
+    if (next.every(t=>t.matchedLengths) && !conflict(model,group,candidate)) {
+      timing=next;
+      best=candidate;
+      return;
+    }
+    const gain=next.filter((t,i)=>better(t,timing[i]));
+    if (!gain.length) return;
+    const nets=new Set(gain.flatMap(t=>model.groups.find(g=>g.key===t.key).nets));
+    const merged=best.map((p,i)=>nets.has(p.net) ? candidate[i] : p);
+    if (conflict(model,group,merged)) {
+      for (const t of gain) {
+        const lane=model.groups.find(g=>g.key===t.key);
+        const trial=best.map((p,i)=>lane.nets.includes(p.net) ? candidate[i] : p);
+        if (conflict(model,group,trial)) continue;
+        best=trial;
+        timing[next.indexOf(t)]=t;
+      }
+      return;
+    }
+    best=merged;
+    timing=timing.map((t,i)=>gain.includes(next[i]) ? next[i] : t);
+  }
+  keep(tunePass(model,group,input,false));
+  if (complete()) return best;
+  // A wide tooth can block the adjacent trace. Start the fine search from
+  // the raw geometry. Both rails can need several passes to reach the target.
   let fine=input;
   for (let i=0;i<4;i++) {
-    const next=tunePass(model,group,fine,true);
-    if (next===fine) break;
-    fine=next;
-    if (checkLengths(model,group,fine).every(t=>t.matchedLengths)) return fine;
+    fine=tunePass(model,group,fine,true);
+    keep(fine);
+    if (complete()) break;
   }
-  const result=checkLengths(model,group,fine);
-  if (result.some((t,i)=>!t.pairOK && baseline[i].pairOK)) return coarse;
-  return quality(result)>quality(baseline) ? fine : coarse;
+  return best;
+}
+
+export function tuneCommands(model,group,input) {
+  const keys=group.members ?? [group.key];
+  const clock=model.groups.find(g=>g.kind==='clock');
+  const nets=model.groups.filter(g=>g.kind==='bus' && keys.includes(g.key))
+    .flatMap(g=>g.nets).filter(n=>!model.resets.includes(n));
+  if (!nets.length || !clock) return input;
+  const timing=keys.includes(clock.key) ? checkLengths(model,clock,input)[0] :
+    model.routes[clock.key]?.timing[0];
+  if (!timing) return input;
+  const pins=pinMap(model),limit=model.limits.acc_ck_mm;
+  const ref=new Map(timing.reference.map(p=>[p.ref,p.mm]));
+  const paths=structuredClone(input);
+  for (const net of nets) {
+    for (let i=0;i<4;i++) {
+      const sinks=receiverPaths(paths,net,pins,true);
+      for (const s of sinks) s.missing=ref.get(s.ref)-s.mm;
+      const short=sinks.filter(s=>s.missing>limit).sort((a,b)=>b.missing-a.missing);
+      if (!short.length) break;
+      let gain=0;
+      for (const s of short) {
+        const amount=s.missing-limit+.45;
+        const allowed=new Set(s.segments);
+        // A change on the common stem also delays every downstream sink.
+        for (const other of sinks) if (other.missing+limit<amount ||
+            other.mm+amount>model.limits.max_acc_mm) {
+          for (const a of other.segments) allowed.delete(a);
+        }
+        gain=lengthen(model,group,paths,net,amount,.05,allowed,true);
+        if (gain) break;
+      }
+      if (!gain) break;
+    }
+  }
+  return conflict(model,group,paths) ? input : paths;
 }

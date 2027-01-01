@@ -5,7 +5,8 @@ import { bounds, guidePoints, pinMap } from './board.mjs';
 const $=id=>document.getElementById(id);
 const originals=new Map();
 const percent=t=>(100*t.hits/t.checkpoints).toFixed(1)+'%';
-const match=t=>t.matched===t.data && t.pairs===t.pairCount && !t.overLength && !t.viaIssues;
+const match=t=>t.matched===t.data && t.pairs===t.pairCount && !t.overLength && !t.viaIssues &&
+  t.commands===t.commandMatched && !t.commandMissing;
 const label=t=>t.overLength?'Length limit':t.viaIssues?'Via limit':match(t)?'Lengths matched':'Skew limit';
 
 function thumbnail(canvas,model) {
@@ -71,10 +72,13 @@ const rows=[
   ['Groups',t=>t.groups],['Connected nets',t=>t.nets],['Receiver paths',t=>t.sinks],
   ['Vias',t=>t.vias],['Guide coverage',percent],
   ['DQ / DQS',t=>t.data?t.matched+' / '+t.data:'N/A',t=>t.matched<t.data],
+  ['Command / CK',t=>t.commands?t.commandMatched+' / '+t.commands:t.commandMissing?'Missing CK':'N/A',
+    t=>t.commandMatched<t.commands || t.commandMissing],
   ['Pair skew checks',t=>t.pairs+' / '+t.pairCount,t=>t.pairs<t.pairCount],
   ['Worst DQ skew',t=>t.data?t.maxSkew.toFixed(3)+' mm':'N/A'],
   ['Worst P / N skew',t=>t.pairSkew.toFixed(3)+' mm'],
-  ['Longest data or clock path',t=>t.longest.toFixed(2)+' mm',t=>t.overLength],
+  ['Worst command skew',t=>t.commands?t.commandSkew.toFixed(3)+' mm':'N/A'],
+  ['Longest path',t=>t.longest.toFixed(2)+' mm',t=>t.overLength],
   ['Groups over via limit',t=>t.viaIssues,t=>t.viaIssues],
   ['Elapsed',t=>t.seconds.toFixed(2)+' s'],
 ];

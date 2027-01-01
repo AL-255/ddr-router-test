@@ -160,6 +160,7 @@ export function initialBoard(data) {
     g.width = minimumWidth([g]);
     g.layer = -1;
     g.differential = g.kind === 'clock';
+    if (g.kind==='clock') g.split=false;
     g.shared = null;
     g.pinned = false;
     g.path = [];
@@ -245,8 +246,8 @@ export function layoutJSON(model) {
     stackup, board_mm:[width,height],
     scope:'IC paths only. Top-left origin, clockwise display angles. Preview without KiCad or SI checks.',
     chips:chips.map(({ref,part,x,y,q}) => ({ref,part,at_mm:[x,y],rotation_deg:((4-q)%4)*90})),
-    groups:groups.map(({key,nets,path,width,layer,shared,differential}) => ({
-      key,nets,path,width,layer,shared,differential,
+    groups:groups.map(({key,nets,path,width,layer,shared,differential,split}) => ({
+      key,nets,path,width,layer,shared,differential,split,
     })),
     guides:groups.flatMap(g => corridors(g,pins).map(bounds_mm => ({
       nets:g.nets, bounds_mm, layer:['F.Cu','B.Cu'][g.layer] ?? null, penalty:guidePenalty(g),
