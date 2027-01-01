@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { bundleGroup, clipLine, initialBoard, layoutJSON, minimumWidth, place, resizeBoard,
   shareGuide, sharedKeys, pinMap, translate } from '../board.mjs';
 import { boardSpec, localBoard, measure, solve, solveAll } from '../routing.mjs';
-import { copperPaths, frame, viewport } from '../render.mjs';
+import { copper, copperPaths, frame, viewport } from '../render.mjs';
 import { conflict } from '../clearance.mjs';
 import { busPaths, commandStats, receiverPaths, stats } from '../lengths.mjs';
 import { rowTree } from '../row.mjs';
@@ -17,7 +17,7 @@ import { reference } from '../reference.mjs';
 const data=JSON.parse(readFileSync(new URL('../zynq.json',import.meta.url)));
 const initial=()=>initialBoard(data);
 
-test('copper uses one outline per net and layer across bends and branches',t=>{
+function recordPaths(t) {
   const original=globalThis.Path2D;
   t.after(()=>{
     if (original===undefined) delete globalThis.Path2D;
@@ -27,8 +27,13 @@ test('copper uses one outline per net and layer across bends and branches',t=>{
     commands=[];
     moveTo(x,y) {this.commands.push(['M',x,y]);}
     lineTo(x,y) {this.commands.push(['L',x,y]);}
+    arc(x,y,r) {this.commands.push(['A',x,y,r]);}
   };
-  const view={x:0,y:0,contains:()=>true,line:(...xy)=>clipLine(...xy,[0,0,10,10])};
+  return {x:0,y:0,s:100,contains:()=>true,line:(...xy)=>clipLine(...xy,[0,0,10,10])};
+}
+
+test('copper uses one outline per net and layer across bends and branches',t=>{
+  const view=recordPaths(t);
   const {layers,holes}=copperPaths([
     {net:'a',points:[[1,1,0],[4,1,0],[6,3,0],[6,8,0],[6,8,1],[7,8,1]]},
     {net:'a',points:[[4,1,0],[4,5,0]]},
@@ -44,6 +49,32 @@ test('copper uses one outline per net and layer across bends and branches',t=>{
   assert.deepEqual(layers.get(0).get('c').commands,[
     ['M',7,1],['L',10,1],['M',10,6],['L',7,6],
   ]);
+});
+
+test('a via joins both traces without painting a border across either one',t=>{
+  const view=recordPaths(t);
+  const route={paths:[{net:'a',points:[[1,2,0],[4,2,0],[4,2,1],[7,2,1]]}]};
+  const group={key:'byte',color:'#abcd12'};
+  const events=[],hit=[];
+  const ctx={
+    setLineDash(){},beginPath(){},arc(x,y,r){this.radius=r;},
+    fill(){events.push(['disc',this.radius,this.fillStyle]);},
+    stroke(path){events.push(['trace',this.strokeStyle,path]);},
+  };
+  copper(ctx,route,group,false,view,hit,false);
+  assert.equal(hit.length,1);
+  const path=hit[0].path;
+  assert.deepEqual(path.commands,[
+    ['M',1,2],['L',4,2],['M',4.1275,2],['A',4,2,.1275],['M',4,2],['L',7,2],
+  ]);
+  assert.deepEqual(events,[
+    ['trace','#0a1b16',path],['trace',group.color,path],['disc',.105,'#14211c'],
+  ]);
+  events.length=hit.length=0;
+  copper(ctx,route,group,true,view,hit,true);
+  assert.equal(hit.length,2);
+  assert.deepEqual(events.map(e=>e[0]),['disc','trace','trace','trace','trace','disc','disc']);
+  assert.deepEqual(events.slice(-2),[['disc',.185,'#ffdb87'],['disc',.105,'#14211c']]);
 });
 
 test('opening a wide guide preserves the stock outline and records clock edits',()=>{
