@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { bundleGroup, clipLine, initialBoard, layoutJSON, minimumWidth, place, resizeBoard,
   shareGuide, sharedKeys, pinMap, translate } from '../board.mjs';
 import { boardSpec, localBoard, measure, solve, solveAll } from '../routing.mjs';
-import { frame, viewport } from '../render.mjs';
+import { copperPaths, frame, viewport } from '../render.mjs';
 import { conflict } from '../clearance.mjs';
 import { busPaths, commandStats, receiverPaths, stats } from '../lengths.mjs';
 import { rowTree } from '../row.mjs';
@@ -16,6 +16,35 @@ import { reference } from '../reference.mjs';
 
 const data=JSON.parse(readFileSync(new URL('../zynq.json',import.meta.url)));
 const initial=()=>initialBoard(data);
+
+test('copper uses one outline per net and layer across bends and branches',t=>{
+  const original=globalThis.Path2D;
+  t.after(()=>{
+    if (original===undefined) delete globalThis.Path2D;
+    else globalThis.Path2D=original;
+  });
+  globalThis.Path2D=class {
+    commands=[];
+    moveTo(x,y) {this.commands.push(['M',x,y]);}
+    lineTo(x,y) {this.commands.push(['L',x,y]);}
+  };
+  const view={x:0,y:0,contains:()=>true,line:(...xy)=>clipLine(...xy,[0,0,10,10])};
+  const {layers,holes}=copperPaths([
+    {net:'a',points:[[1,1,0],[4,1,0],[6,3,0],[6,8,0],[6,8,1],[7,8,1]]},
+    {net:'a',points:[[4,1,0],[4,5,0]]},
+    {net:'b',points:[[1,7,0],[3,7,0]]},
+    {net:'c',points:[[7,1,0],[12,1,0],[12,6,0],[7,6,0]]},
+  ],view);
+  assert.deepEqual(layers.get(0).get('a').commands,[
+    ['M',1,1],['L',4,1],['L',6,3],['L',6,8],['M',4,1],['L',4,5],
+  ]);
+  assert.deepEqual(layers.get(1).get('a').commands,[['M',6,8],['L',7,8]]);
+  assert.deepEqual(holes,[{x:6,y:8}]);
+  assert.deepEqual(layers.get(0).get('b').commands,[['M',1,7],['L',3,7]]);
+  assert.deepEqual(layers.get(0).get('c').commands,[
+    ['M',7,1],['L',10,1],['M',10,6],['L',7,6],
+  ]);
+});
 
 test('opening a wide guide preserves the stock outline and records clock edits',()=>{
   const model=loadExample(data,examples.find(e=>e.id==='matched'));

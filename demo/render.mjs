@@ -199,25 +199,42 @@ function bundle(group, pins, viewport) {
   });
 }
 
-function copper(ctx, route, group, selected, view, hit, byLayer) {
-  const {s:scale,x:ox,y:oy}=view;
-  const holes=[];
-  for (const path of route.paths) {
-    for (let i=1;i<path.points.length;++i) {
-      const [x,y,z]=path.points[i-1], [u,v,t]=path.points[i];
+// A net can have several branches on the same layer. Stroke them as one
+// object so neither the outline nor the translucent fill overlaps itself.
+export function copperPaths(paths, view) {
+  const layers=new Map(), holes=[];
+  for (const {net,points} of paths) {
+    let end=null;
+    for (let i=1;i<points.length;++i) {
+      const [x,y,z]=points[i-1], [u,v,t]=points[i];
       if (z!==t) {
-        if (view.contains(x-ox,y-oy)) holes.push({x:x-ox,y:y-oy});
+        if (view.contains(x-view.x,y-view.y)) holes.push({x:x-view.x,y:y-view.y});
+        end=null;
         continue;
       }
       const line=view.line(x,y,u,v);
-      if (!line) continue;
-      const p=new Path2D();
-      p.moveTo(line[0],line[1]);p.lineTo(line[2],line[3]);
-      stroke(ctx,p,'#0a1b16',.2, .85);
-      const color=byLayer ? layerColors[z] : group.color;
-      const opacity=(z && !byLayer ? .65:1)*(selected ? 1:.84);
-      stroke(ctx,p,color,Math.max(.115,1.2/scale),opacity);
-      hit.push({path:p,key:group.key});
+      if (!line) {end=null;continue;}
+      if (!layers.has(z)) layers.set(z,new Map());
+      const traces=layers.get(z);
+      if (!traces.has(net)) traces.set(net,new Path2D());
+      const p=traces.get(net);
+      if (!end || end[2]!==line[0] || end[3]!==line[1]) p.moveTo(line[0],line[1]);
+      p.lineTo(line[2],line[3]);
+      end=line;
+    }
+  }
+  return {layers,holes};
+}
+
+function copper(ctx, route, group, selected, view, hit, byLayer) {
+  const {layers,holes}=copperPaths(route.paths,view);
+  for (const [z,traces] of layers) {
+    const color=byLayer ? layerColors[z] : group.color;
+    const opacity=(z && !byLayer ? .65:1)*(selected ? 1:.84);
+    for (const path of traces.values()) {
+      stroke(ctx,path,'#0a1b16',.2,.85);
+      stroke(ctx,path,color,Math.max(.115,1.2/view.s),opacity);
+      hit.push({path,key:group.key});
     }
   }
   for (const v of holes) {
