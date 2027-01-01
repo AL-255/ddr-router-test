@@ -10,8 +10,8 @@ Open **Examples**, select a layout and click **Route All**. The WebAssembly rout
 |---|---|---:|---:|---|
 | Zynq | [Winding guide](https://al-255.github.io/ddr-router-test/?example=winding) | 44 | 44 | All byte lengths matched |
 | Zynq | [Tall loop](https://al-255.github.io/ddr-router-test/?example=tall) | 44 | 44 | Matched, exceeds 140 mm |
-| Zynq | [Seven independent guides](https://al-255.github.io/ddr-router-test/?example=seven) | 71 | 98 | Some skew checks fail |
-| Kintex | [Eight byte lanes](https://al-255.github.io/ddr-router-test/?example=eight) | 88 | 88 | Some skew checks fail |
+| Zynq | [Seven independent guides](https://al-255.github.io/ddr-router-test/?example=seven) | 71 | 98 | 36 data and 5 pair skew checks pass |
+| Kintex | [Eight byte lanes](https://al-255.github.io/ddr-router-test/?example=eight) | 88 | 88 | 72 data and 8 pair skew checks pass |
 | Kintex | [Four-receiver clock](https://al-255.github.io/ddr-router-test/?example=clock) | 2 | 8 | Coupled and matched at four receivers |
 
 **Reproduced** means the run matches the saved browser measurements, including any warnings. Runtime varies by device. The full-board Python benchmarks include termination and verification stages outside the browser preview.

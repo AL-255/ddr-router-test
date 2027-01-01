@@ -16,7 +16,7 @@ export const reference={
     "longest": 115.862,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 2.77
+    "seconds": 2.43
   },
   "tall": {
     "groups": 4,
@@ -34,43 +34,43 @@ export const reference={
     "longest": 313.866,
     "overLength": 4,
     "viaIssues": 0,
-    "seconds": 3.18
+    "seconds": 2.77
   },
   "seven": {
     "groups": 7,
     "nets": 71,
     "sinks": 98,
     "vias": 178,
-    "matched": 29,
+    "matched": 36,
     "data": 36,
-    "pairs": 4,
+    "pairs": 5,
     "pairCount": 5,
     "hits": 42,
     "checkpoints": 71,
-    "maxSkew": 6.473,
-    "pairSkew": 3.83,
+    "maxSkew": 1.45,
+    "pairSkew": 0.035,
     "longest": 51.377,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 12.58
+    "seconds": 11.32
   },
   "eight": {
     "groups": 8,
     "nets": 88,
     "sinks": 88,
     "vias": 176,
-    "matched": 51,
+    "matched": 72,
     "data": 72,
-    "pairs": 5,
+    "pairs": 8,
     "pairCount": 8,
     "hits": 50,
     "checkpoints": 88,
-    "maxSkew": 9.925,
-    "pairSkew": 7.261,
+    "maxSkew": 1.45,
+    "pairSkew": 0.127,
     "longest": 50.342,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 6.97
+    "seconds": 6.71
   },
   "clock": {
     "groups": 1,
@@ -88,6 +88,6 @@ export const reference={
     "longest": 138.188,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 0.1
+    "seconds": 0.09
   }
 };

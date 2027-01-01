@@ -30,7 +30,7 @@ function detour(a,b,start,end,height,bevel,side) {
     .filter((q,i,list)=>!i || !same(list[i-1],q));
 }
 
-export function lengthen(model,group,paths,net,needed,tol,only=null) {
+export function lengthen(model,group,paths,net,needed,tol,only=null,small=false) {
   let added=0;
   const choices=[];
   for (const path of paths) if (path.net===net && (!only || path===only)) {
@@ -38,7 +38,7 @@ export function lengthen(model,group,paths,net,needed,tol,only=null) {
       const a=path.points[i-1],b=path.points[i];
       if (a[2]!==b[2]) continue;
       const len=Math.max(Math.abs(b[0]-a[0]),Math.abs(b[1]-a[1]));
-      if (len>=.9) choices.push({path,a,b,len});
+      if (len>=(small ? .65 : .9)) choices.push({path,a,b,len});
     }
   }
   choices.sort((a,b)=>b.len-a.len);
@@ -52,15 +52,16 @@ export function lengthen(model,group,paths,net,needed,tol,only=null) {
     if (missing<=tol) break;
     const hits=parts.filter(p=>nearby(base,p,6) &&
       (p.net!==net || p.kind!=='pad' && !(p.x===a[0] && p.y===a[1] && p.u===b[0] && p.v===b[1])));
-    const bevel=missing<1 || len<1.5 ? .1 : .2;
-    const width=4*bevel+(len>1.6 ? .45 : .25);
-    const space=len-width-.4;
+    const bevel=small ? .08/scale : missing<1 || len<1.5 ? .1 : .2;
+    const width=small ? .46/scale : 4*bevel+(len>1.6 ? .45 : .25);
+    const margin=small ? .16/scale : .2;
+    const space=len-width-2*margin;
     if (space<0) continue;
     const maxAmp=Math.min(4.8/scale,(missing/scale+(8-4*Math.SQRT2)*bevel)/2);
-    const count=Math.min(18,Math.ceil(space/.4));
+    const count=small ? Math.min(72,Math.ceil(space/.1)) : Math.min(18,Math.ceil(space/.4));
     let best=null;
     for (let j=0;j<=count;j++) {
-      const x=.2+space*(count ? ((j+Math.floor(count/2))%(count+1))/count : 0);
+      const x=margin+space*(count ? ((j+Math.floor(count/2))%(count+1))/count : 0);
       for (const sign of [1,-1]) {
         const candidate=h=>detour(a,b,x,x+width,h,bevel,sign);
         let low=2*bevel,high=maxAmp;
@@ -88,7 +89,7 @@ export function lengthen(model,group,paths,net,needed,tol,only=null) {
   return added;
 }
 
-export function tuneBytes(model,group,input) {
+function tunePass(model,group,input,small) {
   const paths=structuredClone(input);
   const members=group.members ?? [group.key];
   const lanes=model.groups.filter(g=>g.kind==='byte' && members.includes(g.key));
@@ -100,18 +101,37 @@ export function tuneBytes(model,group,input) {
     const target=Math.max(...pair.map(n=>lengths[n]),Math.max(...data.map(n=>lengths[n]))-1.3);
     for (const n of g.differential ? [] : pair) {
       const deficit=target-lengths[n];
-      if (deficit>.07) lengths[n]+=lengthen(model,group,paths,n,deficit,.07);
+      if (deficit>.07) lengths[n]+=lengthen(model,group,paths,n,deficit,.07,null,small);
     }
     const mean=(lengths[pair[0]]+lengths[pair[1]])/2;
     for (const n of data.sort((a,b)=>lengths[a]-lengths[b])) {
       if (mean-lengths[n]>model.limits.dq_dqs_mm-.1)
-        lengths[n]+=lengthen(model,group,paths,n,mean-lengths[n]-.7,.25);
+        lengths[n]+=lengthen(model,group,paths,n,mean-lengths[n]-.7,.25,null,small);
     }
   }
-  const quality=paths=>checkLengths(model,group,paths).reduce((n,t)=>
-    n+t.matched+3*Number(t.pairOK)-.02*t.maxSkew-.04*t.pairSkew,0);
   const before=checkLengths(model,group,input);
   const after=checkLengths(model,group,paths);
   if (after.some((t,i)=>!t.pairOK && before[i].pairOK)) return input;
-  return quality(paths)>quality(input) && !conflict(model,group,paths) ? paths : input;
+  return quality(after)>quality(before) && !conflict(model,group,paths) ? paths : input;
+}
+
+const quality=timing=>timing.reduce((n,t)=>
+  n+t.matched+3*Number(t.pairOK)-.02*t.maxSkew-.04*t.pairSkew,0);
+
+export function tuneBytes(model,group,input) {
+  const coarse=tunePass(model,group,input,false);
+  const baseline=checkLengths(model,group,coarse);
+  if (baseline.every(t=>t.matchedLengths)) return coarse;
+  // Restart from the untuned geometry. A wide tooth can block the only
+  // available tuning pocket on the adjacent DQ in a dense escape.
+  let fine=input;
+  for (let i=0;i<4;i++) {
+    const next=tunePass(model,group,fine,true);
+    if (next===fine) break;
+    fine=next;
+    if (checkLengths(model,group,fine).every(t=>t.matchedLengths)) return fine;
+  }
+  const result=checkLengths(model,group,fine);
+  if (result.some((t,i)=>!t.pairOK && baseline[i].pairOK)) return coarse;
+  return quality(result)>quality(baseline) ? fine : coarse;
 }

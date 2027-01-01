@@ -27,6 +27,10 @@ for (const example of examples) {
     assert.ok(pair.pairOK && pair.coupledPct>=model.limits.min_coupled_pct);
   }
   const report=totals(result.routes,result.seconds);
+  assert.equal(report.matched,report.data,example.id+' data skew');
+  assert.equal(report.pairs,report.pairCount,example.id+' pair skew');
+  assert.equal(report.viaIssues,0,example.id+' via count');
+  assert.equal(report.overLength,example.id==='tall' ? 4 : 0,example.id+' path limits');
   console.log(example.id,report.nets+' nets',report.sinks+' receivers',report.seconds+' s');
   if (!record) assert.ok(reproduces(reference[example.id],report),JSON.stringify(report));
   results[example.id]=report;

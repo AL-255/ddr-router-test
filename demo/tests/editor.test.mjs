@@ -176,7 +176,10 @@ test('Route All negotiates seven independent guides and keeps all 98 receivers',
   const paths=Object.values(result.routes).flatMap(r=>r.paths);
   const all=bundleGroup(model.groups);
   assert.equal(conflict(model,all,paths),null);
-  assert.equal(measure(model,all,paths).sinks,98);
+  const check=measure(model,all,paths);
+  assert.equal(check.sinks,98);
+  assert.equal(check.timing.length,5);
+  assert.ok(check.timing.every(t=>t.matchedLengths && t.lengthOK && t.viaOK));
   assert.equal(result.routes.clock.algorithm,'joint');
   assert.equal(result.routes.clock.timing[0].pairOK,true);
   console.info('Independent guides',result.seconds.toFixed(2)+' s');
