@@ -48,7 +48,7 @@ function collapse(pts) {
   return result;
 }
 
-function corners(a,b,stops,allowReturn=false) {
+export function corners(a,b,stops,allowReturn=false) {
   const [x,y]=shift(a.c,a.d,1.35),[u,v]=shift(b.c,b.d,-1.35);
   const start=[x,y],finish=[u,v];
   const turns=(l,r)=>[[l[0],r[1]],[r[0],l[1]]];
@@ -83,7 +83,7 @@ function corners(a,b,stops,allowReturn=false) {
   return out;
 }
 
-function offsetRail(path,a,b,index,sign) {
+export function offsetRail(path,a,b,index,sign) {
   const offset=(index ? -1 : 1)*sign*.15;
   const points=[a.vias[index],shift(a.vias[index],a.d,a.run?.[index]??.35),shift(shift(a.c,a.d,a.flare),norm(a.d),offset)];
   for (let i=1;i<path.length-1;i++) {
@@ -96,7 +96,7 @@ function offsetRail(path,a,b,index,sign) {
   return points.map(p=>at(p));
 }
 
-function selfCross(paths) {
+export function selfCross(paths,clearance=.09) {
   for (const net of new Set(paths.map(p=>p.net))) {
     const segments=signalSegments(paths,net);
     for (let i=0;i<segments.length;i++) {
@@ -104,7 +104,7 @@ function selfCross(paths) {
       for (let j=i+1;j<segments.length;j++) {
         const u=segments[j].a,v=segments[j].b;
         if (a[2]!==u[2] || [a,b].some(p=>[u,v].some(q=>mag(delta(p,q))<1e-6))) continue;
-        if (gap(segment(net,a,b),segment(net,u,v))<.09) return true;
+        if (gap(segment(net,a,b),segment(net,u,v))<clearance) return true;
       }
     }
   }

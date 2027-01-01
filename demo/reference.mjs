@@ -20,7 +20,7 @@ export const reference={
     "longest": 70.759,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 17.64
+    "seconds": 21.26
   },
   "winding": {
     "groups": 4,
@@ -42,7 +42,7 @@ export const reference={
     "longest": 115.862,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 2.4
+    "seconds": 2.78
   },
   "tall": {
     "groups": 4,
@@ -64,7 +64,7 @@ export const reference={
     "longest": 313.866,
     "overLength": 4,
     "viaIssues": 0,
-    "seconds": 2.77
+    "seconds": 4.21
   },
   "seven": {
     "groups": 7,
@@ -86,7 +86,29 @@ export const reference={
     "longest": 68.339,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 11.19
+    "seconds": 13.38
+  },
+  "row": {
+    "groups": 11,
+    "nets": 115,
+    "sinks": 196,
+    "vias": 347,
+    "matched": 72,
+    "data": 72,
+    "pairs": 9,
+    "pairCount": 9,
+    "hits": 127,
+    "checkpoints": 127,
+    "commands": 96,
+    "commandMatched": 96,
+    "commandMissing": 0,
+    "commandSkew": 15.606,
+    "maxSkew": 1.333,
+    "pairSkew": 0.084,
+    "longest": 86.065,
+    "overLength": 0,
+    "viaIssues": 0,
+    "seconds": 22.54
   },
   "bank": {
     "groups": 8,
@@ -108,7 +130,7 @@ export const reference={
     "longest": 50.582,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 3.79
+    "seconds": 4.51
   },
   "eight": {
     "groups": 8,
@@ -130,7 +152,7 @@ export const reference={
     "longest": 50.342,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 6.72
+    "seconds": 9.02
   },
   "clock": {
     "groups": 1,
@@ -152,6 +174,6 @@ export const reference={
     "longest": 138.188,
     "overLength": 0,
     "viaIssues": 0,
-    "seconds": 0.09
+    "seconds": 0.11
   }
 };

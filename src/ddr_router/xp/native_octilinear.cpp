@@ -14,6 +14,7 @@
 // All integer grid coordinates are in 0.10 mm units (10 units == 1.00 mm).
 
 #include "xp_simd.hpp"
+#include "row_bus.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2907,6 +2908,8 @@ int main(int argc, char **argv) {
     try {
         string board_file = get_arg(argc, argv, "--board");
         string out_file = get_arg(argc, argv, "--out");
+        string row_file = get_arg(argc, argv, "--row");
+        if (!row_file.empty() && !out_file.empty()) return xp::row::run(row_file, out_file);
         if (board_file.empty() || out_file.empty()) {
             cerr << "Usage: native_octilinear --board BOARD.txt --out ROUTES.txt "
                     "[--seed N] [--portfolio K] [--via-cost N] [--spread N] [--iters N] "

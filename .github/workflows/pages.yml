@@ -5,6 +5,7 @@ on:
     paths:
       - 'demo/**'
       - 'src/ddr_router/xp/native_octilinear.cpp'
+      - 'src/ddr_router/xp/row_bus.hpp'
       - 'src/ddr_router/xp/xp_simd.hpp'
       - '.github/workflows/pages.yml'
   workflow_dispatch:

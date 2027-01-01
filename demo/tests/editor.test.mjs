@@ -7,6 +7,7 @@ import { boardSpec, localBoard, measure, solve, solveAll } from '../routing.mjs'
 import { frame, viewport } from '../render.mjs';
 import { conflict } from '../clearance.mjs';
 import { busPaths, commandStats, receiverPaths, stats } from '../lengths.mjs';
+import { rowTree } from '../row.mjs';
 import { clockTree } from '../differential.mjs';
 import factory from '../dist/router.mjs';
 import { layouts } from '../layouts.mjs';
@@ -76,6 +77,35 @@ test('a split clock has two coupled and matched receiver paths on a rotated layo
     g.path=g.path.map(turn);
     [model.width,model.height]=[model.height,model.width];
   }
+});
+
+test('a regular row follows the clock guide in all four rotations and declines irregular spacing',async()=>{
+  const source=JSON.parse(readFileSync(new URL('../kintex.json',import.meta.url)));
+  const model=loadExample(source,examples.find(e=>e.id==='row'));
+  const clock=model.groups.find(g=>g.kind==='clock');
+  const turn=p=>({x:Math.round((model.height-p.y)*10)/10,y:p.x});
+  for (let i=0;i<4;i++) {
+    const row=await rowTree(model,model.groups,factory);
+    assert.ok(row);
+    assert.equal(row.hubs.size,25);
+    assert.equal(row.reserveVias,2);
+    const check=measure(model,clock,row.fixed);
+    assert.equal(check.sinks,8);
+    assert.ok(check.timing[0].viaOK && check.timing[0].pairOK);
+    assert.ok(check.timing[0].coupledPct>=model.limits.min_coupled_pct);
+    for (const c of model.chips) Object.assign(c,turn(c),{q:(c.q+1)%4});
+    for (const g of model.groups) g.path=g.path.map(turn);
+    [model.width,model.height]=[model.height,model.width];
+  }
+  const base=await rowTree(model,model.groups,factory);
+  clock.path[1].x+=1;
+  clock.path[2].x+=1;
+  const edited=await rowTree(model,model.groups,factory);
+  assert.ok(edited);
+  assert.ok(Math.abs(measure(model,clock,edited.fixed).timing[0].longest-
+    measure(model,clock,base.fixed).timing[0].longest-2)<1e-6);
+  model.chips[2].x+=.1;
+  assert.equal(await rowTree(model,model.groups,factory),null);
 });
 
 test('Kintex exports an independent four-memory scenario with editable guides',async()=>{

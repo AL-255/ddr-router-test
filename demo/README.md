@@ -12,6 +12,7 @@ Open **Examples**, select a layout and click **Route All**. The WebAssembly rout
 | Zynq | [Winding guide](https://al-255.github.io/ddr-router-test/?example=winding) | 44 | 44 | All byte lengths matched |
 | Zynq | [Tall loop](https://al-255.github.io/ddr-router-test/?example=tall) | 44 | 44 | Matched, exceeds 140 mm |
 | Zynq | [Narrow guides, all groups](https://al-255.github.io/ddr-router-test/?example=seven) | 71 | 98 | 36 data and 5 pairs pass, 42 of 48 commands pass |
+| Kintex | [Four memories, all groups](https://al-255.github.io/ddr-router-test/?example=row) | 115 | 196 | 72 data, 96 command and 9 pair checks pass. All 127 checkpoints reached |
 | Kintex | [Eight bytes, wide guides](https://al-255.github.io/ddr-router-test/?example=bank) | 88 | 88 | 72 data and 8 pairs pass. All 88 checkpoints reached |
 | Kintex | [Eight bytes, narrow guides](https://al-255.github.io/ddr-router-test/?example=eight) | 88 | 88 | 72 data and 8 pairs pass. Partial guide coverage |
 | Kintex | [Four-receiver clock](https://al-255.github.io/ddr-router-test/?example=clock) | 2 | 8 | Coupled and matched at four receivers |
@@ -33,6 +34,8 @@ Open **Examples**, select a layout and click **Route All**. The WebAssembly rout
 ## Measurements
 
 Routing uses the active packages and guides to choose search windows. Long bundles can use separate endpoint searches joined by parallel tracks. The grid solver removes empty coordinate spans, restores straight runs, then checks the result against the original pads and copper. Guide coverage uses the original width and coordinates. Route All negotiates independent guides together where possible and reports partial coverage.
+
+On an evenly spaced memory row, the router can plan the shared bus in a single repeating interval. It chooses escape vias, lays out the clock rails together, then fills in the command tracks around them. The controller feeders and data groups negotiate the remaining space together. The four-memory example includes a clock jog that changes the delay on both rails. Editing the receiver positions or pin arrangement can trigger the slower general search.
 
 The editor keeps its canvas the size of the viewport, clips long strokes and draws relative to the visible area. Empty space outside the search windows does not increase grid size. Moving chips, adding turns, or placing obstacles inside those windows can change routing time. Coordinates use JavaScript numbers with a 0.1 mm placement grid. Very large coordinates eventually lose precision.
 

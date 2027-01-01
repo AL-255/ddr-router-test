@@ -6,6 +6,7 @@ import { terminalRegion, terminalSpec } from './terminals.mjs';
 import { conflict } from './clearance.mjs';
 import { busPaths, checkLengths, stats } from './lengths.mjs';
 import { tuneBank, tuneSpan } from './bank.mjs';
+import { rowTree } from './row.mjs';
 import { differentialPair } from './differential.mjs';
 import { tuneBytes, tuneCommands } from './tune.mjs';
 
@@ -42,7 +43,7 @@ export function boardSpec(model, group, options={}) {
   const ids = new Map(group.nets.map((name,i) => [name, i+1]));
   const lines = [
     ['board',grid(model.width)+1,grid(model.height)+1,5,2],
-    ['via_caps',model.limits.max_byte_vias,model.limits.max_acc_vias],
+    ['via_caps',model.limits.max_byte_vias,model.limits.max_acc_vias-(options.reserveVias??0)],
     ['open_r2',model.action.open_r2],
   ];
   for (const chip of model.chips) {
@@ -61,7 +62,8 @@ export function boardSpec(model, group, options={}) {
     }
   }
   for (const [name,id] of ids) {
-    const endpoints = pins[name];
+    const hub=options.hubs?.get(name);
+    const endpoints = hub ? [pins[name][0],hub] : pins[name];
     const data=group.byteNets ? group.byteNets.includes(name) : group.kind==='byte';
     lines.push(['net',id,name,+pair(name),+data,endpoints.length,
       ...endpoints.flatMap(p => [grid(p.x),grid(p.y),0])]);
@@ -94,6 +96,14 @@ export function boardSpec(model, group, options={}) {
     const boxes=corridors(g,pins);
     for (const n of g.nets) {
       for (const box of boxes) lines.push(['corridor',n,...box.map(grid),g.layer,options.penalty]);
+    }
+  }
+  for (const {net,points} of options.fixed ?? []) {
+    const hub=options.hubs?.get(net);
+    for (let i=1;i<points.length;i++) {
+      const [x,y,z]=points[i-1],[u,v,t]=points[i];
+      const own=hub && hub.x===x && hub.y===y && z!==t;
+      lines.push(['fixed',z===t?z:-1,own?ids.get(net):-1,x,y,u,v,z===t?.07:.2]);
     }
   }
   return lines.map(row => row.join(' ')).join('\n')+'\n';
@@ -373,6 +383,55 @@ async function solveCore(source,key,factory,progress=()=>{}) {
           message:'No clear path around existing copper'};
 }
 
+function finishJoint(source,groups,paths,progress,started,notes,tries,algorithm='joint') {
+  const keys=groups.map(g=>g.key);
+  const group=bundleGroup(groups);
+  if (conflict(source,group,paths)) return null;
+  progress('Checking all signal groups');
+  paths=tuneCommands(source,group,tuneBytes(source,group,paths));
+  if (conflict(source,group,paths)) return null;
+  const results={};
+  for (const g of groups) {
+    const part=paths.filter(p=>g.nets.includes(p.net));
+    const metrics=measure(source,g,part);
+    if (metrics.nets!==g.nets.length || metrics.timing.some(t=>t.enforced &&
+      (!t.pairOK || t.coupledPct<source.limits.min_coupled_pct))) return null;
+    const guide=guideStats(source,g,part);
+    const adjustment=[notes.get(g.key),guide && guide.hits<guide.total ?
+      (100*guide.hits/guide.total).toFixed(1)+'% of checkpoints in guide' : ''].filter(Boolean).join(' · ');
+    results[g.key]={...metrics,ok:true,paths:part,guide,adjustment,
+      members:keys,algorithm,tries,seconds:(performance.now()-started)/1000};
+  }
+  return results;
+}
+
+// A regular row uses a shared trunk on B.Cu. Reserve only the junction
+// vias for the feeder nets and subtract the two fixed transitions from the
+// source-to-receiver budget. Fixed sub-grid chamfers must survive translation.
+async function solveRow(source,groups,factory,progress,started) {
+  const keys=groups.map(g=>g.key);
+  const {model,restore,dx,dy,compressed}=localBoard(source,keys);
+  if (compressed) return null;
+  const active=model.groups.filter(g=>keys.includes(g.key));
+  progress('Planning shared memory tracks');
+  const tree=await rowTree(model,active,factory);
+  if (!tree) return null;
+  const feeders=active.filter(g=>g.kind!=='clock');
+  const combined={...bundleGroup(feeders),path:[],layer:-1};
+  const batch=[];
+  for (const id of new Set(feeders.map(g=>g.shared || g.key))) {
+    batch.push(bundleGroup(feeders.filter(g=>(g.shared || g.key)===id)));
+  }
+  progress('Routing controller escapes and data');
+  const raw=await runNative(model,combined,{...tree,batch,penalty:4,weightPct:165,iters:44},factory);
+  if (!raw) return null;
+  const add=(n,d)=>Math.round((n+d)*1e6)/1e6;
+  const fixed=tree.fixed.map(({net,points})=>({net,
+    points:points.map(([x,y,z])=>[add(x,dx),add(y,dy),z]),
+  }));
+  return finishJoint(source,groups,fixed.concat(restore(raw)),progress,started,new Map(),1,'row');
+}
+
 // Different guides compete for the same escape channels. Negotiate their
 // copper together and keep the per-net corridor costs separate. Explicit
 // bends remain ordered checkpoints in a multi-guide search.
@@ -381,6 +440,10 @@ async function solveJoint(source,bundles,factory,progress) {
   const groups=[...bundles.values()].flat();
   const keys=groups.map(g=>g.key);
   const group=bundleGroup(groups);
+  if (groups.some(g=>g.kind==='clock' && g.refs.length>=4) && groups.some(g=>g.kind==='bus')) {
+    const row=await solveRow(source,groups,factory,progress,started);
+    if (row) return row;
+  }
   const work=structuredClone(source);
   const fixed=[];
   const notes=new Map();
@@ -411,23 +474,8 @@ async function solveJoint(source,bundles,factory,progress) {
       if (!raw) continue;
       paths=paths.concat(restore(raw));
     }
-    const issue=conflict(source,group,paths);
-    if (issue) continue;
-    progress('Checking all signal groups');
-    paths=tuneCommands(source,group,tuneBytes(source,group,paths));
-    const results={};
-    for (const g of groups) {
-      const part=paths.filter(p=>g.nets.includes(p.net));
-      const metrics=measure(source,g,part);
-      if (metrics.nets!==g.nets.length || metrics.timing.some(t=>t.enforced &&
-        (!t.pairOK || t.coupledPct<source.limits.min_coupled_pct))) break;
-      const guide=guideStats(source,g,part);
-      const adjustment=[notes.get(g.key),guide && guide.hits<guide.total ?
-        (100*guide.hits/guide.total).toFixed(1)+'% of checkpoints in guide' : ''].filter(Boolean).join(' · ');
-      results[g.key]={...metrics,ok:true,paths:part,guide,adjustment,
-        members:keys,algorithm:'joint',tries:i+1,seconds:(performance.now()-started)/1000};
-    }
-    if (Object.keys(results).length===keys.length) return results;
+    const results=finishJoint(source,groups,paths,progress,started,notes,i+1);
+    if (results) return results;
   }
   return null;
 }
